@@ -425,21 +425,21 @@ pub const Model = struct {
             try self.ctx.dispatch(&self.pipes.layernorm, &.{ &self.enc_x, &l.attn_ln_w, &l.attn_ln_b, &self.enc_n }, std.mem.asBytes(&ln_pc), (t_enc + 63) / 64, 1, 1);
             const qkv_pc: LinPc = .{ .m = t_enc, .n = d_audio, .k = d_audio, .has_bias = 1 };
             const k_pc: LinPc = .{ .m = t_enc, .n = d_audio, .k = d_audio, .has_bias = 0 };
-            try self.ctx.dispatch(&self.pipes.linear_f16, &.{ &self.enc_n, &l.q_w, &l.q_b, &self.enc_q }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, t_enc, 1);
-            try self.ctx.dispatch(&self.pipes.linear_f16, &.{ &self.enc_n, &l.k_w, &self.zero_bias, &self.enc_k }, std.mem.asBytes(&k_pc), (d_audio + 63) / 64, t_enc, 1);
-            try self.ctx.dispatch(&self.pipes.linear_f16, &.{ &self.enc_n, &l.v_w, &l.v_b, &self.enc_v }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, t_enc, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.q_w, &l.q_b, &self.enc_q }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.k_w, &self.zero_bias, &self.enc_k }, std.mem.asBytes(&k_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.v_w, &l.v_b, &self.enc_v }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
             const attn_pc: AttnPc = .{ .q_len = t_enc, .kv_len = t_enc, .n_head = n_head_enc, .hd = hd_enc, .causal = 0, .scale = scale_enc };
             try self.ctx.dispatch(&self.pipes.attention, &.{ &self.enc_q, &self.enc_k, &self.enc_v, &self.enc_attn }, std.mem.asBytes(&attn_pc), t_enc, n_head_enc, 1);
-            try self.ctx.dispatch(&self.pipes.linear_f16, &.{ &self.enc_attn, &l.o_w, &l.o_b, &self.enc_proj }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, t_enc, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_attn, &l.o_w, &l.o_b, &self.enc_proj }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
             try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.enc_x, &self.enc_proj }, std.mem.asBytes(&enc_elems), (enc_elems + 63) / 64, 1, 1);
 
             try self.ctx.dispatch(&self.pipes.layernorm, &.{ &self.enc_x, &l.mlp_ln_w, &l.mlp_ln_b, &self.enc_n }, std.mem.asBytes(&ln_pc), (t_enc + 63) / 64, 1, 1);
             const f0_pc: LinPc = .{ .m = t_enc, .n = n_ff, .k = d_audio, .has_bias = 1 };
-            try self.ctx.dispatch(&self.pipes.linear_f16, &.{ &self.enc_n, &l.mlp0_w, &l.mlp0_b, &self.enc_ff }, std.mem.asBytes(&f0_pc), (n_ff + 63) / 64, t_enc, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.mlp0_w, &l.mlp0_b, &self.enc_ff }, std.mem.asBytes(&f0_pc), (n_ff + 63) / 64, (t_enc + 63) / 64, 1);
             const ff_elems: u32 = t_enc * n_ff;
             try self.ctx.dispatch(&self.pipes.gelu_inplace, &.{&self.enc_ff}, std.mem.asBytes(&ff_elems), (ff_elems + 63) / 64, 1, 1);
             const f2_pc: LinPc = .{ .m = t_enc, .n = d_audio, .k = n_ff, .has_bias = 1 };
-            try self.ctx.dispatch(&self.pipes.linear_f16, &.{ &self.enc_ff, &l.mlp2_w, &l.mlp2_b, &self.enc_proj }, std.mem.asBytes(&f2_pc), (d_audio + 63) / 64, t_enc, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_ff, &l.mlp2_w, &l.mlp2_b, &self.enc_proj }, std.mem.asBytes(&f2_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
             try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.enc_x, &self.enc_proj }, std.mem.asBytes(&enc_elems), (enc_elems + 63) / 64, 1, 1);
             try self.ctx.endBatch();
         }
@@ -451,8 +451,8 @@ pub const Model = struct {
         const ck_pc: LinPc = .{ .m = t_enc, .n = d_text, .k = d_audio, .has_bias = 0 };
         const cv_pc: LinPc = .{ .m = t_enc, .n = d_text, .k = d_audio, .has_bias = 1 };
         for (self.dec_layers) |*l| {
-            try self.ctx.dispatch(&self.pipes.linear_f16, &.{ &self.enc_n, &l.cross_k_w, &self.zero_bias, &l.cross_k }, std.mem.asBytes(&ck_pc), (d_text + 63) / 64, t_enc, 1);
-            try self.ctx.dispatch(&self.pipes.linear_f16, &.{ &self.enc_n, &l.cross_v_w, &l.cross_v_b, &l.cross_v }, std.mem.asBytes(&cv_pc), (d_text + 63) / 64, t_enc, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.cross_k_w, &self.zero_bias, &l.cross_k }, std.mem.asBytes(&ck_pc), (d_text + 63) / 64, (t_enc + 63) / 64, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.cross_v_w, &l.cross_v_b, &l.cross_v }, std.mem.asBytes(&cv_pc), (d_text + 63) / 64, (t_enc + 63) / 64, 1);
         }
         try self.ctx.endBatch();
 
