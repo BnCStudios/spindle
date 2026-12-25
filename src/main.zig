@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test | inspect <path.gguf> | transcribe <model.bin> <audio.wav>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
         return;
     }
 
@@ -433,6 +433,37 @@ pub fn main(init: std.process.Init) !void {
         const t3 = std.Io.Timestamp.now(io, .awake);
         const infer_ms = t2.durationTo(t3).toMilliseconds();
         try out.print("transcript ({d} ms): {s}\n", .{ infer_ms, text });
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "edit")) {
+        if (args.len < 4) {
+            try out.print("usage: spindle edit <model.gguf> <text>\n", .{});
+            return;
+        }
+        const model_path = args[2];
+        const raw_text = args[3];
+
+        try out.print("loading {s} ...\n", .{model_path});
+        try out.flush();
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var qm = try spindle.qwen35.model.Model.load(gpa, io, model_path, null);
+        defer qm.deinit();
+        const t1 = std.Io.Timestamp.now(io, .awake);
+        try out.print("loaded on {s} in {d} ms\n", .{ qm.ctx.deviceName(), t0.durationTo(t1).toMilliseconds() });
+        try out.flush();
+
+        const res = try qm.editTranscript(spindle.qwen35.model.DEFAULT_SYSTEM_PROMPT, raw_text, .{});
+        defer gpa.free(res.text);
+        const tps: f64 = if (res.decode_ms > 0) @as(f64, @floatFromInt(res.generated_tokens)) * 1000.0 / @as(f64, @floatFromInt(res.decode_ms)) else 0.0;
+        try out.print("prompt={d} tok ({d} ms) | gen={d} tok ({d} ms, {d:.1} tok/s)\n", .{
+            res.prompt_tokens,
+            res.prefill_ms,
+            res.generated_tokens,
+            res.decode_ms,
+            tps,
+        });
+        try out.print("output: {s}\n", .{res.text});
         return;
     }
 

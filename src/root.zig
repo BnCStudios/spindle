@@ -14,6 +14,8 @@ pub const whisper = struct {
 };
 pub const qwen35 = struct {
     pub const kernels = @import("qwen35/kernels.zig");
+    pub const tokenizer = @import("qwen35/tokenizer.zig");
+    pub const model = @import("qwen35/model.zig");
 };
 
 test {
@@ -28,4 +30,6 @@ test {
     _ = whisper.kernels;
     _ = whisper.model;
     _ = qwen35.kernels;
+    _ = qwen35.tokenizer;
+    _ = qwen35.model;
 }
