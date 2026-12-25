@@ -511,6 +511,37 @@ pub const Builder = struct {
         return self.load(self.t_u32, ptr);
     }
 
+    /// Loads one byte (0..255 as u32) from a packed `u32` storage buffer at `byte_idx`.
+    pub fn loadBufU8(self: *Builder, buf_u32: Id, byte_idx: Id) Allocator.Error!Id {
+        const c2 = try self.constU32(2);
+        const c3 = try self.constU32(3);
+        const c8 = try self.constU32(8);
+        const c0xff = try self.constU32(0xFF);
+        const word_idx = try self.binOp(Op.shift_right_logical, self.t_u32, byte_idx, c2);
+        const word = try self.loadBufU32(buf_u32, word_idx);
+        const lane = try self.binOp(Op.bitwise_and, self.t_u32, byte_idx, c3);
+        const shift = try self.binOp(Op.i_mul, self.t_u32, lane, c8);
+        return self.binOp(Op.bitwise_and, self.t_u32, try self.binOp(Op.shift_right_logical, self.t_u32, word, shift), c0xff);
+    }
+
+    /// Loads a little-endian `u16` (as u32) from an arbitrary byte offset in a packed `u32` storage buffer.
+    pub fn loadBufU16Unaligned(self: *Builder, buf_u32: Id, byte_idx: Id) Allocator.Error!Id {
+        const c8 = try self.constU32(8);
+        const lo = try self.loadBufU8(buf_u32, byte_idx);
+        const hi = try self.loadBufU8(buf_u32, try self.binOp(Op.i_add, self.t_u32, byte_idx, self.c_u32_1));
+        return self.binOp(Op.bitwise_or, self.t_u32, lo, try self.binOp(Op.shift_left_logical, self.t_u32, hi, c8));
+    }
+
+    /// Sign-extends an 8-bit unsigned value (`0..255`) as two's-complement `i8` converted to `f32`.
+    pub fn i8FromU8ToF32(self: *Builder, u8_val: Id) Allocator.Error!Id {
+        const c127 = try self.constU32(127);
+        const c256f = try self.constF32(256.0);
+        const f = try self.unOp(Op.convert_u_to_f, self.t_f32, u8_val);
+        const is_neg = try self.binOp(Op.u_greater_than, self.t_bool, u8_val, c127);
+        const neg_f = try self.binOp(Op.f_sub, self.t_f32, f, c256f);
+        return self.select(self.t_f32, is_neg, neg_f, f);
+    }
+
     /// Loads one f16 element from a packed `u32` storage buffer at linear element index `elem_idx`.
     pub fn loadHalfF32(self: *Builder, buf_u32: Id, elem_idx: Id) Allocator.Error!Id {
         const word_idx = try self.binOp(Op.shift_right_logical, self.t_u32, elem_idx, self.c_u32_1);

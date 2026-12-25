@@ -229,6 +229,97 @@ pub fn main(init: std.process.Init) !void {
         }
         try out.print("gemm_f16 max_err={d:.6} ({d}x{d}x{d})\n", .{ gemm_err, gm, gn, gk });
         if (gemm_err > 1e-3) return error.GpuTestFailed;
+
+        // Verify Q4_K and Q6_K matvec kernels against CPU scalar references (testing 2D grid wrap too).
+        const qn: usize = 37;
+        const qk: usize = 512;
+        const q_blocks: usize = qk / 256;
+        const q_stride: u32 = 16;
+        var qx_host: [qk]f32 = undefined;
+        for (&qx_host, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.073);
+        var d_qx = try ctx.createBuffer(qx_host.len * 4, false);
+        defer d_qx.deinit(&ctx);
+        try d_qx.upload(&ctx, std.mem.sliceAsBytes(&qx_host));
+        var qy_host: [qn]f32 = @splat(0);
+        var d_qy = try ctx.createBuffer(qy_host.len * 4, false);
+        defer d_qy.deinit(&ctx);
+
+        const QPc = extern struct { n: u32, k: u32, grid_x_stride: u32 };
+        const qpc: QPc = .{ .n = qn, .k = qk, .grid_x_stride = q_stride };
+
+        // Q4_K
+        const q4_spv = try spindle.qwen35.kernels.buildMatvecQ4K(gpa);
+        defer gpa.free(q4_spv);
+        var q4_pipe = try ctx.createPipeline(q4_spv, 3, 12);
+        defer q4_pipe.deinit(&ctx);
+
+        var q4_host: [qn * q_blocks]spindle.quant.Q4_KBlock = undefined;
+        for (&q4_host, 0..) |*blk, i| {
+            blk.d = @floatCast(@as(f32, 0.05) + @as(f32, @floatFromInt(i % 7)) * 0.01);
+            blk.dmin = @floatCast(@as(f32, 0.02) + @as(f32, @floatFromInt(i % 5)) * 0.005);
+            for (&blk.scales, 0..) |*s, si| s.* = @intCast((i * 19 + si * 37 + 11) & 0xFF);
+            for (&blk.qs, 0..) |*q, qi| q.* = @intCast((i * 53 + qi * 17 + 5) & 0xFF);
+        }
+        var d_q4 = try ctx.createBuffer(std.mem.sliceAsBytes(&q4_host).len, false);
+        defer d_q4.deinit(&ctx);
+        try d_q4.upload(&ctx, std.mem.sliceAsBytes(&q4_host));
+
+        try ctx.beginBatch();
+        try ctx.dispatch(&q4_pipe, &.{ &d_qx, &d_q4, &d_qy }, std.mem.asBytes(&qpc), q_stride, (qn + q_stride - 1) / q_stride, 1);
+        try ctx.endBatch();
+        try d_qy.download(&ctx, std.mem.sliceAsBytes(&qy_host));
+
+        var q4_err: f32 = 0;
+        var q4_rel: f32 = 0;
+        for (0..qn) |r| {
+            var ref: f32 = 0;
+            for (0..q_blocks) |bi| {
+                ref += spindle.quant.dotQ4_KScalar(&q4_host[r * q_blocks + bi], qx_host[bi * 256 ..][0..256]);
+            }
+            const err = @abs(qy_host[r] - ref);
+            q4_err = @max(q4_err, err);
+            q4_rel = @max(q4_rel, err / @max(@abs(ref), 1.0));
+        }
+        try out.print("matvec_q4k max_err={d:.6} max_rel={d:.6} ({d}x{d})\n", .{ q4_err, q4_rel, qn, qk });
+        if (q4_rel > 1e-4) return error.GpuTestFailed;
+
+        // Q6_K (pad GPU buffer size to 4-byte multiple since 210 % 4 == 2).
+        const q6_spv = try spindle.qwen35.kernels.buildMatvecQ6K(gpa);
+        defer gpa.free(q6_spv);
+        var q6_pipe = try ctx.createPipeline(q6_spv, 3, 12);
+        defer q6_pipe.deinit(&ctx);
+
+        var q6_host: [qn * q_blocks]spindle.quant.Q6_KBlock = undefined;
+        for (&q6_host, 0..) |*blk, i| {
+            blk.d = @floatCast(@as(f32, 0.01) + @as(f32, @floatFromInt(i % 9)) * 0.004);
+            for (&blk.ql, 0..) |*q, qi| q.* = @intCast((i * 41 + qi * 13 + 7) & 0xFF);
+            for (&blk.qh, 0..) |*q, qi| q.* = @intCast((i * 29 + qi * 23 + 3) & 0xFF);
+            for (&blk.scales, 0..) |*s, si| s.* = @intCast(@as(i32, @intCast((i * 7 + si * 11) % 31)) - 15);
+        }
+        const q6_raw = std.mem.sliceAsBytes(&q6_host);
+        const q6_padded_len = (q6_raw.len + 3) & ~@as(usize, 3);
+        var d_q6 = try ctx.createBuffer(q6_padded_len, false);
+        defer d_q6.deinit(&ctx);
+        try d_q6.upload(&ctx, q6_raw);
+
+        try ctx.beginBatch();
+        try ctx.dispatch(&q6_pipe, &.{ &d_qx, &d_q6, &d_qy }, std.mem.asBytes(&qpc), q_stride, (qn + q_stride - 1) / q_stride, 1);
+        try ctx.endBatch();
+        try d_qy.download(&ctx, std.mem.sliceAsBytes(&qy_host));
+
+        var q6_err: f32 = 0;
+        var q6_rel: f32 = 0;
+        for (0..qn) |r| {
+            var ref: f32 = 0;
+            for (0..q_blocks) |bi| {
+                ref += spindle.quant.dotQ6_KScalar(&q6_host[r * q_blocks + bi], qx_host[bi * 256 ..][0..256]);
+            }
+            const err = @abs(qy_host[r] - ref);
+            q6_err = @max(q6_err, err);
+            q6_rel = @max(q6_rel, err / @max(@abs(ref), 1.0));
+        }
+        try out.print("matvec_q6k max_err={d:.6} max_rel={d:.6} ({d}x{d})\n", .{ q6_err, q6_rel, qn, qk });
+        if (q6_rel > 1e-4) return error.GpuTestFailed;
         return;
     }
 

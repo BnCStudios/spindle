@@ -12,6 +12,9 @@ pub const whisper = struct {
     pub const kernels = @import("whisper/kernels.zig");
     pub const model = @import("whisper/model.zig");
 };
+pub const qwen35 = struct {
+    pub const kernels = @import("qwen35/kernels.zig");
+};
 
 test {
     _ = gguf;
@@ -24,4 +27,5 @@ test {
     _ = whisper.mel;
     _ = whisper.kernels;
     _ = whisper.model;
+    _ = qwen35.kernels;
 }
