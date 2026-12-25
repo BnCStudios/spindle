@@ -3,8 +3,10 @@ const spindle = @import("spindle");
 const gguf = spindle.gguf;
 const model_spec = spindle.model_spec;
 const vk_loader = spindle.vk.loader;
+const vk_spv = spindle.vk.spv;
+const vk_rt = spindle.vk.runtime;
 
-const HEADER_READ_BYTES: usize = 8 * 1024 * 1024;
+const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -16,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | inspect <path.gguf>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test | inspect <path.gguf> | transcribe <model.bin> <audio.wav>>\n", .{});
         return;
     }
 
@@ -47,6 +49,139 @@ pub fn main(init: std.process.Init) !void {
                 },
             );
         }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "gpu-test")) {
+        var ctx = try vk_rt.Context.init(gpa, null);
+        defer ctx.deinit();
+        try out.print("gpu-test device: {s}\n", .{ctx.deviceName()});
+
+        // Emit pure-Zig SPIR-V 1.5 compute kernel: out[i] = in[i] * scale.
+        var b = try vk_spv.Builder.init(gpa);
+        defer b.deinit();
+        const a_buf = try b.addStorageF32(0, 0);
+        const o_buf = try b.addStorageF32(0, 1);
+        _ = try b.addPushConstants(2);
+        const n_id = try b.loadPushU32(0);
+        const scale_id = try b.loadPushF32(1);
+        const idx_id = try b.gid(0);
+        const in_bounds = try b.binOp(vk_spv.Op.u_less_than, b.t_bool, idx_id, n_id);
+        const ScaleCtx = struct { a: vk_spv.Id, o: vk_spv.Id, i: vk_spv.Id, s: vk_spv.Id };
+        try b.emitIf(in_bounds, ScaleCtx{ .a = a_buf, .o = o_buf, .i = idx_id, .s = scale_id }, struct {
+            fn run(sb: *vk_spv.Builder, c: ScaleCtx) std.mem.Allocator.Error!void {
+                const v = try sb.loadBufF32(c.a, c.i);
+                const r = try sb.binOp(vk_spv.Op.f_mul, sb.t_f32, v, c.s);
+                try sb.storeBufF32(c.o, c.i, r);
+            }
+        }.run);
+        try b.ret();
+        const scale_spv = try b.finish(gpa, 64, 1, 1);
+        defer gpa.free(scale_spv);
+
+        var pipe = try ctx.createPipeline(scale_spv, 2, 8);
+        defer pipe.deinit(&ctx);
+
+        const n: usize = 1024;
+        var in_data: [n]f32 = undefined;
+        var out_data: [n]f32 = @splat(0);
+        for (&in_data, 0..) |*v, i| v.* = @floatFromInt(i);
+        var d_in = try ctx.createBuffer(n * 4, false);
+        defer d_in.deinit(&ctx);
+        var d_out = try ctx.createBuffer(n * 4, false);
+        defer d_out.deinit(&ctx);
+        try d_in.upload(&ctx, std.mem.sliceAsBytes(&in_data));
+
+        const ScalePc = extern struct { n: u32, scale: f32 };
+        const pc: ScalePc = .{ .n = n, .scale = 3.25 };
+        try ctx.beginBatch();
+        try ctx.dispatch(&pipe, &.{ &d_in, &d_out }, std.mem.asBytes(&pc), (n + 63) / 64, 1, 1);
+        try ctx.endBatch();
+        try d_out.download(&ctx, std.mem.sliceAsBytes(&out_data));
+
+        var max_err: f32 = 0;
+        for (in_data, out_data) |x, y| max_err = @max(max_err, @abs(y - x * 3.25));
+        try out.print("vec_scale max_err={d:.6} (n={d})\n", .{ max_err, n });
+        if (max_err > 1e-4) return error.GpuTestFailed;
+
+        // Emit pure-Zig SPIR-V FP16 matvec kernel using GLSL.std.450 UnpackHalf2x16.
+        var bm = try vk_spv.Builder.init(gpa);
+        defer bm.deinit();
+        const x_buf = try bm.addStorageF32(0, 0);
+        const w_buf = try bm.addStorageU32(0, 1);
+        const y_buf = try bm.addStorageF32(0, 2);
+        _ = try bm.addPushConstants(2); // rows, k_pairs (K / 2)
+        const rows_id = try bm.loadPushU32(0);
+        const kpairs_id = try bm.loadPushU32(1);
+        const row_id = try bm.gid(0);
+        const r_ok = try bm.binOp(vk_spv.Op.u_less_than, bm.t_bool, row_id, rows_id);
+        const MvCtx = struct { x: vk_spv.Id, w: vk_spv.Id, y: vk_spv.Id, row: vk_spv.Id, kp: vk_spv.Id };
+        try bm.emitIf(r_ok, MvCtx{ .x = x_buf, .w = w_buf, .y = y_buf, .row = row_id, .kp = kpairs_id }, struct {
+            fn run(sb: *vk_spv.Builder, c: MvCtx) std.mem.Allocator.Error!void {
+                const acc = try sb.localVar(sb.t_f32);
+                const zero = try sb.constF32(0.0);
+                try sb.store(acc.id, zero);
+                const two = try sb.constU32(2);
+                const Inner = struct { x: vk_spv.Id, w: vk_spv.Id, acc: vk_spv.Id, row_base: vk_spv.Id, two: vk_spv.Id };
+                const row_base = try sb.binOp(vk_spv.Op.i_mul, sb.t_u32, c.row, c.kp);
+                try sb.emitFor(sb.c_u32_0, c.kp, sb.c_u32_1, Inner{ .x = c.x, .w = c.w, .acc = acc.id, .row_base = row_base, .two = two }, struct {
+                    fn step(sb2: *vk_spv.Builder, k: vk_spv.Id, ic: Inner) std.mem.Allocator.Error!void {
+                        const widx = try sb2.binOp(vk_spv.Op.i_add, sb2.t_u32, ic.row_base, k);
+                        const pair = try sb2.loadHalfPair(ic.w, widx);
+                        const x0_idx = try sb2.binOp(vk_spv.Op.i_mul, sb2.t_u32, k, ic.two);
+                        const x1_idx = try sb2.binOp(vk_spv.Op.i_add, sb2.t_u32, x0_idx, sb2.c_u32_1);
+                        const x0 = try sb2.loadBufF32(ic.x, x0_idx);
+                        const x1 = try sb2.loadBufF32(ic.x, x1_idx);
+                        const p0 = try sb2.binOp(vk_spv.Op.f_mul, sb2.t_f32, x0, pair.lo);
+                        const p1 = try sb2.binOp(vk_spv.Op.f_mul, sb2.t_f32, x1, pair.hi);
+                        const sum = try sb2.binOp(vk_spv.Op.f_add, sb2.t_f32, p0, p1);
+                        const cur = try sb2.load(sb2.t_f32, ic.acc);
+                        const nxt = try sb2.binOp(vk_spv.Op.f_add, sb2.t_f32, cur, sum);
+                        try sb2.store(ic.acc, nxt);
+                    }
+                }.step);
+                const final_val = try sb.load(sb.t_f32, acc.id);
+                try sb.storeBufF32(c.y, c.row, final_val);
+            }
+        }.run);
+        try bm.ret();
+        const mv_spv = try bm.finish(gpa, 64, 1, 1);
+        defer gpa.free(mv_spv);
+        try out.flush();
+        var mv_pipe = try ctx.createPipeline(mv_spv, 3, 8);
+        defer mv_pipe.deinit(&ctx);
+
+        const rows: usize = 64;
+        const cols: usize = 128;
+        var xv: [cols]f32 = undefined;
+        var wf16: [rows * cols]f16 = undefined;
+        var yv: [rows]f32 = @splat(0);
+        for (&xv, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13);
+        for (&wf16, 0..) |*v, i| v.* = @floatCast(@cos(@as(f32, @floatFromInt(i)) * 0.07));
+        var dx = try ctx.createBuffer(xv.len * 4, false);
+        defer dx.deinit(&ctx);
+        var dw = try ctx.createBuffer(wf16.len * 2, false);
+        defer dw.deinit(&ctx);
+        var dy = try ctx.createBuffer(yv.len * 4, false);
+        defer dy.deinit(&ctx);
+        try dx.upload(&ctx, std.mem.sliceAsBytes(&xv));
+        try dw.upload(&ctx, std.mem.sliceAsBytes(&wf16));
+
+        const MvPc = extern struct { rows: u32, k_pairs: u32 };
+        const mvpc: MvPc = .{ .rows = rows, .k_pairs = cols / 2 };
+        try ctx.beginBatch();
+        try ctx.dispatch(&mv_pipe, &.{ &dx, &dw, &dy }, std.mem.asBytes(&mvpc), (rows + 63) / 64, 1, 1);
+        try ctx.endBatch();
+        try dy.download(&ctx, std.mem.sliceAsBytes(&yv));
+
+        var mv_err: f32 = 0;
+        for (0..rows) |r| {
+            var ref: f32 = 0;
+            for (0..cols) |c| ref += xv[c] * @as(f32, @floatCast(wf16[r * cols + c]));
+            mv_err = @max(mv_err, @abs(yv[r] - ref));
+        }
+        try out.print("matvec_f16 max_err={d:.6} ({d}x{d})\n", .{ mv_err, rows, cols });
+        if (mv_err > 1e-3) return error.GpuTestFailed;
         return;
     }
 
@@ -123,5 +258,86 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "transcribe")) {
+        if (args.len < 4) {
+            try out.print("usage: spindle transcribe <model.bin> <audio.wav>\n", .{});
+            return;
+        }
+        const model_path = args[2];
+        const wav_path = args[3];
+
+        const wav_file = try std.Io.Dir.cwd().openFile(io, wav_path, .{});
+        defer wav_file.close(io);
+        const wav_stat = try wav_file.stat(io);
+        const wav_bytes = try gpa.alloc(u8, @intCast(wav_stat.size));
+        defer gpa.free(wav_bytes);
+        const got = try wav_file.readPositionalAll(io, wav_bytes, 0);
+        const pcm = try loadWavPcm16Mono16k(gpa, wav_bytes[0..got]);
+        defer gpa.free(pcm);
+
+        try out.print("loading {s} ...\n", .{model_path});
+        try out.flush();
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var wm = try spindle.whisper.model.Model.load(gpa, io, model_path, null);
+        defer wm.deinit();
+        const t1 = std.Io.Timestamp.now(io, .awake);
+        const load_ms = t0.durationTo(t1).toMilliseconds();
+        try out.print("loaded on {s} in {d} ms (audio={d:.2}s)\n", .{
+            wm.ctx.deviceName(),
+            load_ms,
+            @as(f32, @floatFromInt(pcm.len)) / 16000.0,
+        });
+        try out.flush();
+
+        const t2 = std.Io.Timestamp.now(io, .awake);
+        const text = try wm.transcribe(pcm, .{});
+        defer gpa.free(text);
+        const t3 = std.Io.Timestamp.now(io, .awake);
+        const infer_ms = t2.durationTo(t3).toMilliseconds();
+        try out.print("transcript ({d} ms): {s}\n", .{ infer_ms, text });
+        return;
+    }
+
     try out.print("unknown command: {s}\n", .{cmd});
+}
+
+fn loadWavPcm16Mono16k(gpa: std.mem.Allocator, data: []const u8) ![]f32 {
+    if (data.len < 44) return error.InvalidWav;
+    if (!std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WAVE")) {
+        return error.InvalidWav;
+    }
+    var pos: usize = 12;
+    var sample_rate: u32 = 0;
+    var channels: u16 = 0;
+    var bits_per_sample: u16 = 0;
+    var audio_fmt: u16 = 0;
+    var pcm_bytes: ?[]const u8 = null;
+
+    while (pos + 8 <= data.len) {
+        const id = data[pos .. pos + 4];
+        const sz: usize = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
+        pos += 8;
+        if (pos + sz > data.len) return error.InvalidWav;
+        if (std.mem.eql(u8, id, "fmt ") and sz >= 16) {
+            audio_fmt = std.mem.readInt(u16, data[pos..][0..2], .little);
+            channels = std.mem.readInt(u16, data[pos + 2 ..][0..2], .little);
+            sample_rate = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
+            bits_per_sample = std.mem.readInt(u16, data[pos + 14 ..][0..2], .little);
+        } else if (std.mem.eql(u8, id, "data")) {
+            pcm_bytes = data[pos .. pos + sz];
+        }
+        pos += sz + (sz & 1);
+    }
+
+    if (audio_fmt != 1 or channels != 1 or bits_per_sample != 16 or sample_rate != 16000) {
+        return error.UnsupportedWavFormat;
+    }
+    const raw = pcm_bytes orelse return error.InvalidWav;
+    const n_samples = raw.len / 2;
+    const out = try gpa.alloc(f32, n_samples);
+    for (0..n_samples) |i| {
+        const s = std.mem.readInt(i16, raw[i * 2 ..][0..2], .little);
+        out[i] = @as(f32, @floatFromInt(s)) / 32768.0;
+    }
+    return out;
 }
