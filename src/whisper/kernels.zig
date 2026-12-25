@@ -12,6 +12,7 @@ const Id = spv.Id;
 
 pub const Pipelines = struct {
     linear_f16: rt.Pipeline,
+    gemm_f16: rt.Pipeline,
     layernorm: rt.Pipeline,
     add_inplace: rt.Pipeline,
     gelu_inplace: rt.Pipeline,
@@ -23,6 +24,8 @@ pub const Pipelines = struct {
     pub fn init(gpa: Allocator, ctx: *rt.Context) !Pipelines {
         const s_lin = try buildLinearF16(gpa);
         defer gpa.free(s_lin);
+        const s_gemm = try buildGemmF16(gpa);
+        defer gpa.free(s_gemm);
         const s_ln = try buildLayerNorm(gpa);
         defer gpa.free(s_ln);
         const s_add = try buildAddInplace(gpa);
@@ -41,6 +44,8 @@ pub const Pipelines = struct {
         var p: Pipelines = undefined;
         p.linear_f16 = try ctx.createPipeline(s_lin, 4, 16);
         errdefer p.linear_f16.deinit(ctx);
+        p.gemm_f16 = try ctx.createPipeline(s_gemm, 4, 16);
+        errdefer p.gemm_f16.deinit(ctx);
         p.layernorm = try ctx.createPipeline(s_ln, 4, 12);
         errdefer p.layernorm.deinit(ctx);
         p.add_inplace = try ctx.createPipeline(s_add, 2, 4);
@@ -59,6 +64,7 @@ pub const Pipelines = struct {
 
     pub fn deinit(self: *Pipelines, ctx: *rt.Context) void {
         self.linear_f16.deinit(ctx);
+        self.gemm_f16.deinit(ctx);
         self.layernorm.deinit(ctx);
         self.add_inplace.deinit(ctx);
         self.gelu_inplace.deinit(ctx);
@@ -125,6 +131,157 @@ pub fn buildLinearF16(gpa: Allocator) Allocator.Error![]u32 {
     }.run);
     try b.ret();
     return b.finish(gpa, 64, 1, 1);
+}
+
+/// Workgroup-tiled FP16 GEMM (`BM=64, BN=64, BK=16`, `local_size=(16, 16, 1)`, 4x4 register tile per thread).
+/// `Y[m, n] = (has_bias != 0 ? B[n] : 0) + sum_{k=0..K-1} X[m, k] * f32(W_f16[n, k])`
+/// Bindings: 0=X(f32), 1=W(u32 packed f16), 2=B(f32), 3=Y(f32).
+/// Push (16B): `{ M: u32, N: u32, K: u32, has_bias: u32 }`. Grid: `(ceil(N/64), ceil(M/64), 1)`.
+pub fn buildGemmF16(gpa: Allocator) Allocator.Error![]u32 {
+    var b = try Builder.init(gpa);
+    defer b.deinit();
+    const x_buf = try b.addStorageF32(0, 0);
+    const w_buf = try b.addStorageU32(0, 1);
+    const b_buf = try b.addStorageF32(0, 2);
+    const y_buf = try b.addStorageF32(0, 3);
+    const s_x = try b.addWorkgroupArray(b.t_f32, 64 * 16);
+    const s_w = try b.addWorkgroupArray(b.t_f32, 64 * 16);
+    _ = try b.addPushConstants(4);
+    const m_dim = try b.loadPushU32(0);
+    const n_dim = try b.loadPushU32(1);
+    const k_dim = try b.loadPushU32(2);
+    const has_bias = try b.loadPushU32(3);
+
+    const lx = try b.lid(0);
+    const ly = try b.lid(1);
+    const c16 = try b.constU32(16);
+    const c64 = try b.constU32(64);
+    const zero = try b.constF32(0.0);
+    const n0 = try b.binOp(Op.i_mul, b.t_u32, try b.wid(0), c64);
+    const m0 = try b.binOp(Op.i_mul, b.t_u32, try b.wid(1), c64);
+
+    var acc: [4][4]Id = undefined;
+    inline for (0..4) |r| {
+        inline for (0..4) |c| {
+            const v = try b.localVar(b.t_f32);
+            try b.store(v.id, zero);
+            acc[r][c] = v.id;
+        }
+    }
+
+    const KCtx = struct {
+        x: Id,
+        w: Id,
+        sx: Id,
+        sw: Id,
+        m_dim: Id,
+        n_dim: Id,
+        k_dim: Id,
+        m0: Id,
+        n0: Id,
+        lx: Id,
+        ly: Id,
+        c16: Id,
+        zero: Id,
+        acc: [4][4]Id,
+    };
+    try b.emitFor(b.c_u32_0, k_dim, c16, KCtx{
+        .x = x_buf,
+        .w = w_buf,
+        .sx = s_x,
+        .sw = s_w,
+        .m_dim = m_dim,
+        .n_dim = n_dim,
+        .k_dim = k_dim,
+        .m0 = m0,
+        .n0 = n0,
+        .lx = lx,
+        .ly = ly,
+        .c16 = c16,
+        .zero = zero,
+        .acc = acc,
+    }, struct {
+        fn stepK(sb: *Builder, k0: Id, kc: KCtx) Allocator.Error!void {
+            const gk = try sb.binOp(Op.i_add, sb.t_u32, k0, kc.lx);
+            const ok_k = try sb.binOp(Op.u_less_than, sb.t_bool, gk, kc.k_dim);
+            const safe_k = try sb.select(sb.t_u32, ok_k, gk, sb.c_u32_0);
+
+            // Cooperative load s_x[64, 16] and s_w[64, 16].
+            inline for (0..4) |r| {
+                const off_c = try sb.constU32(@intCast(r * 16));
+                const rm = try sb.binOp(Op.i_add, sb.t_u32, kc.ly, off_c);
+                const gm = try sb.binOp(Op.i_add, sb.t_u32, kc.m0, rm);
+                const ok_m = try sb.binOp(Op.u_less_than, sb.t_bool, gm, kc.m_dim);
+                const safe_m = try sb.select(sb.t_u32, ok_m, gm, sb.c_u32_0);
+                const x_idx = try sb.binOp(Op.i_add, sb.t_u32, try sb.binOp(Op.i_mul, sb.t_u32, safe_m, kc.k_dim), safe_k);
+                const x_val = try sb.select(sb.t_f32, try sb.binOp(Op.logical_and, sb.t_bool, ok_m, ok_k), try sb.loadBufF32(kc.x, x_idx), kc.zero);
+                const sx_idx = try sb.binOp(Op.i_add, sb.t_u32, try sb.binOp(Op.i_mul, sb.t_u32, rm, kc.c16), kc.lx);
+                try sb.storeWgF32(kc.sx, sx_idx, x_val);
+            }
+            inline for (0..4) |c| {
+                const off_c = try sb.constU32(@intCast(c * 16));
+                const rn = try sb.binOp(Op.i_add, sb.t_u32, kc.ly, off_c);
+                const gn = try sb.binOp(Op.i_add, sb.t_u32, kc.n0, rn);
+                const ok_n = try sb.binOp(Op.u_less_than, sb.t_bool, gn, kc.n_dim);
+                const safe_n = try sb.select(sb.t_u32, ok_n, gn, sb.c_u32_0);
+                const w_idx = try sb.binOp(Op.i_add, sb.t_u32, try sb.binOp(Op.i_mul, sb.t_u32, safe_n, kc.k_dim), safe_k);
+                const w_val = try sb.select(sb.t_f32, try sb.binOp(Op.logical_and, sb.t_bool, ok_n, ok_k), try sb.loadHalfF32(kc.w, w_idx), kc.zero);
+                const sw_idx = try sb.binOp(Op.i_add, sb.t_u32, try sb.binOp(Op.i_mul, sb.t_u32, rn, kc.c16), kc.lx);
+                try sb.storeWgF32(kc.sw, sw_idx, w_val);
+            }
+            try sb.workgroupBarrier();
+
+            try sb.emitFor(sb.c_u32_0, kc.c16, sb.c_u32_1, kc, struct {
+                fn stepKk(sb2: *Builder, kk: Id, ic: KCtx) Allocator.Error!void {
+                    var xv: [4]Id = undefined;
+                    var wv: [4]Id = undefined;
+                    inline for (0..4) |r| {
+                        const off_c = try sb2.constU32(@intCast(r * 16));
+                        const rm = try sb2.binOp(Op.i_add, sb2.t_u32, ic.ly, off_c);
+                        xv[r] = try sb2.loadWgF32(ic.sx, try sb2.binOp(Op.i_add, sb2.t_u32, try sb2.binOp(Op.i_mul, sb2.t_u32, rm, ic.c16), kk));
+                    }
+                    inline for (0..4) |c| {
+                        const off_c = try sb2.constU32(@intCast(c * 16));
+                        const rn = try sb2.binOp(Op.i_add, sb2.t_u32, ic.lx, off_c);
+                        wv[c] = try sb2.loadWgF32(ic.sw, try sb2.binOp(Op.i_add, sb2.t_u32, try sb2.binOp(Op.i_mul, sb2.t_u32, rn, ic.c16), kk));
+                    }
+                    inline for (0..4) |r| {
+                        inline for (0..4) |c| {
+                            const prod = try sb2.binOp(Op.f_mul, sb2.t_f32, xv[r], wv[c]);
+                            const cur = try sb2.load(sb2.t_f32, ic.acc[r][c]);
+                            try sb2.store(ic.acc[r][c], try sb2.binOp(Op.f_add, sb2.t_f32, cur, prod));
+                        }
+                    }
+                }
+            }.stepKk);
+            try sb.workgroupBarrier();
+        }
+    }.stepK);
+
+    // Epilogue: add optional bias and write valid Y[gm, gn] elements.
+    const use_b = try b.binOp(Op.i_not_equal, b.t_bool, has_bias, b.c_u32_0);
+    inline for (0..4) |c| {
+        const off_c = try b.constU32(@intCast(c * 16));
+        const gn = try b.binOp(Op.i_add, b.t_u32, n0, try b.binOp(Op.i_add, b.t_u32, lx, off_c));
+        const ok_n = try b.binOp(Op.u_less_than, b.t_bool, gn, n_dim);
+        const safe_n = try b.select(b.t_u32, ok_n, gn, b.c_u32_0);
+        const bias = try b.select(b.t_f32, try b.binOp(Op.logical_and, b.t_bool, use_b, ok_n), try b.loadBufF32(b_buf, safe_n), zero);
+        inline for (0..4) |r| {
+            const off_r = try b.constU32(@intCast(r * 16));
+            const gm = try b.binOp(Op.i_add, b.t_u32, m0, try b.binOp(Op.i_add, b.t_u32, ly, off_r));
+            const ok = try b.binOp(Op.logical_and, b.t_bool, try b.binOp(Op.u_less_than, b.t_bool, gm, m_dim), ok_n);
+            const OutCtx = struct { y: Id, gm: Id, gn: Id, n_dim: Id, acc: Id, bias: Id };
+            try b.emitIf(ok, OutCtx{ .y = y_buf, .gm = gm, .gn = gn, .n_dim = n_dim, .acc = acc[r][c], .bias = bias }, struct {
+                fn write(sb: *Builder, oc: OutCtx) Allocator.Error!void {
+                    const y_idx = try sb.binOp(Op.i_add, sb.t_u32, try sb.binOp(Op.i_mul, sb.t_u32, oc.gm, oc.n_dim), oc.gn);
+                    const val = try sb.binOp(Op.f_add, sb.t_f32, try sb.load(sb.t_f32, oc.acc), oc.bias);
+                    try sb.storeBufF32(oc.y, y_idx, val);
+                }
+            }.write);
+        }
+    }
+    try b.ret();
+    return b.finish(gpa, 16, 16, 1);
 }
 
 /// Row-wise LayerNorm over `[rows, D]`: one workgroup per row (local_x = 1 for simple, exact reduction).

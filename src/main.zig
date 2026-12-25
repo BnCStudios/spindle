@@ -182,6 +182,53 @@ pub fn main(init: std.process.Init) !void {
         }
         try out.print("matvec_f16 max_err={d:.6} ({d}x{d})\n", .{ mv_err, rows, cols });
         if (mv_err > 1e-3) return error.GpuTestFailed;
+
+        // Verify workgroup-tiled gemm_f16 with non-multiple-of-64 dimensions and bias.
+        const gemm_spv = try spindle.whisper.kernels.buildGemmF16(gpa);
+        defer gpa.free(gemm_spv);
+        var gemm_pipe = try ctx.createPipeline(gemm_spv, 4, 16);
+        defer gemm_pipe.deinit(&ctx);
+
+        const gm: usize = 70;
+        const gn: usize = 75;
+        const gk: usize = 48;
+        var gx_host: [gm * gk]f32 = undefined;
+        var gw_host: [gn * gk]f16 = undefined;
+        var gb_host: [gn]f32 = undefined;
+        var gy_host: [gm * gn]f32 = @splat(0);
+        for (&gx_host, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.11);
+        for (&gw_host, 0..) |*v, i| v.* = @floatCast(@cos(@as(f32, @floatFromInt(i)) * 0.05));
+        for (&gb_host, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.02 - 0.5;
+
+        var d_gx = try ctx.createBuffer(gx_host.len * 4, false);
+        defer d_gx.deinit(&ctx);
+        var d_gw = try ctx.createBuffer(gw_host.len * 2, false);
+        defer d_gw.deinit(&ctx);
+        var d_gb = try ctx.createBuffer(gb_host.len * 4, false);
+        defer d_gb.deinit(&ctx);
+        var d_gy = try ctx.createBuffer(gy_host.len * 4, false);
+        defer d_gy.deinit(&ctx);
+        try d_gx.upload(&ctx, std.mem.sliceAsBytes(&gx_host));
+        try d_gw.upload(&ctx, std.mem.sliceAsBytes(&gw_host));
+        try d_gb.upload(&ctx, std.mem.sliceAsBytes(&gb_host));
+
+        const GemmPc = extern struct { m: u32, n: u32, k: u32, has_bias: u32 };
+        const gpc: GemmPc = .{ .m = gm, .n = gn, .k = gk, .has_bias = 1 };
+        try ctx.beginBatch();
+        try ctx.dispatch(&gemm_pipe, &.{ &d_gx, &d_gw, &d_gb, &d_gy }, std.mem.asBytes(&gpc), (gn + 63) / 64, (gm + 63) / 64, 1);
+        try ctx.endBatch();
+        try d_gy.download(&ctx, std.mem.sliceAsBytes(&gy_host));
+
+        var gemm_err: f32 = 0;
+        for (0..gm) |mi| {
+            for (0..gn) |ni| {
+                var ref: f32 = gb_host[ni];
+                for (0..gk) |ki| ref += gx_host[mi * gk + ki] * @as(f32, @floatCast(gw_host[ni * gk + ki]));
+                gemm_err = @max(gemm_err, @abs(gy_host[mi * gn + ni] - ref));
+            }
+        }
+        try out.print("gemm_f16 max_err={d:.6} ({d}x{d}x{d})\n", .{ gemm_err, gm, gn, gk });
+        if (gemm_err > 1e-3) return error.GpuTestFailed;
         return;
     }
 
