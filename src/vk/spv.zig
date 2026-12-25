@@ -38,11 +38,15 @@ pub const BuiltIn = enum(u32) {
 
 pub const GlslExt = enum(u32) {
     f_abs = 4,
+    sin = 13,
+    cos = 14,
+    tanh = 21,
+    pow = 26,
     exp = 27,
+    log = 28,
     sqrt = 31,
     f_min = 37,
     f_max = 40,
-    tanh = 21,
     unpack_half_2x16 = 58,
 };
 

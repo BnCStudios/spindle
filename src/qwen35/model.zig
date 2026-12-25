@@ -1,0 +1,582 @@
+//! End-to-end pure-Zig Qwen3.5 2B hybrid Gated DeltaNet + GQA GPU engine on Vulkan Compute.
+//!
+//! Runs `openwhispr-text-edit-2b-v1-Q4_K_M.gguf` directly on the GPU with zero C/C++, zero `llama.cpp`,
+//! and zero external SDKs.
+const std = @import("std");
+const gguf = @import("../gguf.zig");
+const quant = @import("../quant.zig");
+const rt = @import("../vk/runtime.zig");
+const kernels = @import("kernels.zig");
+const tokenizer = @import("tokenizer.zig");
+const Allocator = std.mem.Allocator;
+
+const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CTX: usize = 2048;
+
+pub const DEFAULT_SYSTEM_PROMPT =
+    "You are a dictation text editor. Remove filler words (um, uh, like, you know), fix grammar, " ++
+    "punctuation, and capitalization. Preserve exact names, technical terms, and meaning. " ++
+    "Output ONLY the cleaned text with no preamble or explanation.";
+
+pub const GenerateOptions = struct {
+    max_tokens: usize = 256,
+    cancelled: ?*const std.atomic.Value(bool) = null,
+};
+
+pub const GenerateResult = struct {
+    text: []u8,
+    prompt_tokens: usize,
+    generated_tokens: usize,
+    prefill_ms: i64,
+    decode_ms: i64,
+};
+
+const QuantMat = struct {
+    buf: rt.Buffer,
+    kind: gguf.GgmlType,
+
+    fn deinit(self: *QuantMat, ctx: *rt.Context) void {
+        self.buf.deinit(ctx);
+    }
+};
+
+const Layer = struct {
+    is_full_attn: bool,
+
+    // Shared norms + SwiGLU MLP.
+    attn_norm: rt.Buffer,
+    post_attn_norm: rt.Buffer,
+    ffn_gate: QuantMat,
+    ffn_up: QuantMat,
+    ffn_down: QuantMat,
+
+    // DeltaNet weights & recurrent state (18 layers).
+    attn_qkv: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    attn_gate: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    ssm_conv1d: rt.Buffer = .{},
+    ssm_alpha: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    ssm_beta: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    ssm_a: rt.Buffer = .{},
+    ssm_dt_bias: rt.Buffer = .{},
+    ssm_norm: rt.Buffer = .{},
+    ssm_out: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    conv_state: rt.Buffer = .{},
+    ssm_state: rt.Buffer = .{},
+
+    // Full GQA attention weights & KV cache (6 layers).
+    attn_q: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    attn_k: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    attn_v: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    attn_q_norm: rt.Buffer = .{},
+    attn_k_norm: rt.Buffer = .{},
+    attn_output: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    k_cache: rt.Buffer = .{},
+    v_cache: rt.Buffer = .{},
+
+    fn deinit(self: *Layer, ctx: *rt.Context) void {
+        self.attn_norm.deinit(ctx);
+        self.post_attn_norm.deinit(ctx);
+        self.ffn_gate.deinit(ctx);
+        self.ffn_up.deinit(ctx);
+        self.ffn_down.deinit(ctx);
+        if (self.is_full_attn) {
+            self.attn_q.deinit(ctx);
+            self.attn_k.deinit(ctx);
+            self.attn_v.deinit(ctx);
+            self.attn_q_norm.deinit(ctx);
+            self.attn_k_norm.deinit(ctx);
+            self.attn_output.deinit(ctx);
+            self.k_cache.deinit(ctx);
+            self.v_cache.deinit(ctx);
+        } else {
+            self.attn_qkv.deinit(ctx);
+            self.attn_gate.deinit(ctx);
+            self.ssm_conv1d.deinit(ctx);
+            self.ssm_alpha.deinit(ctx);
+            self.ssm_beta.deinit(ctx);
+            self.ssm_a.deinit(ctx);
+            self.ssm_dt_bias.deinit(ctx);
+            self.ssm_norm.deinit(ctx);
+            self.ssm_out.deinit(ctx);
+            self.conv_state.deinit(ctx);
+            self.ssm_state.deinit(ctx);
+        }
+    }
+};
+
+pub const Model = struct {
+    gpa: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    ctx: rt.Context,
+    pipes: kernels.Pipelines,
+    tok: tokenizer.Tokenizer,
+
+    // Hyperparameters.
+    n_layer: usize,
+    n_embd: u32,
+    n_ff: u32,
+    n_vocab: u32,
+    n_head: u32,
+    n_kv_head: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    rope_freq_base: f32,
+    rms_eps: f32,
+    ssm_heads: u32,
+    ssm_hd: u32,
+    ssm_inner: u32,
+    ssm_qkv: u32,
+
+    // Embedding table (on VRAM for LM head + file offset for 1-row CPU Q6_K lookup).
+    tok_emb: QuantMat,
+    tok_emb_file_offset: u64,
+    tok_emb_row_bytes: usize,
+    output_norm: rt.Buffer,
+    layers: []Layer,
+
+    // Reusable scratch buffers.
+    x_buf: rt.Buffer,
+    n_buf: rt.Buffer,
+    proj_buf: rt.Buffer,
+    qkv_buf: rt.Buffer,
+    qkv_conv: rt.Buffer,
+    gate_buf: rt.Buffer,
+    alpha_buf: rt.Buffer,
+    beta_buf: rt.Buffer,
+    ssm_y: rt.Buffer,
+    ssm_yg: rt.Buffer,
+    q_full: rt.Buffer,
+    q_buf: rt.Buffer,
+    qg_buf: rt.Buffer,
+    k_buf: rt.Buffer,
+    v_buf: rt.Buffer,
+    attn_out: rt.Buffer,
+    ff_gate: rt.Buffer,
+    ff_up: rt.Buffer,
+    ff_mid: rt.Buffer,
+    logits: rt.Buffer,
+
+    // Reusable host buffers for resetState / embedding lookup / logits.
+    zero_state_host: []u8,
+    emb_row_raw: []u8,
+    emb_row_f32: []f32,
+    logits_host: []f32,
+
+    pub fn load(gpa: Allocator, io: std.Io, path: []const u8, device_index: ?usize) !Model {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+
+        const hdr_buf = try gpa.alloc(u8, HEADER_READ_BYTES);
+        defer gpa.free(hdr_buf);
+        const n_read = try file.readPositionalAll(io, hdr_buf, 0);
+        const hdr_bytes = hdr_buf[0..n_read];
+
+        const header = try gpa.create(gguf.Header);
+        defer gpa.destroy(header);
+        try gguf.parseInto(hdr_bytes, header);
+
+        var tok = try tokenizer.Tokenizer.loadFromGgufBytes(gpa, hdr_bytes);
+        errdefer tok.deinit();
+
+        const n_layer: usize = @intCast(header.getU64("qwen35.block_count") orelse return error.MissingMetadata);
+        const n_embd: u32 = @intCast(header.getU64("qwen35.embedding_length") orelse return error.MissingMetadata);
+        const n_ff: u32 = @intCast(header.getU64("qwen35.feed_forward_length") orelse return error.MissingMetadata);
+        const n_head: u32 = @intCast(header.getU64("qwen35.attention.head_count") orelse return error.MissingMetadata);
+        const n_kv_head: u32 = @intCast(header.getU64("qwen35.attention.head_count_kv") orelse return error.MissingMetadata);
+        const head_dim: u32 = @intCast(header.getU64("qwen35.attention.key_length") orelse 256);
+        const rotary_dim: u32 = @intCast(header.getU64("qwen35.rope.dimension_count") orelse 64);
+        const rope_freq_base: f32 = @floatCast(header.getF64("qwen35.rope.freq_base") orelse 10_000_000.0);
+        const rms_eps: f32 = @floatCast(header.getF64("qwen35.attention.layer_norm_rms_epsilon") orelse 1.0e-6);
+        const full_interval: usize = @intCast(header.getU64("qwen35.full_attention_interval") orelse 4);
+        const ssm_heads: u32 = @intCast(header.getU64("qwen35.ssm.group_count") orelse 16);
+        const ssm_hd: u32 = @intCast(header.getU64("qwen35.ssm.state_size") orelse 128);
+        const ssm_inner: u32 = @intCast(header.getU64("qwen35.ssm.inner_size") orelse (ssm_heads * ssm_hd));
+        const ssm_qkv: u32 = ssm_inner * 3;
+        const n_vocab: u32 = @intCast(tok.vocab.len);
+
+        var ctx = try rt.Context.init(gpa, device_index);
+        errdefer ctx.deinit();
+
+        var pipes = try kernels.Pipelines.init(gpa, &ctx);
+        errdefer pipes.deinit(&ctx);
+
+        const uploadRaw = struct {
+            fn f32Buf(g: Allocator, io_h: std.Io, f: std.Io.File, h: *const gguf.Header, c: *rt.Context, name: []const u8) !rt.Buffer {
+                const ti = findTensor(h, name) orelse return error.MissingTensor;
+                const bs: usize = @intCast((try ti.byteSize()) orelse return error.InvalidTensor);
+                const raw = try g.alloc(u8, bs);
+                defer g.free(raw);
+                if (try f.readPositionalAll(io_h, raw, h.data_offset + ti.offset) != bs) return error.Truncated;
+                const padded = (bs + 3) & ~@as(usize, 3);
+                var buf = try c.createBuffer(padded, false);
+                errdefer buf.deinit(c);
+                try buf.upload(c, raw);
+                return buf;
+            }
+            fn quantMat(g: Allocator, io_h: std.Io, f: std.Io.File, h: *const gguf.Header, c: *rt.Context, name: []const u8) !QuantMat {
+                const ti = findTensor(h, name) orelse return error.MissingTensor;
+                if (ti.ggml_type != .q4_k and ti.ggml_type != .q6_k) return error.UnsupportedQuant;
+                const bs: usize = @intCast((try ti.byteSize()) orelse return error.InvalidTensor);
+                const raw = try g.alloc(u8, bs);
+                defer g.free(raw);
+                if (try f.readPositionalAll(io_h, raw, h.data_offset + ti.offset) != bs) return error.Truncated;
+                const padded = (bs + 3) & ~@as(usize, 3);
+                var buf = try c.createBuffer(padded, false);
+                errdefer buf.deinit(c);
+                try buf.upload(c, raw);
+                return .{ .buf = buf, .kind = ti.ggml_type };
+            }
+        };
+
+        const tok_ti = findTensor(header, "token_embd.weight") orelse return error.MissingTensor;
+        const tok_emb = try uploadRaw.quantMat(gpa, io, file, header, &ctx, "token_embd.weight");
+        const tok_emb_file_offset = header.data_offset + tok_ti.offset;
+        const tok_emb_row_bytes: usize = (@as(usize, n_embd) / 256) * @sizeOf(quant.Q6_KBlock);
+        const output_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, "output_norm.weight");
+
+        const ssm_state_bytes: usize = @as(usize, ssm_heads) * ssm_hd * ssm_hd * 4;
+        const conv_state_bytes: usize = 3 * @as(usize, ssm_qkv) * 4;
+        const kv_cache_bytes: usize = MAX_CTX * @as(usize, n_kv_head) * head_dim * 4;
+
+        var name_buf: [128]u8 = undefined;
+        const layers = try gpa.alloc(Layer, n_layer);
+        errdefer gpa.free(layers);
+        for (layers, 0..) |*l, i| {
+            const is_full = ((i + 1) % full_interval) == 0;
+            l.* = .{
+                .is_full_attn = is_full,
+                .attn_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_norm.weight", .{i})),
+                .post_attn_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.post_attention_norm.weight", .{i})),
+                .ffn_gate = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate.weight", .{i})),
+                .ffn_up = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up.weight", .{i})),
+                .ffn_down = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down.weight", .{i})),
+            };
+            if (is_full) {
+                l.attn_q = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q.weight", .{i}));
+                l.attn_k = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k.weight", .{i}));
+                l.attn_v = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_v.weight", .{i}));
+                l.attn_q_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q_norm.weight", .{i}));
+                l.attn_k_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k_norm.weight", .{i}));
+                l.attn_output = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_output.weight", .{i}));
+                l.k_cache = try ctx.createBuffer(kv_cache_bytes, false);
+                l.v_cache = try ctx.createBuffer(kv_cache_bytes, false);
+            } else {
+                l.attn_qkv = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_qkv.weight", .{i}));
+                l.attn_gate = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_gate.weight", .{i}));
+                l.ssm_conv1d = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_conv1d.weight", .{i}));
+                l.ssm_alpha = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_alpha.weight", .{i}));
+                l.ssm_beta = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_beta.weight", .{i}));
+                l.ssm_a = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_a", .{i}));
+                l.ssm_dt_bias = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_dt.bias", .{i}));
+                l.ssm_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_norm.weight", .{i}));
+                l.ssm_out = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_out.weight", .{i}));
+                l.conv_state = try ctx.createBuffer(conv_state_bytes, false);
+                l.ssm_state = try ctx.createBuffer(ssm_state_bytes, false);
+            }
+        }
+
+        // Allocate all scratch buffers BEFORE returning `.ctx = ctx` by value.
+        const x_buf = try ctx.createBuffer(@as(u64, n_embd) * 4, false);
+        const n_buf = try ctx.createBuffer(@as(u64, n_embd) * 4, false);
+        const proj_buf = try ctx.createBuffer(@as(u64, n_embd) * 4, false);
+        const qkv_buf = try ctx.createBuffer(@as(u64, ssm_qkv) * 4, false);
+        const qkv_conv = try ctx.createBuffer(@as(u64, ssm_qkv) * 4, false);
+        const gate_buf = try ctx.createBuffer(@as(u64, ssm_inner) * 4, false);
+        const alpha_buf = try ctx.createBuffer(@as(u64, ssm_heads) * 4, false);
+        const beta_buf = try ctx.createBuffer(@as(u64, ssm_heads) * 4, false);
+        const ssm_y = try ctx.createBuffer(@as(u64, ssm_inner) * 4, false);
+        const ssm_yg = try ctx.createBuffer(@as(u64, ssm_inner) * 4, false);
+        const q_full = try ctx.createBuffer(@as(u64, n_head) * head_dim * 2 * 4, false);
+        const q_buf = try ctx.createBuffer(@as(u64, n_head) * head_dim * 4, false);
+        const qg_buf = try ctx.createBuffer(@as(u64, n_head) * head_dim * 4, false);
+        const k_buf = try ctx.createBuffer(@as(u64, n_kv_head) * head_dim * 4, false);
+        const v_buf = try ctx.createBuffer(@as(u64, n_kv_head) * head_dim * 4, false);
+        const attn_out = try ctx.createBuffer(@as(u64, n_head) * head_dim * 4, false);
+        const ff_gate = try ctx.createBuffer(@as(u64, n_ff) * 4, false);
+        const ff_up = try ctx.createBuffer(@as(u64, n_ff) * 4, false);
+        const ff_mid = try ctx.createBuffer(@as(u64, n_ff) * 4, false);
+        const logits = try ctx.createBuffer(@as(u64, n_vocab) * 4, true);
+
+        const zero_state_host = try gpa.alloc(u8, @max(ssm_state_bytes, conv_state_bytes));
+        @memset(zero_state_host, 0);
+        const emb_row_raw = try gpa.alloc(u8, tok_emb_row_bytes);
+        const emb_row_f32 = try gpa.alloc(f32, n_embd);
+        const logits_host = try gpa.alloc(f32, n_vocab);
+
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .file = file,
+            .ctx = ctx,
+            .pipes = pipes,
+            .tok = tok,
+            .n_layer = n_layer,
+            .n_embd = n_embd,
+            .n_ff = n_ff,
+            .n_vocab = n_vocab,
+            .n_head = n_head,
+            .n_kv_head = n_kv_head,
+            .head_dim = head_dim,
+            .rotary_dim = rotary_dim,
+            .rope_freq_base = rope_freq_base,
+            .rms_eps = rms_eps,
+            .ssm_heads = ssm_heads,
+            .ssm_hd = ssm_hd,
+            .ssm_inner = ssm_inner,
+            .ssm_qkv = ssm_qkv,
+            .tok_emb = tok_emb,
+            .tok_emb_file_offset = tok_emb_file_offset,
+            .tok_emb_row_bytes = tok_emb_row_bytes,
+            .output_norm = output_norm,
+            .layers = layers,
+            .x_buf = x_buf,
+            .n_buf = n_buf,
+            .proj_buf = proj_buf,
+            .qkv_buf = qkv_buf,
+            .qkv_conv = qkv_conv,
+            .gate_buf = gate_buf,
+            .alpha_buf = alpha_buf,
+            .beta_buf = beta_buf,
+            .ssm_y = ssm_y,
+            .ssm_yg = ssm_yg,
+            .q_full = q_full,
+            .q_buf = q_buf,
+            .qg_buf = qg_buf,
+            .k_buf = k_buf,
+            .v_buf = v_buf,
+            .attn_out = attn_out,
+            .ff_gate = ff_gate,
+            .ff_up = ff_up,
+            .ff_mid = ff_mid,
+            .logits = logits,
+            .zero_state_host = zero_state_host,
+            .emb_row_raw = emb_row_raw,
+            .emb_row_f32 = emb_row_f32,
+            .logits_host = logits_host,
+        };
+    }
+
+    pub fn deinit(self: *Model) void {
+        self.gpa.free(self.logits_host);
+        self.gpa.free(self.emb_row_f32);
+        self.gpa.free(self.emb_row_raw);
+        self.gpa.free(self.zero_state_host);
+
+        self.logits.deinit(&self.ctx);
+        self.ff_mid.deinit(&self.ctx);
+        self.ff_up.deinit(&self.ctx);
+        self.ff_gate.deinit(&self.ctx);
+        self.attn_out.deinit(&self.ctx);
+        self.v_buf.deinit(&self.ctx);
+        self.k_buf.deinit(&self.ctx);
+        self.qg_buf.deinit(&self.ctx);
+        self.q_buf.deinit(&self.ctx);
+        self.q_full.deinit(&self.ctx);
+        self.ssm_yg.deinit(&self.ctx);
+        self.ssm_y.deinit(&self.ctx);
+        self.beta_buf.deinit(&self.ctx);
+        self.alpha_buf.deinit(&self.ctx);
+        self.gate_buf.deinit(&self.ctx);
+        self.qkv_conv.deinit(&self.ctx);
+        self.qkv_buf.deinit(&self.ctx);
+        self.proj_buf.deinit(&self.ctx);
+        self.n_buf.deinit(&self.ctx);
+        self.x_buf.deinit(&self.ctx);
+
+        for (self.layers) |*l| l.deinit(&self.ctx);
+        self.gpa.free(self.layers);
+        self.output_norm.deinit(&self.ctx);
+        self.tok_emb.deinit(&self.ctx);
+        self.pipes.deinit(&self.ctx);
+        self.tok.deinit();
+        self.ctx.deinit();
+        self.file.close(self.io);
+        self.* = undefined;
+    }
+
+    pub fn resetState(self: *Model) !void {
+        const ssm_bytes: usize = @as(usize, self.ssm_heads) * self.ssm_hd * self.ssm_hd * 4;
+        const conv_bytes: usize = 3 * @as(usize, self.ssm_qkv) * 4;
+        for (self.layers) |*l| {
+            if (!l.is_full_attn) {
+                try l.conv_state.upload(&self.ctx, self.zero_state_host[0..conv_bytes]);
+                try l.ssm_state.upload(&self.ctx, self.zero_state_host[0..ssm_bytes]);
+            }
+        }
+    }
+
+    fn dispatchMatvec(self: *Model, x: *const rt.Buffer, w: *const QuantMat, y: *const rt.Buffer, n: u32, k: u32) !void {
+        const Pc = extern struct { n: u32, k: u32, grid_x_stride: u32 };
+        const stride = kernels.DEFAULT_GRID_X_STRIDE;
+        const pc: Pc = .{ .n = n, .k = k, .grid_x_stride = stride };
+        const gx = @min(n, stride);
+        const gy = (n + stride - 1) / stride;
+        const pipe = if (w.kind == .q6_k) &self.pipes.matvec_q6k else &self.pipes.matvec_q4k;
+        try self.ctx.dispatch(pipe, &.{ x, &w.buf, y }, std.mem.asBytes(&pc), gx, gy, 1);
+    }
+
+    fn forwardToken(self: *Model, tok_id: u32, pos: u32, compute_logits: bool) !void {
+        // 1. Dequantize single token embedding row (Q6_K) on CPU and upload to x_buf.
+        const off = self.tok_emb_file_offset + @as(u64, tok_id) * self.tok_emb_row_bytes;
+        if (try self.file.readPositionalAll(self.io, self.emb_row_raw, off) != self.tok_emb_row_bytes) return error.Truncated;
+        const n_blocks = @as(usize, self.n_embd) / 256;
+        for (0..n_blocks) |bi| {
+            const blk_ptr: *const quant.Q6_KBlock = @ptrCast(@alignCast(self.emb_row_raw[bi * @sizeOf(quant.Q6_KBlock) ..][0..@sizeOf(quant.Q6_KBlock)]));
+            quant.dequantQ6_KBlock(blk_ptr, self.emb_row_f32[bi * 256 ..][0..256]);
+        }
+        try self.x_buf.upload(&self.ctx, std.mem.sliceAsBytes(self.emb_row_f32));
+
+        // 2. Batch all 24 layers into a single GPU command buffer.
+        const RmsPc = extern struct { rows: u32, d: u32, eps: f32 };
+        const DeltaPc = extern struct { n_head: u32, hd: u32, eps: f32 };
+        const SplitPc = extern struct { n_head: u32, hd: u32 };
+        const RopePc = extern struct { n_head: u32, hd: u32, rotary_dim: u32, pos: u32, freq_base: f32 };
+        const CopyPc = extern struct { d: u32, pos: u32 };
+        const GqaPc = extern struct { kv_len: u32, n_head: u32, n_kv_head: u32, hd: u32, scale: f32, pad: u32 };
+
+        const q_dim = self.n_head * self.head_dim;
+        const kv_dim = self.n_kv_head * self.head_dim;
+        const gqa_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
+
+        try self.ctx.beginBatch();
+        for (self.layers) |*l| {
+            const rms_embd: RmsPc = .{ .rows = 1, .d = self.n_embd, .eps = self.rms_eps };
+            try self.ctx.dispatch(&self.pipes.rmsnorm, &.{ &self.x_buf, &l.attn_norm, &self.n_buf }, std.mem.asBytes(&rms_embd), 1, 1, 1);
+
+            if (!l.is_full_attn) {
+                try self.dispatchMatvec(&self.n_buf, &l.attn_qkv, &self.qkv_buf, self.ssm_qkv, self.n_embd);
+                try self.dispatchMatvec(&self.n_buf, &l.attn_gate, &self.gate_buf, self.ssm_inner, self.n_embd);
+                try self.dispatchMatvec(&self.n_buf, &l.ssm_alpha, &self.alpha_buf, self.ssm_heads, self.n_embd);
+                try self.dispatchMatvec(&self.n_buf, &l.ssm_beta, &self.beta_buf, self.ssm_heads, self.n_embd);
+
+                try self.ctx.dispatch(&self.pipes.ssm_conv1d_silu, &.{ &self.qkv_buf, &l.conv_state, &l.ssm_conv1d, &self.qkv_conv }, std.mem.asBytes(&self.ssm_qkv), (self.ssm_qkv + 63) / 64, 1, 1);
+                const dpc: DeltaPc = .{ .n_head = self.ssm_heads, .hd = self.ssm_hd, .eps = self.rms_eps };
+                try self.ctx.dispatch(&self.pipes.deltanet_step, &.{ &self.qkv_conv, &self.alpha_buf, &self.beta_buf, &l.ssm_a, &l.ssm_dt_bias, &l.ssm_state, &self.ssm_y }, std.mem.asBytes(&dpc), self.ssm_hd, self.ssm_heads, 1);
+
+                const rms_ssm: RmsPc = .{ .rows = self.ssm_heads, .d = self.ssm_hd, .eps = self.rms_eps };
+                try self.ctx.dispatch(&self.pipes.rmsnorm_gated_silu, &.{ &self.ssm_y, &l.ssm_norm, &self.gate_buf, &self.ssm_yg }, std.mem.asBytes(&rms_ssm), self.ssm_heads, 1, 1);
+                try self.dispatchMatvec(&self.ssm_yg, &l.ssm_out, &self.proj_buf, self.n_embd, self.ssm_inner);
+            } else {
+                try self.dispatchMatvec(&self.n_buf, &l.attn_q, &self.q_full, q_dim * 2, self.n_embd);
+                try self.dispatchMatvec(&self.n_buf, &l.attn_k, &self.k_buf, kv_dim, self.n_embd);
+                try self.dispatchMatvec(&self.n_buf, &l.attn_v, &self.v_buf, kv_dim, self.n_embd);
+
+                const spc: SplitPc = .{ .n_head = self.n_head, .hd = self.head_dim };
+                try self.ctx.dispatch(&self.pipes.split_q_gate, &.{ &self.q_full, &self.q_buf, &self.qg_buf }, std.mem.asBytes(&spc), (q_dim + 63) / 64, 1, 1);
+
+                const rms_q: RmsPc = .{ .rows = self.n_head, .d = self.head_dim, .eps = self.rms_eps };
+                const rms_k: RmsPc = .{ .rows = self.n_kv_head, .d = self.head_dim, .eps = self.rms_eps };
+                try self.ctx.dispatch(&self.pipes.rmsnorm, &.{ &self.q_buf, &l.attn_q_norm, &self.q_buf }, std.mem.asBytes(&rms_q), self.n_head, 1, 1);
+                try self.ctx.dispatch(&self.pipes.rmsnorm, &.{ &self.k_buf, &l.attn_k_norm, &self.k_buf }, std.mem.asBytes(&rms_k), self.n_kv_head, 1, 1);
+
+                const rq: RopePc = .{ .n_head = self.n_head, .hd = self.head_dim, .rotary_dim = self.rotary_dim, .pos = pos, .freq_base = self.rope_freq_base };
+                const rk: RopePc = .{ .n_head = self.n_kv_head, .hd = self.head_dim, .rotary_dim = self.rotary_dim, .pos = pos, .freq_base = self.rope_freq_base };
+                try self.ctx.dispatch(&self.pipes.rope_neox_partial, &.{&self.q_buf}, std.mem.asBytes(&rq), self.n_head, 1, 1);
+                try self.ctx.dispatch(&self.pipes.rope_neox_partial, &.{&self.k_buf}, std.mem.asBytes(&rk), self.n_kv_head, 1, 1);
+
+                const cpc: CopyPc = .{ .d = kv_dim, .pos = pos };
+                try self.ctx.dispatch(&self.pipes.copy_kv, &.{ &self.k_buf, &l.k_cache }, std.mem.asBytes(&cpc), (kv_dim + 63) / 64, 1, 1);
+                try self.ctx.dispatch(&self.pipes.copy_kv, &.{ &self.v_buf, &l.v_cache }, std.mem.asBytes(&cpc), (kv_dim + 63) / 64, 1, 1);
+
+                const gpc: GqaPc = .{ .kv_len = pos + 1, .n_head = self.n_head, .n_kv_head = self.n_kv_head, .hd = self.head_dim, .scale = gqa_scale, .pad = 0 };
+                try self.ctx.dispatch(&self.pipes.gqa_attn_gated, &.{ &self.q_buf, &l.k_cache, &l.v_cache, &self.qg_buf, &self.attn_out }, std.mem.asBytes(&gpc), self.n_head, 1, 1);
+                try self.dispatchMatvec(&self.attn_out, &l.attn_output, &self.proj_buf, self.n_embd, q_dim);
+            }
+
+            try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.x_buf, &self.proj_buf }, std.mem.asBytes(&self.n_embd), (self.n_embd + 63) / 64, 1, 1);
+
+            // SwiGLU MLP.
+            try self.ctx.dispatch(&self.pipes.rmsnorm, &.{ &self.x_buf, &l.post_attn_norm, &self.n_buf }, std.mem.asBytes(&rms_embd), 1, 1, 1);
+            try self.dispatchMatvec(&self.n_buf, &l.ffn_gate, &self.ff_gate, self.n_ff, self.n_embd);
+            try self.dispatchMatvec(&self.n_buf, &l.ffn_up, &self.ff_up, self.n_ff, self.n_embd);
+            try self.ctx.dispatch(&self.pipes.swiglu_mul, &.{ &self.ff_gate, &self.ff_up, &self.ff_mid }, std.mem.asBytes(&self.n_ff), (self.n_ff + 63) / 64, 1, 1);
+            try self.dispatchMatvec(&self.ff_mid, &l.ffn_down, &self.proj_buf, self.n_embd, self.n_ff);
+            try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.x_buf, &self.proj_buf }, std.mem.asBytes(&self.n_embd), (self.n_embd + 63) / 64, 1, 1);
+        }
+
+        if (compute_logits) {
+            const rms_embd: RmsPc = .{ .rows = 1, .d = self.n_embd, .eps = self.rms_eps };
+            try self.ctx.dispatch(&self.pipes.rmsnorm, &.{ &self.x_buf, &self.output_norm, &self.n_buf }, std.mem.asBytes(&rms_embd), 1, 1, 1);
+            try self.dispatchMatvec(&self.n_buf, &self.tok_emb, &self.logits, self.n_vocab, self.n_embd);
+        }
+        try self.ctx.endBatch();
+    }
+
+    pub fn editTranscript(self: *Model, system_prompt: []const u8, raw_text: []const u8, opts: GenerateOptions) !GenerateResult {
+        try self.resetState();
+
+        var prompt: std.ArrayList(u8) = .empty;
+        defer prompt.deinit(self.gpa);
+        try prompt.appendSlice(self.gpa, "<|im_start|>system\n");
+        try prompt.appendSlice(self.gpa, system_prompt);
+        try prompt.appendSlice(self.gpa, "<|im_end|>\n<|im_start|>user\n");
+        try prompt.appendSlice(self.gpa, raw_text);
+        try prompt.appendSlice(self.gpa, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+
+        const ptoks = try self.tok.encode(self.gpa, prompt.items);
+        defer self.gpa.free(ptoks);
+
+        const t0 = std.Io.Timestamp.now(self.io, .awake);
+        var pos: u32 = 0;
+        for (ptoks, 0..) |tid, i| {
+            if (opts.cancelled) |cf| if (cf.load(.acquire)) return error.Canceled;
+            if (pos >= MAX_CTX) break;
+            try self.forwardToken(tid, pos, i + 1 == ptoks.len);
+            pos += 1;
+        }
+        const t1 = std.Io.Timestamp.now(self.io, .awake);
+
+        var gen: std.ArrayList(u32) = .empty;
+        defer gen.deinit(self.gpa);
+
+        const max_gen = @min(opts.max_tokens, MAX_CTX -| @as(usize, pos));
+        for (0..max_gen) |_| {
+            if (opts.cancelled) |cf| if (cf.load(.acquire)) return error.Canceled;
+            try self.logits.download(&self.ctx, std.mem.sliceAsBytes(self.logits_host));
+            var best_id: u32 = self.tok.eos_token_id;
+            var best_val: f32 = -1.0e30;
+            for (self.logits_host, 0..) |v, id| {
+                if (v > best_val) {
+                    best_val = v;
+                    best_id = @intCast(id);
+                }
+            }
+            if (best_id == tokenizer.SPECIAL_IM_END or best_id == tokenizer.SPECIAL_ENDOFTEXT) break;
+            try gen.append(self.gpa, best_id);
+
+            // Repetition guard: stop if last 8 tokens are identical.
+            if (gen.items.len >= 8) {
+                const tail = gen.items[gen.items.len - 8 ..];
+                var all_eq = true;
+                for (tail[1..]) |t| if (t != tail[0]) {
+                    all_eq = false;
+                    break;
+                };
+                if (all_eq) break;
+            }
+            if (pos >= MAX_CTX) break;
+            try self.forwardToken(best_id, pos, true);
+            pos += 1;
+        }
+        const t2 = std.Io.Timestamp.now(self.io, .awake);
+
+        const raw_out = try self.tok.decode(self.gpa, gen.items);
+        defer self.gpa.free(raw_out);
+        const trimmed = std.mem.trim(u8, raw_out, " \t\r\n");
+        return .{
+            .text = try self.gpa.dupe(u8, trimmed),
+            .prompt_tokens = ptoks.len,
+            .generated_tokens = gen.items.len,
+            .prefill_ms = t0.durationTo(t1).toMilliseconds(),
+            .decode_ms = t1.durationTo(t2).toMilliseconds(),
+        };
+    }
+};
+
+fn findTensor(header: *const gguf.Header, name: []const u8) ?*const gguf.TensorInfo {
+    for (header.tensors[0..header.tensor_len]) |*t| {
+        if (std.mem.eql(u8, t.name(), name)) return t;
+    }
+    return null;
+}
