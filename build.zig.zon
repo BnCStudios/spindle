@@ -1,0 +1,14 @@
+.{
+    .name = .spindle,
+    .version = "0.1.0",
+    .fingerprint = 0xbf5b5f85bb8155c0,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "docs",
+        "README.md",
+    },
+}

@@ -1,0 +1,232 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const VK_SUCCESS: i32 = 0;
+pub const VK_INCOMPLETE: i32 = 5;
+pub const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
+pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
+pub const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+pub const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
+pub const MAX_DEVICES: usize = 8;
+pub const MAX_EXTS: usize = 512;
+
+pub const VkInstance = ?*opaque {};
+pub const VkPhysicalDevice = ?*opaque {};
+pub const VkAllocationCallbacks = opaque {};
+
+pub const VkApplicationInfo = extern struct {
+    sType: u32 = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+    pNext: ?*const anyopaque = null,
+    pApplicationName: ?[*:0]const u8 = null,
+    applicationVersion: u32 = 0,
+    pEngineName: ?[*:0]const u8 = null,
+    engineVersion: u32 = 0,
+    apiVersion: u32 = VK_API_VERSION_1_2,
+};
+
+pub const VkInstanceCreateInfo = extern struct {
+    sType: u32 = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    pApplicationInfo: ?*const VkApplicationInfo = null,
+    enabledLayerCount: u32 = 0,
+    ppEnabledLayerNames: ?[*]const [*:0]const u8 = null,
+    enabledExtensionCount: u32 = 0,
+    ppEnabledExtensionNames: ?[*]const [*:0]const u8 = null,
+};
+
+pub const VkPhysicalDeviceLimits = extern struct {
+    raw: [504]u8,
+};
+
+pub const VkPhysicalDeviceSparseProperties = extern struct {
+    raw: [20]u8,
+};
+
+pub const VkPhysicalDeviceProperties = extern struct {
+    apiVersion: u32,
+    driverVersion: u32,
+    vendorID: u32,
+    deviceID: u32,
+    deviceType: u32,
+    deviceName: [256]u8,
+    pipelineCacheUUID: [16]u8,
+    limits: VkPhysicalDeviceLimits,
+    sparseProperties: VkPhysicalDeviceSparseProperties,
+};
+
+pub const VkMemoryType = extern struct {
+    propertyFlags: u32,
+    heapIndex: u32,
+};
+
+pub const VkMemoryHeap = extern struct {
+    size: u64,
+    flags: u32,
+};
+
+pub const VkPhysicalDeviceMemoryProperties = extern struct {
+    memoryTypeCount: u32,
+    memoryTypes: [32]VkMemoryType,
+    memoryHeapCount: u32,
+    memoryHeaps: [16]VkMemoryHeap,
+};
+
+pub const VkExtensionProperties = extern struct {
+    extensionName: [256]u8,
+    specVersion: u32,
+};
+
+const PfnCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*const VkAllocationCallbacks, *VkInstance) callconv(.c) i32;
+const PfnDestroyInstance = *const fn (VkInstance, ?*const VkAllocationCallbacks) callconv(.c) void;
+const PfnEnumeratePhysicalDevices = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(.c) i32;
+const PfnGetPhysicalDeviceProperties = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties) callconv(.c) void;
+const PfnGetPhysicalDeviceMemoryProperties = *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(.c) void;
+const PfnEnumerateDeviceExtensionProperties = *const fn (VkPhysicalDevice, ?[*:0]const u8, *u32, ?[*]VkExtensionProperties) callconv(.c) i32;
+
+pub const DeviceInfo = struct {
+    name_buf: [256]u8 = @splat(0),
+    name_len: usize = 0,
+    vendor_id: u32 = 0,
+    device_id: u32 = 0,
+    device_type: u32 = 0,
+    api_version: u32 = 0,
+    driver_version: u32 = 0,
+    vram_mib: u64 = 0,
+    has_coopmat: bool = false,
+    has_fp16_int8: bool = false,
+    has_int_dot: bool = false,
+    has_subgroup_size_ctrl: bool = false,
+
+    pub fn name(self: *const DeviceInfo) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    pub fn isDiscrete(self: *const DeviceInfo) bool {
+        return self.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    }
+};
+
+pub const ProbeError = error{
+    LibraryNotFound,
+    SymbolMissing,
+    CreateInstanceFailed,
+    EnumerateFailed,
+};
+
+const WinLib = struct {
+    extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(module: *anyopaque, proc_name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn FreeLibrary(module: *anyopaque) callconv(.winapi) i32;
+};
+
+const NativeLib = struct {
+    win: if (builtin.os.tag == .windows) *anyopaque else void,
+    dyn: if (builtin.os.tag == .windows) void else std.DynLib,
+
+    fn open(comptime name: [:0]const u8) ProbeError!NativeLib {
+        if (builtin.os.tag == .windows) {
+            const h = WinLib.LoadLibraryA(name.ptr) orelse return error.LibraryNotFound;
+            return .{ .win = h, .dyn = {} };
+        }
+        const d = std.DynLib.open(name) catch return error.LibraryNotFound;
+        return .{ .win = {}, .dyn = d };
+    }
+
+    fn close(self: *NativeLib) void {
+        if (builtin.os.tag == .windows) {
+            _ = WinLib.FreeLibrary(self.win);
+        } else {
+            self.dyn.close();
+        }
+    }
+
+    fn lookup(self: *NativeLib, comptime T: type, comptime proc: [:0]const u8) ?T {
+        if (builtin.os.tag == .windows) {
+            const raw = WinLib.GetProcAddress(self.win, proc.ptr) orelse return null;
+            return @ptrCast(@alignCast(raw));
+        }
+        return self.dyn.lookup(T, proc);
+    }
+};
+
+pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
+    const lib_name = if (builtin.os.tag == .windows) "vulkan-1.dll" else "libvulkan.so.1";
+    var lib = try NativeLib.open(lib_name);
+    defer lib.close();
+
+    const vkCreateInstance = lib.lookup(PfnCreateInstance, "vkCreateInstance") orelse return error.SymbolMissing;
+    const vkDestroyInstance = lib.lookup(PfnDestroyInstance, "vkDestroyInstance") orelse return error.SymbolMissing;
+    const vkEnumPhys = lib.lookup(PfnEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices") orelse return error.SymbolMissing;
+    const vkGetProps = lib.lookup(PfnGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties") orelse return error.SymbolMissing;
+    const vkGetMemProps = lib.lookup(PfnGetPhysicalDeviceMemoryProperties, "vkGetPhysicalDeviceMemoryProperties") orelse return error.SymbolMissing;
+    const vkEnumExts = lib.lookup(PfnEnumerateDeviceExtensionProperties, "vkEnumerateDeviceExtensionProperties") orelse return error.SymbolMissing;
+
+    const app = VkApplicationInfo{ .pApplicationName = "spindle", .pEngineName = "spindle", .apiVersion = VK_API_VERSION_1_2 };
+    const ci = VkInstanceCreateInfo{ .pApplicationInfo = &app };
+    var instance: VkInstance = null;
+    if (vkCreateInstance(&ci, null, &instance) != VK_SUCCESS) return error.CreateInstanceFailed;
+    defer vkDestroyInstance(instance, null);
+
+    var count: u32 = 0;
+    if (vkEnumPhys(instance, &count, null) != VK_SUCCESS) return error.EnumerateFailed;
+    if (count == 0) return 0;
+
+    var devs: [MAX_DEVICES]VkPhysicalDevice = @splat(null);
+    const capped: u32 = @intCast(@min(@as(usize, count), @min(out.len, MAX_DEVICES)));
+    var got: u32 = capped;
+    const rc = vkEnumPhys(instance, &got, &devs);
+    if (rc != VK_SUCCESS and rc != VK_INCOMPLETE) return error.EnumerateFailed;
+
+    var exts: [MAX_EXTS]VkExtensionProperties = undefined;
+    for (0..got) |i| {
+        var props: VkPhysicalDeviceProperties = undefined;
+        vkGetProps(devs[i], &props);
+
+        var mem: VkPhysicalDeviceMemoryProperties = undefined;
+        vkGetMemProps(devs[i], &mem);
+
+        var vram: u64 = 0;
+        for (0..@min(mem.memoryHeapCount, 16)) |h| {
+            if ((mem.memoryHeaps[h].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                vram += mem.memoryHeaps[h].size;
+            }
+        }
+
+        var info = DeviceInfo{
+            .vendor_id = props.vendorID,
+            .device_id = props.deviceID,
+            .device_type = props.deviceType,
+            .api_version = props.apiVersion,
+            .driver_version = props.driverVersion,
+            .vram_mib = vram / (1024 * 1024),
+        };
+        const z = std.mem.indexOfScalar(u8, &props.deviceName, 0) orelse props.deviceName.len;
+        @memcpy(info.name_buf[0..z], props.deviceName[0..z]);
+        info.name_len = z;
+
+        var ext_count: u32 = 0;
+        if (vkEnumExts(devs[i], null, &ext_count, null) == VK_SUCCESS and ext_count > 0) {
+            var ext_got: u32 = @intCast(@min(@as(usize, ext_count), MAX_EXTS));
+            const erc = vkEnumExts(devs[i], null, &ext_got, &exts);
+            if (erc == VK_SUCCESS or erc == VK_INCOMPLETE) {
+                for (exts[0..ext_got]) |*ext| {
+                    const ez = std.mem.indexOfScalar(u8, &ext.extensionName, 0) orelse ext.extensionName.len;
+                    const ename = ext.extensionName[0..ez];
+                    if (std.mem.eql(u8, ename, "VK_KHR_cooperative_matrix")) info.has_coopmat = true;
+                    if (std.mem.eql(u8, ename, "VK_KHR_shader_float16_int8")) info.has_fp16_int8 = true;
+                    if (std.mem.eql(u8, ename, "VK_KHR_shader_integer_dot_product")) info.has_int_dot = true;
+                    if (std.mem.eql(u8, ename, "VK_EXT_subgroup_size_control")) info.has_subgroup_size_ctrl = true;
+                }
+            }
+        }
+        out[i] = info;
+    }
+    return got;
+}
+
+test "Vulkan struct ABI sizes match 64-bit spec" {
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(VkInstance));
+    try std.testing.expectEqual(@as(usize, 260), @sizeOf(VkExtensionProperties));
+}

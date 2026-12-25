@@ -1,0 +1,181 @@
+const std = @import("std");
+
+pub const Q8_0Block = extern struct {
+    d: f16,
+    qs: [32]i8,
+};
+
+pub const Q2_KBlock = extern struct {
+    scales: [16]u8,
+    qs: [64]u8,
+    d: f16,
+    dmin: f16,
+};
+
+pub const Q4_KBlock = extern struct {
+    d: f16,
+    dmin: f16,
+    scales: [12]u8,
+    qs: [128]u8,
+};
+
+pub const Q5_KBlock = extern struct {
+    d: f16,
+    dmin: f16,
+    scales: [12]u8,
+    qh: [32]u8,
+    qs: [128]u8,
+};
+
+pub const Q6_KBlock = extern struct {
+    ql: [128]u8,
+    qh: [64]u8,
+    scales: [16]i8,
+    d: f16,
+};
+
+pub const IQ2_XXSBlock = extern struct {
+    d: f16,
+    qs: [64]u8,
+};
+
+pub const IQ2_XSBlock = extern struct {
+    d: f16,
+    qs: [64]u8,
+    scales: [8]u8,
+};
+
+pub const IQ2_SBlock = extern struct {
+    d: f16,
+    qs: [64]u8,
+    qh: [8]u8,
+    scales: [8]u8,
+};
+
+pub const IQ3_XXSBlock = extern struct {
+    d: f16,
+    qs: [96]u8,
+};
+
+pub const IQ3_SBlock = extern struct {
+    d: f16,
+    qs: [64]u8,
+    qh: [8]u8,
+    signs: [32]u8,
+    scales: [4]u8,
+};
+
+pub const IQ4_XSBlock = extern struct {
+    d: f16,
+    scales_h: u16,
+    scales_l: [4]u8,
+    qs: [128]u8,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Q8_0Block) == 34);
+    std.debug.assert(@sizeOf(Q2_KBlock) == 84);
+    std.debug.assert(@sizeOf(Q4_KBlock) == 144);
+    std.debug.assert(@sizeOf(Q5_KBlock) == 176);
+    std.debug.assert(@sizeOf(Q6_KBlock) == 210);
+    std.debug.assert(@sizeOf(IQ2_XXSBlock) == 66);
+    std.debug.assert(@sizeOf(IQ2_XSBlock) == 74);
+    std.debug.assert(@sizeOf(IQ2_SBlock) == 82);
+    std.debug.assert(@sizeOf(IQ3_XXSBlock) == 98);
+    std.debug.assert(@sizeOf(IQ3_SBlock) == 110);
+    std.debug.assert(@sizeOf(IQ4_XSBlock) == 136);
+}
+
+pub inline fn sanitizeScale(raw: f16) f32 {
+    const f: f32 = @floatCast(raw);
+    if (!std.math.isFinite(f)) return 0.0;
+    if (@abs(f) < 1e-12) return 0.0;
+    return f;
+}
+
+pub fn dotQ8_0Scalar(block: *const Q8_0Block, x: *const [32]f32) f32 {
+    const d = sanitizeScale(block.d);
+    if (d == 0.0) return 0.0;
+    var acc: f32 = 0.0;
+    for (0..32) |i| {
+        acc += @as(f32, @floatFromInt(block.qs[i])) * x[i];
+    }
+    return d * acc;
+}
+
+pub fn dotQ8_0Simd(block: *const Q8_0Block, x: *const [32]f32) f32 {
+    const d = sanitizeScale(block.d);
+    if (d == 0.0) return 0.0;
+    var acc: @Vector(8, f32) = @splat(0.0);
+    inline for (0..4) |c| {
+        const base = c * 8;
+        const qi: @Vector(8, i8) = block.qs[base..][0..8].*;
+        const qf: @Vector(8, f32) = @floatFromInt(qi);
+        const xv: @Vector(8, f32) = x[base..][0..8].*;
+        acc += qf * xv;
+    }
+    return d * @reduce(.Add, acc);
+}
+
+pub fn decodeQ4KScaleMin(j: usize, scales: *const [12]u8) struct { sc: u8, m: u8 } {
+    if (j < 4) {
+        return .{ .sc = scales[j] & 63, .m = scales[j + 4] & 63 };
+    }
+    return .{
+        .sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4),
+        .m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+    };
+}
+
+pub fn dotQ4_KScalar(block: *const Q4_KBlock, x: *const [256]f32) f32 {
+    const d = sanitizeScale(block.d);
+    const dmin = sanitizeScale(block.dmin);
+    var sum: f32 = 0.0;
+    var is: usize = 0;
+    var q_off: usize = 0;
+    var j: usize = 0;
+    while (j < 256) : (j += 64) {
+        const sm1 = decodeQ4KScaleMin(is, &block.scales);
+        const sm2 = decodeQ4KScaleMin(is + 1, &block.scales);
+        const d1 = d * @as(f32, @floatFromInt(sm1.sc));
+        const m1 = dmin * @as(f32, @floatFromInt(sm1.m));
+        const d2 = d * @as(f32, @floatFromInt(sm2.sc));
+        const m2 = dmin * @as(f32, @floatFromInt(sm2.m));
+        for (0..32) |l| {
+            const q = block.qs[q_off + l];
+            sum += (d1 * @as(f32, @floatFromInt(q & 0x0F)) - m1) * x[j + l];
+            sum += (d2 * @as(f32, @floatFromInt(q >> 4)) - m2) * x[j + 32 + l];
+        }
+        q_off += 32;
+        is += 2;
+    }
+    return sum;
+}
+
+test "Q8_0 SIMD matches scalar and sanitizes NaN" {
+    var blk = Q8_0Block{ .d = @floatCast(@as(f32, 0.25)), .qs = undefined };
+    var x: [32]f32 = undefined;
+    for (0..32) |i| {
+        blk.qs[i] = @intCast(@as(i32, @intCast(i)) - 16);
+        x[i] = @as(f32, @floatFromInt(i)) * 0.125 - 2.0;
+    }
+    const s = dotQ8_0Scalar(&blk, &x);
+    const v = dotQ8_0Simd(&blk, &x);
+    try std.testing.expectApproxEqAbs(s, v, 1e-4);
+
+    blk.d = std.math.nan(f16);
+    try std.testing.expectEqual(@as(f32, 0.0), dotQ8_0Simd(&blk, &x));
+}
+
+test "Q4_K scale/min decoding and dot finite" {
+    var blk = Q4_KBlock{
+        .d = @floatCast(@as(f32, 0.5)),
+        .dmin = @floatCast(@as(f32, 0.1)),
+        .scales = @splat(2),
+        .qs = @splat(0x53),
+    };
+    var x: [256]f32 = @splat(1.0);
+    const got = dotQ4_KScalar(&blk, &x);
+    try std.testing.expect(std.math.isFinite(got));
+    try std.testing.expect(got > 0.0);
+}
