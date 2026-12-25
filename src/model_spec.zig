@@ -1,0 +1,195 @@
+const std = @import("std");
+const gguf = @import("gguf.zig");
+
+pub const Arch = enum {
+    muse_glimmer,
+    qwen4exp,
+    unknown,
+
+    pub fn name(self: Arch) []const u8 {
+        return switch (self) {
+            .muse_glimmer => "muse-glimmer",
+            .qwen4exp => "qwen4exp",
+            .unknown => "unknown",
+        };
+    }
+};
+
+pub const MuseGlimmerSpec = struct {
+    block_count: u32,
+    context_length: u32,
+    n_embd: u32,
+    n_ff: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim_k: u32,
+    head_dim_v: u32,
+    rope_freq_base: f64,
+    rms_eps: f64,
+    logit_scale: f64,
+    final_logit_softcapping: f64,
+    sliding_window: u32,
+    swa_layers: u32,
+    global_layers: u32,
+
+    pub fn fromHeader(h: *const gguf.Header) ?MuseGlimmerSpec {
+        const arch = h.getString("general.architecture") orelse return null;
+        if (!std.mem.eql(u8, arch, "muse-glimmer")) return null;
+        const blocks: u32 = @intCast(h.getU64("muse-glimmer.block_count") orelse return null);
+        var swa: u32 = 0;
+        var global: u32 = 0;
+        if (h.getBoolArray("muse-glimmer.attention.sliding_window_pattern")) |pat| {
+            for (pat) |is_swa| {
+                if (is_swa) swa += 1 else global += 1;
+            }
+        } else {
+            global = blocks;
+        }
+        return .{
+            .block_count = blocks,
+            .context_length = @intCast(h.getU64("muse-glimmer.context_length") orelse 65536),
+            .n_embd = @intCast(h.getU64("muse-glimmer.embedding_length") orelse return null),
+            .n_ff = @intCast(h.getU64("muse-glimmer.feed_forward_length") orelse return null),
+            .n_head = @intCast(h.getU64("muse-glimmer.attention.head_count") orelse return null),
+            .n_head_kv = @intCast(h.getU64("muse-glimmer.attention.head_count_kv") orelse return null),
+            .head_dim_k = @intCast(h.getU64("muse-glimmer.attention.key_length") orelse 128),
+            .head_dim_v = @intCast(h.getU64("muse-glimmer.attention.value_length") orelse 128),
+            .rope_freq_base = h.getF64("muse-glimmer.rope.freq_base") orelse 500000.0,
+            .rms_eps = h.getF64("muse-glimmer.attention.layer_norm_rms_epsilon") orelse 1e-5,
+            .logit_scale = h.getF64("muse-glimmer.logit_scale") orelse 1.0,
+            .final_logit_softcapping = h.getF64("muse-glimmer.final_logit_softcapping") orelse 0.0,
+            .sliding_window = @intCast(h.getU64("muse-glimmer.attention.sliding_window") orelse 2048),
+            .swa_layers = swa,
+            .global_layers = global,
+        };
+    }
+
+    pub const KvBudget = struct {
+        global_bytes: u64,
+        swa_bytes: u64,
+        total_bytes: u64,
+    };
+
+    pub fn kvBudget(self: MuseGlimmerSpec, seq_len: u64, bytes_per_elem: u64) KvBudget {
+        const kv_per_tok_layer = 2 * @as(u64, self.n_head_kv) * @as(u64, self.head_dim_k) * bytes_per_elem;
+        const global_bytes = @as(u64, self.global_layers) * kv_per_tok_layer * seq_len;
+        const swa_bytes = @as(u64, self.swa_layers) * kv_per_tok_layer * @as(u64, self.sliding_window);
+        return .{
+            .global_bytes = global_bytes,
+            .swa_bytes = swa_bytes,
+            .total_bytes = global_bytes + swa_bytes,
+        };
+    }
+};
+
+pub const Qwen4ExpSpec = struct {
+    block_count: u32,
+    context_length: u32,
+    n_embd: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim_k: u32,
+    head_dim_v: u32,
+    rope_dim: u32,
+    rope_freq_base: f64,
+    expert_count: u32,
+    expert_used_count: u32,
+    expert_ff: u32,
+    shared_ff: u32,
+    full_attention_interval: u32,
+    hc_count: u32,
+    hc_low_rank: u32,
+    indexer_top_k: u32,
+    split_no: u32,
+    split_count: u32,
+
+    pub fn fromHeader(h: *const gguf.Header) ?Qwen4ExpSpec {
+        const arch = h.getString("general.architecture") orelse return null;
+        if (!std.mem.eql(u8, arch, "qwen4exp")) return null;
+        return .{
+            .block_count = @intCast(h.getU64("qwen4exp.block_count") orelse return null),
+            .context_length = @intCast(h.getU64("qwen4exp.context_length") orelse 65536),
+            .n_embd = @intCast(h.getU64("qwen4exp.embedding_length") orelse return null),
+            .n_head = @intCast(h.getU64("qwen4exp.attention.head_count") orelse return null),
+            .n_head_kv = @intCast(h.getU64("qwen4exp.attention.head_count_kv") orelse return null),
+            .head_dim_k = @intCast(h.getU64("qwen4exp.attention.key_length") orelse 256),
+            .head_dim_v = @intCast(h.getU64("qwen4exp.attention.value_length") orelse 256),
+            .rope_dim = @intCast(h.getU64("qwen4exp.rope.dimension_count") orelse 64),
+            .rope_freq_base = h.getF64("qwen4exp.rope.freq_base") orelse 10_000_000.0,
+            .expert_count = @intCast(h.getU64("qwen4exp.expert_count") orelse 0),
+            .expert_used_count = @intCast(h.getU64("qwen4exp.expert_used_count") orelse 0),
+            .expert_ff = @intCast(h.getU64("qwen4exp.expert_feed_forward_length") orelse 0),
+            .shared_ff = @intCast(h.getU64("qwen4exp.expert_shared_feed_forward_length") orelse 0),
+            .full_attention_interval = @intCast(h.getU64("qwen4exp.full_attention_interval") orelse 4),
+            .hc_count = @intCast(h.getU64("qwen4exp.hyper_connection.count") orelse 0),
+            .hc_low_rank = @intCast(h.getU64("qwen4exp.hyper_connection.low_rank") orelse 0),
+            .indexer_top_k = @intCast(h.getU64("qwen4exp.attention.indexer.top_k") orelse 0),
+            .split_no = @intCast(h.getU64("split.no") orelse 0),
+            .split_count = @intCast(h.getU64("split.count") orelse 1),
+        };
+    }
+};
+
+pub const Tp2ShardPlan = struct {
+    gpu0_weight_bytes: u64,
+    gpu1_weight_bytes: u64,
+    replicated_bytes: u64,
+};
+
+pub fn planTp2Sharding(h: *const gguf.Header) gguf.ParseError!Tp2ShardPlan {
+    var gpu0: u64 = 0;
+    var gpu1: u64 = 0;
+    var rep: u64 = 0;
+    for (h.tensors[0..h.tensor_len]) |*t| {
+        const bs = (try t.byteSize()) orelse continue;
+        const n = t.name();
+        const is_norm_or_router = std.mem.indexOf(u8, n, "_norm") != null or
+            std.mem.indexOf(u8, n, "gate_inp") != null or
+            std.mem.indexOf(u8, n, "token_embd") != null;
+        if (is_norm_or_router) {
+            rep += bs;
+            gpu0 += bs;
+            gpu1 += bs;
+        } else {
+            const half = bs / 2;
+            gpu0 += half;
+            gpu1 += bs - half;
+        }
+    }
+    return .{
+        .gpu0_weight_bytes = gpu0,
+        .gpu1_weight_bytes = gpu1,
+        .replicated_bytes = rep,
+    };
+}
+
+pub fn detectArch(h: *const gguf.Header) Arch {
+    const a = h.getString("general.architecture") orelse return .unknown;
+    if (std.mem.eql(u8, a, "muse-glimmer")) return .muse_glimmer;
+    if (std.mem.eql(u8, a, "qwen4exp")) return .qwen4exp;
+    return .unknown;
+}
+
+test "Muse-Glimmer 64K FP16 KV budget equals 910 MiB" {
+    const spec = MuseGlimmerSpec{
+        .block_count = 52,
+        .context_length = 1_048_576,
+        .n_embd = 6656,
+        .n_ff = 19968,
+        .n_head = 32,
+        .n_head_kv = 2,
+        .head_dim_k = 128,
+        .head_dim_v = 128,
+        .rope_freq_base = 500_000.0,
+        .rms_eps = 1e-5,
+        .logit_scale = 0.1961161345243454,
+        .final_logit_softcapping = 20.0,
+        .sliding_window = 2048,
+        .swa_layers = 39,
+        .global_layers = 13,
+    };
+    const kv = spec.kvBudget(65536, 2);
+    try std.testing.expectEqual(@as(u64, 832 * 1024 * 1024), kv.global_bytes);
+    try std.testing.expectEqual(@as(u64, 78 * 1024 * 1024), kv.swa_bytes);
+    try std.testing.expectEqual(@as(u64, 910 * 1024 * 1024), kv.total_bytes);
+}
