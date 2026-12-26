@@ -167,6 +167,42 @@ test "Q8_0 SIMD matches scalar and sanitizes NaN" {
     try std.testing.expectEqual(@as(f32, 0.0), dotQ8_0Simd(&blk, &x));
 }
 
+pub fn dequantQ6_KBlock(block: *const Q6_KBlock, out: *[256]f32) void {
+    const d = sanitizeScale(block.d);
+    if (d == 0.0) {
+        @memset(out, 0.0);
+        return;
+    }
+    inline for (0..2) |n128| {
+        const ql_base = n128 * 64;
+        const qh_base = n128 * 32;
+        const sc_base = n128 * 8;
+        const out_base = n128 * 128;
+        for (0..32) |l| {
+            const is = l / 16;
+            const ql0 = block.ql[ql_base + l];
+            const ql1 = block.ql[ql_base + l + 32];
+            const qh = block.qh[qh_base + l];
+            const q1: i32 = @as(i32, @intCast((ql0 & 0x0F) | (((qh >> 0) & 3) << 4))) - 32;
+            const q2: i32 = @as(i32, @intCast((ql1 & 0x0F) | (((qh >> 2) & 3) << 4))) - 32;
+            const q3: i32 = @as(i32, @intCast((ql0 >> 4) | (((qh >> 4) & 3) << 4))) - 32;
+            const q4: i32 = @as(i32, @intCast((ql1 >> 4) | (((qh >> 6) & 3) << 4))) - 32;
+            out[out_base + l + 0] = d * @as(f32, @floatFromInt(block.scales[sc_base + is + 0])) * @as(f32, @floatFromInt(q1));
+            out[out_base + l + 32] = d * @as(f32, @floatFromInt(block.scales[sc_base + is + 2])) * @as(f32, @floatFromInt(q2));
+            out[out_base + l + 64] = d * @as(f32, @floatFromInt(block.scales[sc_base + is + 4])) * @as(f32, @floatFromInt(q3));
+            out[out_base + l + 96] = d * @as(f32, @floatFromInt(block.scales[sc_base + is + 6])) * @as(f32, @floatFromInt(q4));
+        }
+    }
+}
+
+pub fn dotQ6_KScalar(block: *const Q6_KBlock, x: *const [256]f32) f32 {
+    var w: [256]f32 = undefined;
+    dequantQ6_KBlock(block, &w);
+    var sum: f32 = 0.0;
+    for (0..256) |i| sum += w[i] * x[i];
+    return sum;
+}
+
 test "Q4_K scale/min decoding and dot finite" {
     var blk = Q4_KBlock{
         .d = @floatCast(@as(f32, 0.5)),
@@ -178,4 +214,62 @@ test "Q4_K scale/min decoding and dot finite" {
     const got = dotQ4_KScalar(&blk, &x);
     try std.testing.expect(std.math.isFinite(got));
     try std.testing.expect(got > 0.0);
+}
+
+test "Q6_K dequant and dot handle signed scales and sanitize NaN" {
+    var blk: Q6_KBlock = undefined;
+    blk.d = @floatCast(@as(f32, 0.25));
+    for (&blk.ql, 0..) |*v, i| v.* = @intCast((i * 13 + 7) & 0xFF);
+    for (&blk.qh, 0..) |*v, i| v.* = @intCast((i * 29 + 3) & 0xFF);
+    for (&blk.scales, 0..) |*s, i| s.* = @intCast(@as(i32, @intCast(i)) - 8);
+
+    var w: [256]f32 = undefined;
+    dequantQ6_KBlock(&blk, &w);
+    var x: [256]f32 = undefined;
+    for (&x, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.09);
+
+    var ref: f32 = 0.0;
+    for (0..256) |i| ref += w[i] * x[i];
+    const got = dotQ6_KScalar(&blk, &x);
+    try std.testing.expectApproxEqAbs(ref, got, 1e-5);
+    // Element 0: ql0=7 (lo=7), qh=3 (bits 0..1 = 3 -> +48), q1=55-32=23, sc=-8, d=0.25 => -46.0
+    try std.testing.expectApproxEqAbs(@as(f32, -46.0), w[0], 1e-5);
+
+    blk.d = std.math.nan(f16);
+    try std.testing.expectEqual(@as(f32, 0.0), dotQ6_KScalar(&blk, &x));
+}
+
+test "Q8_0 signed endpoints and zero scale have exact golden dots" {
+    const x: [32]f32 = @splat(1);
+    var block = Q8_0Block{ .d = 0.5, .qs = @splat(-128) };
+    block.qs[31] = 127;
+    for ([_]f16{ 0.5, 0, 65504 }) |scale| {
+        block.d = scale;
+        const expected = @as(f32, scale) * (31 * -128 + 127);
+        try std.testing.expectEqual(expected, dotQ8_0Scalar(&block, &x));
+        try std.testing.expectEqual(expected, dotQ8_0Simd(&block, &x));
+    }
+}
+
+test "Q4_K golden dot spans both scale encodings and both nibbles" {
+    // All six-bit scales/minima are 63. Weight pairs are -15.75 and 456.75.
+    var b = Q4_KBlock{ .d = 0.5, .dmin = 0.25, .scales = @splat(255), .qs = @splat(0xf0) };
+    var x: [256]f32 = @splat(1);
+    for (0..4) |i| @memset(x[i * 64 ..][0..32], -2);
+    try std.testing.expectEqual(@as(f32, 128 * (31.5 + 456.75)), dotQ4_KScalar(&b, &x));
+    b.d = 0;
+    try std.testing.expectEqual(@as(f32, 128 * 15.75), dotQ4_KScalar(&b, &x));
+    b.dmin = 0;
+    try std.testing.expectEqual(@as(f32, 0), dotQ4_KScalar(&b, &x));
+}
+
+test "Q6_K golden dot uses both 128-element halves and signed scale extremes" {
+    // Low nibbles are zero, high nibbles 15. Upper bits 00,00,11,11 give -32 and +31.
+    var b = Q6_KBlock{ .d = 0.125, .ql = @splat(0xf0), .qh = @splat(0xf0), .scales = @splat(-128) };
+    @memset(b.scales[8..], 127);
+    var x: [256]f32 = @splat(1);
+    @memset(x[128..], -1);
+    try std.testing.expectEqual(@as(f32, 64 * 255 * 0.125), dotQ6_KScalar(&b, &x));
+    b.d = 0;
+    try std.testing.expectEqual(@as(f32, 0), dotQ6_KScalar(&b, &x));
 }

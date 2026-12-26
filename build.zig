@@ -14,6 +14,7 @@ pub fn build(b: *std.Build) void {
         .name = "spindle",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
+            .link_libc = target.result.os.tag == .linux,
             .target = target,
             .optimize = optimize,
             .imports = &.{
@@ -41,4 +42,5 @@ pub fn build(b: *std.Build) void {
 
     const check_step = b.step("check", "Compile-check without installing binaries");
     check_step.dependOn(&tests.step);
+    check_step.dependOn(&exe.step);
 }

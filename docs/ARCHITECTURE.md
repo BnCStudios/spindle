@@ -1,5 +1,13 @@
 # Spindle Architecture & Reference Baselines
 
+## Runtime and source layout
+
+The compute target is **Vulkan 1.2 with SPIR-V 1.5**. The loader, runtime and in-memory shader emitter live in `src/vk/`. The library entry point `src/root.zig` exports each source directory as a namespace. The CLI lives in `src/main.zig`.
+
+- `src/format/ggml_asr.zig` reads the speech model and its filterbank. `src/audio/log_mel.zig` computes features for `src/models/encdec_asr.zig`.
+- `src/format/gguf.zig` parses the header. `src/models/spec.zig` interprets architecture metadata and plans TP=2 sharding. `src/text/bpe.zig` loads vocabulary and merges for `src/models/deltanet_gqa.zig`.
+- Each model assembles its Vulkan pipelines from `src/kernels/`. Dense FP16 and quantized matrix operations live in `dense_f16.zig` and `kquant.zig`. The other builders live in `norm.zig`, `elementwise.zig`, `attention.zig` and `deltanet.zig`. CPU quantization references live in `src/format/quant.zig`.
+
 ## Target Hardware (`geryon` — Windows)
 - `2x AMD Radeon RX 7600 XT` (`gfx1102`, 32 CUs, `16,368 MiB` each, `288 GB/s`/GPU = `576 GB/s` aggregate)
 - Vulkan driver exposes: `KHR_coopmat`, `fp16`, `bf16`, `int dot`, `warp size: 64`, `shared memory: 32,768 B`
@@ -53,7 +61,7 @@
   3. SoA weight repacking (no gain over AoS).
 
 ## Milestone Roadmap
-- **Slice 0 (this commit):** Repo, GGUF v3 parser, `model_spec`, quant block layouts + SIMD CPU reference, dynamic Vulkan 1.2 device probe, CLI (`devices`, `inspect`).
+- **Slice 0:** Repo, GGUF v3 parser, `models.spec`, quant block layouts + SIMD CPU reference, dynamic Vulkan 1.2 device probe, CLI (`devices`, `inspect`).
 - **Slice 1:** Vulkan compute runtime (buffers, pinned host staging, command pools, SPIR-V pipeline dispatch, `TP=2` host-mapped all-reduce microbench on `geryon`).
 - **Slice 2:** `Muse-Glimmer` (`IQ3_S`/`IQ2_*`/`IQ4_XS`/`Q*_K`) GPU kernels + pinned multi-slot FP16 KV cache + single-token & batched prefill parity vs `llama.cpp`.
 - **Slice 3:** Pure-Zig OpenAI HTTP/SSE server (`sluice` + GGUF BPE tokenizer + tool-call template) + re-run ARTEX Task 4 baseline to measure end-to-end speedup.
