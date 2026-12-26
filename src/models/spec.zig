@@ -1,21 +1,25 @@
 const std = @import("std");
-const gguf = @import("gguf.zig");
+const gguf = @import("../format/gguf.zig");
+
+// Wire names are also used by the CLI when displaying recognized metadata.
+const dense_swa_key = "muse-glimmer";
+const deltanet_moe_key = "qwen4exp";
 
 pub const Arch = enum {
-    muse_glimmer,
-    qwen4exp,
+    dense_swa,
+    deltanet_moe,
     unknown,
 
     pub fn name(self: Arch) []const u8 {
         return switch (self) {
-            .muse_glimmer => "muse-glimmer",
-            .qwen4exp => "qwen4exp",
+            .dense_swa => dense_swa_key,
+            .deltanet_moe => deltanet_moe_key,
             .unknown => "unknown",
         };
     }
 };
 
-pub const MuseGlimmerSpec = struct {
+pub const DenseSwaSpec = struct {
     block_count: u32,
     context_length: u32,
     n_embd: u32,
@@ -32,9 +36,9 @@ pub const MuseGlimmerSpec = struct {
     swa_layers: u32,
     global_layers: u32,
 
-    pub fn fromHeader(h: *const gguf.Header) ?MuseGlimmerSpec {
+    pub fn fromHeader(h: *const gguf.Header) ?DenseSwaSpec {
         const arch = h.getString("general.architecture") orelse return null;
-        if (!std.mem.eql(u8, arch, "muse-glimmer")) return null;
+        if (!std.mem.eql(u8, arch, dense_swa_key)) return null;
         const blocks: u32 = @intCast(h.getU64("muse-glimmer.block_count") orelse return null);
         var swa: u32 = 0;
         var global: u32 = 0;
@@ -70,7 +74,7 @@ pub const MuseGlimmerSpec = struct {
         total_bytes: u64,
     };
 
-    pub fn kvBudget(self: MuseGlimmerSpec, seq_len: u64, bytes_per_elem: u64) KvBudget {
+    pub fn kvBudget(self: DenseSwaSpec, seq_len: u64, bytes_per_elem: u64) KvBudget {
         const kv_per_tok_layer = 2 * @as(u64, self.n_head_kv) * @as(u64, self.head_dim_k) * bytes_per_elem;
         const global_bytes = @as(u64, self.global_layers) * kv_per_tok_layer * seq_len;
         const swa_bytes = @as(u64, self.swa_layers) * kv_per_tok_layer * @as(u64, self.sliding_window);
@@ -82,7 +86,7 @@ pub const MuseGlimmerSpec = struct {
     }
 };
 
-pub const Qwen4ExpSpec = struct {
+pub const DeltaNetMoeSpec = struct {
     block_count: u32,
     context_length: u32,
     n_embd: u32,
@@ -103,9 +107,9 @@ pub const Qwen4ExpSpec = struct {
     split_no: u32,
     split_count: u32,
 
-    pub fn fromHeader(h: *const gguf.Header) ?Qwen4ExpSpec {
+    pub fn fromHeader(h: *const gguf.Header) ?DeltaNetMoeSpec {
         const arch = h.getString("general.architecture") orelse return null;
-        if (!std.mem.eql(u8, arch, "qwen4exp")) return null;
+        if (!std.mem.eql(u8, arch, deltanet_moe_key)) return null;
         return .{
             .block_count = @intCast(h.getU64("qwen4exp.block_count") orelse return null),
             .context_length = @intCast(h.getU64("qwen4exp.context_length") orelse 65536),
@@ -126,6 +130,42 @@ pub const Qwen4ExpSpec = struct {
             .indexer_top_k = @intCast(h.getU64("qwen4exp.attention.indexer.top_k") orelse 0),
             .split_no = @intCast(h.getU64("split.no") orelse 0),
             .split_count = @intCast(h.getU64("split.count") orelse 1),
+        };
+    }
+};
+
+pub const DeltaNetGqaSpec = struct {
+    n_layer: usize,
+    n_embd: u32,
+    n_ff: u32,
+    n_head: u32,
+    n_kv_head: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    rope_freq_base: f32,
+    rms_eps: f32,
+    full_interval: usize,
+    ssm_heads: u32,
+    ssm_hd: u32,
+    ssm_inner: u32,
+
+    pub fn fromHeader(header: *const gguf.Header) !DeltaNetGqaSpec {
+        const ssm_heads: u32 = @intCast(header.getU64("qwen35.ssm.group_count") orelse 16);
+        const ssm_hd: u32 = @intCast(header.getU64("qwen35.ssm.state_size") orelse 128);
+        return .{
+            .n_layer = @intCast(header.getU64("qwen35.block_count") orelse return error.MissingMetadata),
+            .n_embd = @intCast(header.getU64("qwen35.embedding_length") orelse return error.MissingMetadata),
+            .n_ff = @intCast(header.getU64("qwen35.feed_forward_length") orelse return error.MissingMetadata),
+            .n_head = @intCast(header.getU64("qwen35.attention.head_count") orelse return error.MissingMetadata),
+            .n_kv_head = @intCast(header.getU64("qwen35.attention.head_count_kv") orelse return error.MissingMetadata),
+            .head_dim = @intCast(header.getU64("qwen35.attention.key_length") orelse 256),
+            .rotary_dim = @intCast(header.getU64("qwen35.rope.dimension_count") orelse 64),
+            .rope_freq_base = @floatCast(header.getF64("qwen35.rope.freq_base") orelse 10_000_000.0),
+            .rms_eps = @floatCast(header.getF64("qwen35.attention.layer_norm_rms_epsilon") orelse 1.0e-6),
+            .full_interval = @intCast(header.getU64("qwen35.full_attention_interval") orelse 4),
+            .ssm_heads = ssm_heads,
+            .ssm_hd = ssm_hd,
+            .ssm_inner = @intCast(header.getU64("qwen35.ssm.inner_size") orelse (ssm_heads * ssm_hd)),
         };
     }
 };
@@ -165,13 +205,13 @@ pub fn planTp2Sharding(h: *const gguf.Header) gguf.ParseError!Tp2ShardPlan {
 
 pub fn detectArch(h: *const gguf.Header) Arch {
     const a = h.getString("general.architecture") orelse return .unknown;
-    if (std.mem.eql(u8, a, "muse-glimmer")) return .muse_glimmer;
-    if (std.mem.eql(u8, a, "qwen4exp")) return .qwen4exp;
+    if (std.mem.eql(u8, a, dense_swa_key)) return .dense_swa;
+    if (std.mem.eql(u8, a, deltanet_moe_key)) return .deltanet_moe;
     return .unknown;
 }
 
-test "Muse-Glimmer 64K FP16 KV budget equals 910 MiB" {
-    const spec = MuseGlimmerSpec{
+test "Dense SWA 64K FP16 KV budget equals 910 MiB" {
+    const spec = DenseSwaSpec{
         .block_count = 52,
         .context_length = 1_048_576,
         .n_embd = 6656,

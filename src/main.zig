@@ -1,7 +1,7 @@
 const std = @import("std");
 const spindle = @import("spindle");
-const gguf = spindle.gguf;
-const model_spec = spindle.model_spec;
+const gguf = spindle.format.gguf;
+const model_spec = spindle.models.spec;
 const vk_loader = spindle.vk.loader;
 const vk_spv = spindle.vk.spv;
 const vk_rt = spindle.vk.runtime;
@@ -184,7 +184,7 @@ pub fn main(init: std.process.Init) !void {
         if (mv_err > 1e-3) return error.GpuTestFailed;
 
         // Verify workgroup-tiled gemm_f16 with non-multiple-of-64 dimensions and bias.
-        const gemm_spv = try spindle.whisper.kernels.buildGemmF16(gpa);
+        const gemm_spv = try spindle.kernels.dense_f16.buildGemmF16(gpa);
         defer gpa.free(gemm_spv);
         var gemm_pipe = try ctx.createPipeline(gemm_spv, 4, 16);
         defer gemm_pipe.deinit(&ctx);
@@ -248,12 +248,12 @@ pub fn main(init: std.process.Init) !void {
         const qpc: QPc = .{ .n = qn, .k = qk, .grid_x_stride = q_stride };
 
         // Q4_K
-        const q4_spv = try spindle.qwen35.kernels.buildMatvecQ4K(gpa);
+        const q4_spv = try spindle.kernels.kquant.buildMatvecQ4K(gpa);
         defer gpa.free(q4_spv);
         var q4_pipe = try ctx.createPipeline(q4_spv, 3, 12);
         defer q4_pipe.deinit(&ctx);
 
-        var q4_host: [qn * q_blocks]spindle.quant.Q4_KBlock = undefined;
+        var q4_host: [qn * q_blocks]spindle.format.quant.Q4_KBlock = undefined;
         for (&q4_host, 0..) |*blk, i| {
             blk.d = @floatCast(@as(f32, 0.05) + @as(f32, @floatFromInt(i % 7)) * 0.01);
             blk.dmin = @floatCast(@as(f32, 0.02) + @as(f32, @floatFromInt(i % 5)) * 0.005);
@@ -274,7 +274,7 @@ pub fn main(init: std.process.Init) !void {
         for (0..qn) |r| {
             var ref: f32 = 0;
             for (0..q_blocks) |bi| {
-                ref += spindle.quant.dotQ4_KScalar(&q4_host[r * q_blocks + bi], qx_host[bi * 256 ..][0..256]);
+                ref += spindle.format.quant.dotQ4_KScalar(&q4_host[r * q_blocks + bi], qx_host[bi * 256 ..][0..256]);
             }
             const err = @abs(qy_host[r] - ref);
             q4_err = @max(q4_err, err);
@@ -284,12 +284,12 @@ pub fn main(init: std.process.Init) !void {
         if (q4_rel > 1e-4) return error.GpuTestFailed;
 
         // Q6_K (pad GPU buffer size to 4-byte multiple since 210 % 4 == 2).
-        const q6_spv = try spindle.qwen35.kernels.buildMatvecQ6K(gpa);
+        const q6_spv = try spindle.kernels.kquant.buildMatvecQ6K(gpa);
         defer gpa.free(q6_spv);
         var q6_pipe = try ctx.createPipeline(q6_spv, 3, 12);
         defer q6_pipe.deinit(&ctx);
 
-        var q6_host: [qn * q_blocks]spindle.quant.Q6_KBlock = undefined;
+        var q6_host: [qn * q_blocks]spindle.format.quant.Q6_KBlock = undefined;
         for (&q6_host, 0..) |*blk, i| {
             blk.d = @floatCast(@as(f32, 0.01) + @as(f32, @floatFromInt(i % 9)) * 0.004);
             for (&blk.ql, 0..) |*q, qi| q.* = @intCast((i * 41 + qi * 13 + 7) & 0xFF);
@@ -312,7 +312,7 @@ pub fn main(init: std.process.Init) !void {
         for (0..qn) |r| {
             var ref: f32 = 0;
             for (0..q_blocks) |bi| {
-                ref += spindle.quant.dotQ6_KScalar(&q6_host[r * q_blocks + bi], qx_host[bi * 256 ..][0..256]);
+                ref += spindle.format.quant.dotQ6_KScalar(&q6_host[r * q_blocks + bi], qx_host[bi * 256 ..][0..256]);
             }
             const err = @abs(qy_host[r] - ref);
             q6_err = @max(q6_err, err);
@@ -364,33 +364,35 @@ pub fn main(init: std.process.Init) !void {
             tp2.replicated_bytes / (1024 * 1024),
         });
 
-        if (model_spec.MuseGlimmerSpec.fromHeader(header)) |mg| {
-            const kv64 = mg.kvBudget(65536, 2);
-            try out.print("muse-glimmer: {d} blocks ({d} SWA W={d}, {d} global), embd={d}, ff={d}, heads={d}/{d}\n", .{
-                mg.block_count,
-                mg.swa_layers,
-                mg.sliding_window,
-                mg.global_layers,
-                mg.n_embd,
-                mg.n_ff,
-                mg.n_head,
-                mg.n_head_kv,
+        if (model_spec.DenseSwaSpec.fromHeader(header)) |dense| {
+            const kv64 = dense.kvBudget(65536, 2);
+            try out.print("{s}: {d} blocks ({d} SWA W={d}, {d} global), embd={d}, ff={d}, heads={d}/{d}\n", .{
+                arch.name(),
+                dense.block_count,
+                dense.swa_layers,
+                dense.sliding_window,
+                dense.global_layers,
+                dense.n_embd,
+                dense.n_ff,
+                dense.n_head,
+                dense.n_head_kv,
             });
             try out.print("64k FP16 KV budget: {d} MiB (global={d} MiB, swa={d} MiB)\n", .{
                 kv64.total_bytes / (1024 * 1024),
                 kv64.global_bytes / (1024 * 1024),
                 kv64.swa_bytes / (1024 * 1024),
             });
-        } else if (model_spec.Qwen4ExpSpec.fromHeader(header)) |q4| {
-            try out.print("qwen4exp: {d} blocks, embd={d}, heads={d}/{d}, experts={d} (used={d}), split={d}/{d}\n", .{
-                q4.block_count,
-                q4.n_embd,
-                q4.n_head,
-                q4.n_head_kv,
-                q4.expert_count,
-                q4.expert_used_count,
-                q4.split_no + 1,
-                q4.split_count,
+        } else if (model_spec.DeltaNetMoeSpec.fromHeader(header)) |moe| {
+            try out.print("{s}: {d} blocks, embd={d}, heads={d}/{d}, experts={d} (used={d}), split={d}/{d}\n", .{
+                arch.name(),
+                moe.block_count,
+                moe.n_embd,
+                moe.n_head,
+                moe.n_head_kv,
+                moe.expert_count,
+                moe.expert_used_count,
+                moe.split_no + 1,
+                moe.split_count,
             });
         }
         return;
@@ -416,19 +418,19 @@ pub fn main(init: std.process.Init) !void {
         try out.print("loading {s} ...\n", .{model_path});
         try out.flush();
         const t0 = std.Io.Timestamp.now(io, .awake);
-        var wm = try spindle.whisper.model.Model.load(gpa, io, model_path, null);
-        defer wm.deinit();
+        var asr = try spindle.models.encdec_asr.Model.load(gpa, io, model_path, null);
+        defer asr.deinit();
         const t1 = std.Io.Timestamp.now(io, .awake);
         const load_ms = t0.durationTo(t1).toMilliseconds();
         try out.print("loaded on {s} in {d} ms (audio={d:.2}s)\n", .{
-            wm.ctx.deviceName(),
+            asr.ctx.deviceName(),
             load_ms,
             @as(f32, @floatFromInt(pcm.len)) / 16000.0,
         });
         try out.flush();
 
         const t2 = std.Io.Timestamp.now(io, .awake);
-        const text = try wm.transcribe(pcm, .{});
+        const text = try asr.transcribe(pcm, .{});
         defer gpa.free(text);
         const t3 = std.Io.Timestamp.now(io, .awake);
         const infer_ms = t2.durationTo(t3).toMilliseconds();
@@ -447,13 +449,13 @@ pub fn main(init: std.process.Init) !void {
         try out.print("loading {s} ...\n", .{model_path});
         try out.flush();
         const t0 = std.Io.Timestamp.now(io, .awake);
-        var qm = try spindle.qwen35.model.Model.load(gpa, io, model_path, null);
-        defer qm.deinit();
+        var lm = try spindle.models.deltanet_gqa.Model.load(gpa, io, model_path, null);
+        defer lm.deinit();
         const t1 = std.Io.Timestamp.now(io, .awake);
-        try out.print("loaded on {s} in {d} ms\n", .{ qm.ctx.deviceName(), t0.durationTo(t1).toMilliseconds() });
+        try out.print("loaded on {s} in {d} ms\n", .{ lm.ctx.deviceName(), t0.durationTo(t1).toMilliseconds() });
         try out.flush();
 
-        const res = try qm.editTranscript(spindle.qwen35.model.DEFAULT_SYSTEM_PROMPT, raw_text, .{});
+        const res = try lm.editTranscript(spindle.models.deltanet_gqa.DEFAULT_SYSTEM_PROMPT, raw_text, .{});
         defer gpa.free(res.text);
         const tps: f64 = if (res.decode_ms > 0) @as(f64, @floatFromInt(res.generated_tokens)) * 1000.0 / @as(f64, @floatFromInt(res.decode_ms)) else 0.0;
         try out.print("prompt={d} tok ({d} ms) | gen={d} tok ({d} ms, {d:.1} tok/s)\n", .{

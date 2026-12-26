@@ -1,7 +1,7 @@
-//! Pure-Zig Whisper `lmgg` (GGML binary format) file loader.
+//! Pure-Zig ASR `lmgg` (GGML binary format) file loader.
 //!
 //! Reads hparams, exact mel filterbank, byte-string vocabulary, special token IDs, and tensor index
-//! directly from `ggml-large-v3-turbo.bin` (and other standard Whisper GGML files) with zero C/C++ deps.
+//! directly from a GGML speech model file.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -42,7 +42,7 @@ pub const SpecialTokens = struct {
     notimestamps: u32,
     timestamp_begin: u32,
 
-    /// Standard Whisper multilingual v3 (n_vocab = 51866) / v1-v2 (51865) special token IDs.
+    /// Standard multilingual v3 (n_vocab = 51866) / v1-v2 (51865) special token IDs.
     pub fn fromVocab(n_vocab: i32) SpecialTokens {
         const is_v3 = n_vocab >= 51866;
         const lang_count: u32 = if (is_v3) 100 else 99;
@@ -252,7 +252,7 @@ pub const ModelFile = struct {
     }
 };
 
-test "Whisper SpecialTokens matches large-v3-turbo (n_vocab=51866)" {
+test "ASR SpecialTokens match multilingual v3 (n_vocab=51866)" {
     const sp = SpecialTokens.fromVocab(51866);
     try std.testing.expectEqual(@as(u32, 50257), sp.eot);
     try std.testing.expectEqual(@as(u32, 50258), sp.sot);

@@ -1,4 +1,4 @@
-//! Pure-Zig GPT-2 / Qwen3.5 byte-level BPE tokenizer loaded directly from GGUF header bytes.
+//! Pure-Zig byte-level BPE tokenizer loaded directly from GGUF header bytes.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -17,7 +17,7 @@ const SPECIALS = [_]SpecialEntry{
     .{ .text = "<|endoftext|>", .id = SPECIAL_ENDOFTEXT },
 };
 
-/// Exact GPT-2 bytes-to-unicode mapping (maps all 256 byte values bijectively to printable Unicode codepoints).
+/// Exact bytes-to-unicode mapping (maps all 256 byte values bijectively to printable Unicode codepoints).
 fn buildByteTables() struct { byte_to_cp: [256]u21, cp_to_byte: [512]i16 } {
     var byte_to_cp: [256]u21 = @splat(0);
     var cp_to_byte: [512]i16 = @splat(-1);
@@ -154,7 +154,7 @@ pub const Tokenizer = struct {
         self.* = undefined;
     }
 
-    /// Encodes UTF-8 text (including Qwen3.5 special control tokens) into token IDs.
+    /// Encodes UTF-8 text (including special control tokens) into token IDs.
     pub fn encode(self: *const Tokenizer, gpa: Allocator, text: []const u8) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
@@ -194,7 +194,7 @@ pub const Tokenizer = struct {
     }
 
     fn encodeChunk(self: *const Tokenizer, gpa: Allocator, raw: []const u8, out: *std.ArrayList(u32)) !void {
-        // Convert each raw byte into its GPT-2 Unicode UTF-8 slice.
+        // Convert each raw byte into its Unicode UTF-8 slice.
         var syms: std.ArrayList([]u8) = .empty;
         defer {
             for (syms.items) |s| gpa.free(s);
@@ -367,7 +367,7 @@ fn skipVal(bytes: []const u8, pos: *usize, vtype: u32) !void {
     if (pos.* > bytes.len) return error.Truncated;
 }
 
-test "GPT-2 byte table is bijective and tokenizer handles special tokens and merges" {
+test "byte table is bijective" {
     for (0..256) |i| {
         const cp = TABLES.byte_to_cp[i];
         try std.testing.expectEqual(@as(i16, @intCast(i)), TABLES.cp_to_byte[cp]);
