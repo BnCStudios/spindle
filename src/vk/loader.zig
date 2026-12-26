@@ -37,11 +37,11 @@ pub const VkInstanceCreateInfo = extern struct {
 };
 
 pub const VkPhysicalDeviceLimits = extern struct {
-    raw: [504]u8,
+    raw: [63]u64,
 };
 
 pub const VkPhysicalDeviceSparseProperties = extern struct {
-    raw: [20]u8,
+    raw: [5]u32,
 };
 
 pub const VkPhysicalDeviceProperties = extern struct {
@@ -78,6 +78,29 @@ pub const VkExtensionProperties = extern struct {
     specVersion: u32,
 };
 
+const VkPhysicalDeviceIDProperties = extern struct {
+    sType: u32 = 1000071004,
+    pNext: ?*anyopaque = null,
+    deviceUUID: [16]u8 = undefined,
+    driverUUID: [16]u8 = undefined,
+    deviceLUID: [8]u8 = undefined,
+    deviceNodeMask: u32 = undefined,
+    deviceLUIDValid: u32 = undefined,
+};
+const VkPhysicalDeviceProperties2 = extern struct {
+    sType: u32 = 1000059001,
+    pNext: ?*anyopaque,
+    properties: VkPhysicalDeviceProperties = undefined,
+};
+pub const GetProperties2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(.c) void;
+
+pub fn physicalUuid(get: GetProperties2, phys: VkPhysicalDevice) [16]u8 {
+    var id = VkPhysicalDeviceIDProperties{};
+    var props = VkPhysicalDeviceProperties2{ .pNext = &id };
+    get(phys, &props);
+    return id.deviceUUID;
+}
+
 const PfnCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*const VkAllocationCallbacks, *VkInstance) callconv(.c) i32;
 const PfnDestroyInstance = *const fn (VkInstance, ?*const VkAllocationCallbacks) callconv(.c) void;
 const PfnEnumeratePhysicalDevices = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(.c) i32;
@@ -86,6 +109,7 @@ const PfnGetPhysicalDeviceMemoryProperties = *const fn (VkPhysicalDevice, *VkPhy
 const PfnEnumerateDeviceExtensionProperties = *const fn (VkPhysicalDevice, ?[*:0]const u8, *u32, ?[*]VkExtensionProperties) callconv(.c) i32;
 
 pub const DeviceInfo = struct {
+    uuid: [16]u8 = @splat(0),
     name_buf: [256]u8 = @splat(0),
     name_len: usize = 0,
     vendor_id: u32 = 0,
@@ -159,6 +183,7 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
     const vkCreateInstance = lib.lookup(PfnCreateInstance, "vkCreateInstance") orelse return error.SymbolMissing;
     const vkDestroyInstance = lib.lookup(PfnDestroyInstance, "vkDestroyInstance") orelse return error.SymbolMissing;
     const vkEnumPhys = lib.lookup(PfnEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices") orelse return error.SymbolMissing;
+    const get2 = lib.lookup(GetProperties2, "vkGetPhysicalDeviceProperties2") orelse return error.SymbolMissing;
     const vkGetProps = lib.lookup(PfnGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties") orelse return error.SymbolMissing;
     const vkGetMemProps = lib.lookup(PfnGetPhysicalDeviceMemoryProperties, "vkGetPhysicalDeviceMemoryProperties") orelse return error.SymbolMissing;
     const vkEnumExts = lib.lookup(PfnEnumerateDeviceExtensionProperties, "vkEnumerateDeviceExtensionProperties") orelse return error.SymbolMissing;
@@ -195,6 +220,7 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
         }
 
         var info = DeviceInfo{
+            .uuid = physicalUuid(get2, devs[i]),
             .vendor_id = props.vendorID,
             .device_id = props.deviceID,
             .device_type = props.deviceType,
@@ -226,7 +252,19 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
     return got;
 }
 
-test "Vulkan struct ABI sizes match 64-bit spec" {
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(VkInstance));
-    try std.testing.expectEqual(@as(usize, 260), @sizeOf(VkExtensionProperties));
+test "64-bit Vulkan loader ABI" {
+    if (@sizeOf(usize) != 8) return error.SkipZigTest;
+    const abi = @import("abi.zig").expect;
+    try std.testing.expectEqual(8, @sizeOf(VkInstance));
+    try abi(VkApplicationInfo, 48, 8, 0, .{ .sType = 0, .pNext = 8, .pApplicationName = 16, .applicationVersion = 24, .pEngineName = 32, .engineVersion = 40, .apiVersion = 44 });
+    try abi(VkInstanceCreateInfo, 64, 8, 1, .{ .sType = 0, .pNext = 8, .flags = 16, .pApplicationInfo = 24, .enabledLayerCount = 32, .ppEnabledLayerNames = 40, .enabledExtensionCount = 48, .ppEnabledExtensionNames = 56 });
+    try abi(VkPhysicalDeviceLimits, 504, 8, null, .{ .raw = 0 });
+    try abi(VkPhysicalDeviceSparseProperties, 20, 4, null, .{ .raw = 0 });
+    try abi(VkPhysicalDeviceProperties, 824, 8, null, .{ .apiVersion = 0, .driverVersion = 4, .vendorID = 8, .deviceID = 12, .deviceType = 16, .deviceName = 20, .pipelineCacheUUID = 276, .limits = 296, .sparseProperties = 800 });
+    try abi(VkMemoryType, 8, 4, null, .{ .propertyFlags = 0, .heapIndex = 4 });
+    try abi(VkMemoryHeap, 16, 8, null, .{ .size = 0, .flags = 8 });
+    try abi(VkPhysicalDeviceMemoryProperties, 520, 8, null, .{ .memoryTypeCount = 0, .memoryTypes = 4, .memoryHeapCount = 260, .memoryHeaps = 264 });
+    try abi(VkExtensionProperties, 260, 4, null, .{ .extensionName = 0, .specVersion = 256 });
+    try abi(VkPhysicalDeviceIDProperties, 64, 8, 1000071004, .{ .sType = 0, .pNext = 8, .deviceUUID = 16, .driverUUID = 32, .deviceLUID = 48, .deviceNodeMask = 56, .deviceLUIDValid = 60 });
+    try abi(VkPhysicalDeviceProperties2, 840, 8, 1000059001, .{ .sType = 0, .pNext = 8, .properties = 16 });
 }

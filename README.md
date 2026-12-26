@@ -1,27 +1,42 @@
 # spindle
 
-Pure-Zig `0.17.1`, **Windows-first Vulkan Compute `TP=2`** local LLM inference engine built specifically for our two benchmarked local models on `geryon` (`2x AMD Radeon RX 7600 XT`, `32 GiB` VRAM):
+Windows-first local inference in pure Zig `0.17.1`. The compute runtime targets **Vulkan 1.2 with SPIR-V 1.5**. It loads `vulkan-1.dll` or `libvulkan.so.1` dynamically and builds shaders in memory. Linux uses the system libc for dynamic loading. No Vulkan SDK is required.
 
-1. **`Muse-Glimmer-1.5-30B-Uncensored-RCO`** (`muse-glimmer`, `IQ3_S_RCO`, `9.91 GiB`, dense 27.85B) — AppSec triage & `BaaRai/ARTEX` driver.
-2. **`SC117/Qwen4-35B-A3B-abliterated`** (`qwen4exp`, `UD-Q3_K_XL`, `28.75 GiB`, 256-expert MoE / 8 active) — PR-diff review & Suite A precision.
+## Source layout
 
-Zero C/C++ dependencies, zero Vulkan SDK required at build or runtime (dynamic `vulkan-1.dll` / `libvulkan.so.1` loader).
+- `src/format/` parses GGUF v3 headers and GGML speech model files and provides quantized block layouts and CPU reference kernels.
+- `src/text/bpe.zig` loads byte-level BPE from GGUF. `src/audio/log_mel.zig` extracts log-Mel features from 16 kHz mono audio.
+- `src/vk/` probes devices, manages compute resources and emits SPIR-V.
+- `src/kernels/` groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation.
+- `src/models/` contains architecture metadata and TP=2 planning in `spec.zig`, encoder-decoder ASR in `encdec_asr.zig` and hybrid text generation in `deltanet_gqa.zig`.
+- `src/root.zig` exports these six namespaces. `src/main.zig` implements the CLI.
 
-## Current Status (Slice 0 Foundation)
-- Bounded, zero-heap GGUF v3 header parser (`src/gguf.zig`) covering all GGML quant types used by both target models.
-- Exact `MuseGlimmerSpec` / `Qwen4ExpSpec` extractors, KV-cache VRAM math, and `TP=2` shard planner (`src/model_spec.zig`).
-- Exact `extern struct` GGML quant block layouts (`Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`) + `@Vector(8, f32)` SIMD CPU reference dot kernels (`src/quant.zig`).
-- Zero-SDK dynamic Vulkan 1.2 loader (`src/vk/loader.zig`) probing discrete GPUs, VRAM MiB, subgroup size, `VK_KHR_cooperative_matrix`, `VK_KHR_shader_float16_int8`, and `VK_KHR_shader_integer_dot_product`.
-- CLI (`src/main.zig`):
-  - `spindle devices` — enumerate live Vulkan compute GPUs and capabilities.
-  - `spindle inspect <path.gguf>` — inspect GGUF v3 header, quant histogram, `TP=2` VRAM split, and 64K FP16 KV budget without loading weights.
+## Build and verify
 
-## Build & Verify (Zig 0.17.1)
 ```powershell
+zig build check
 zig build test --summary all
 zig build -Doptimize=ReleaseFast
 .\zig-out\bin\spindle.exe devices
-.\zig-out\bin\spindle.exe inspect E:\secscan\models\Muse-Glimmer-1.5-30B-Uncensored-RCO-10650M-IQ3_S_RCO.gguf
+.\zig-out\bin\spindle.exe gpu-test --device 0
+.\zig-out\bin\spindle.exe gpu-test --device 1
+.\zig-out\bin\spindle.exe dump-spv shaders
+.\zig-out\bin\spindle.exe inspect model.gguf
+.\zig-out\bin\spindle.exe transcribe speech.bin audio.wav
+.\zig-out\bin\spindle.exe edit text.gguf "um please send the notes"
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for verified model specs, baselines to beat, and `inkling-zig` design carryover.
+`inspect` reports quantization, the TP=2 weight split and the 64K FP16 KV budget for dense sliding-window models without loading weights. `transcribe` expects mono 16-bit PCM WAV at 16 kHz. Split recordings longer than 30 seconds before transcription. Inference and `gpu-test` need a Vulkan compute device.
+
+For dual-GPU verification, match each run's UUID to the corresponding entry in `devices` and confirm that the two UUIDs differ. Without `--device`, the runtime prefers a discrete adapter with the most device-local memory. Each run uses a fixed seed and checks 21 shaders against CPU references, including 32 recurrent steps.
+
+`dump-spv` writes those same 21 modules without opening a Vulkan device. To validate a fresh dump with SPIRV-Tools in PowerShell, run
+
+```powershell
+Get-ChildItem shaders -Filter *.spv | ForEach-Object {
+    spirv-val --target-env vulkan1.2 $_.FullName
+    if ($LASTEXITCODE) { throw $_.Name }
+}
+```
+
+See [Architecture and reference baselines](docs/ARCHITECTURE.md) for model specifications, hardware measurements and the roadmap.

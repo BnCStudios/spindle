@@ -1,10 +1,12 @@
 const std = @import("std");
 const spindle = @import("spindle");
-const gguf = spindle.gguf;
-const model_spec = spindle.model_spec;
+const gguf = spindle.format.gguf;
+const model_spec = spindle.models.spec;
+const text_model = spindle.models.deltanet_gqa;
 const vk_loader = spindle.vk.loader;
+const gpu_test = @import("gpu_test.zig");
 
-const HEADER_READ_BYTES: usize = 8 * 1024 * 1024;
+const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -16,11 +18,17 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | inspect <path.gguf>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | dump-spv <dir> | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
         return;
     }
 
     const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "dump-spv")) {
+        if (args.len != 3) return error.InvalidArguments;
+        try spindle.shaders.dump(gpa, io, args[2]);
+        try out.print("wrote {d} SPIR-V modules to {s}\n", .{ spindle.shaders.all.len, args[2] });
+        return;
+    }
     if (std.mem.eql(u8, cmd, "devices")) {
         var devs: [vk_loader.MAX_DEVICES]vk_loader.DeviceInfo = undefined;
         const n = vk_loader.probeDevices(&devs) catch |err| {
@@ -32,10 +40,11 @@ pub fn main(init: std.process.Init) !void {
             const maj = d.api_version >> 22;
             const min = (d.api_version >> 12) & 0x3FF;
             try out.print(
-                "  [{d}] {s} ({s}, {d} MiB VRAM, vk {d}.{d}) coopmat={} fp16_int8={} int_dot={} subgroup_ctrl={}\n",
+                "  [{d}] {s} uuid={s} ({s}, {d} MiB VRAM, vk {d}.{d}) coopmat={} fp16_int8={} int_dot={} subgroup_ctrl={}\n",
                 .{
                     i,
                     d.name(),
+                    std.fmt.bytesToHex(d.uuid, .lower),
                     if (d.isDiscrete()) "discrete" else "other",
                     d.vram_mib,
                     maj,
@@ -48,6 +57,14 @@ pub fn main(init: std.process.Init) !void {
             );
         }
         return;
+    }
+
+    if (std.mem.eql(u8, cmd, "gpu-test")) {
+        const index: ?usize = if (args.len == 2) null else if (args.len == 4 and std.mem.eql(u8, args[2], "--device"))
+            try std.fmt.parseInt(usize, args[3], 10)
+        else
+            return error.InvalidArguments;
+        return gpu_test.run(gpa, io, out, index);
     }
 
     if (std.mem.eql(u8, cmd, "inspect")) {
@@ -91,37 +108,194 @@ pub fn main(init: std.process.Init) !void {
             tp2.replicated_bytes / (1024 * 1024),
         });
 
-        if (model_spec.MuseGlimmerSpec.fromHeader(header)) |mg| {
-            const kv64 = mg.kvBudget(65536, 2);
-            try out.print("muse-glimmer: {d} blocks ({d} SWA W={d}, {d} global), embd={d}, ff={d}, heads={d}/{d}\n", .{
-                mg.block_count,
-                mg.swa_layers,
-                mg.sliding_window,
-                mg.global_layers,
-                mg.n_embd,
-                mg.n_ff,
-                mg.n_head,
-                mg.n_head_kv,
+        if (model_spec.DenseSwaSpec.fromHeader(header)) |dense| {
+            const kv64 = dense.kvBudget(65536, 2);
+            try out.print("{s}: {d} blocks ({d} SWA W={d}, {d} global), embd={d}, ff={d}, heads={d}/{d}\n", .{
+                arch.name(),
+                dense.block_count,
+                dense.swa_layers,
+                dense.sliding_window,
+                dense.global_layers,
+                dense.n_embd,
+                dense.n_ff,
+                dense.n_head,
+                dense.n_head_kv,
             });
             try out.print("64k FP16 KV budget: {d} MiB (global={d} MiB, swa={d} MiB)\n", .{
                 kv64.total_bytes / (1024 * 1024),
                 kv64.global_bytes / (1024 * 1024),
                 kv64.swa_bytes / (1024 * 1024),
             });
-        } else if (model_spec.Qwen4ExpSpec.fromHeader(header)) |q4| {
-            try out.print("qwen4exp: {d} blocks, embd={d}, heads={d}/{d}, experts={d} (used={d}), split={d}/{d}\n", .{
-                q4.block_count,
-                q4.n_embd,
-                q4.n_head,
-                q4.n_head_kv,
-                q4.expert_count,
-                q4.expert_used_count,
-                q4.split_no + 1,
-                q4.split_count,
+        } else if (model_spec.DeltaNetMoeSpec.fromHeader(header)) |moe| {
+            try out.print("{s}: {d} blocks, embd={d}, heads={d}/{d}, experts={d} (used={d}), split={d}/{d}\n", .{
+                arch.name(),
+                moe.block_count,
+                moe.n_embd,
+                moe.n_head,
+                moe.n_head_kv,
+                moe.expert_count,
+                moe.expert_used_count,
+                moe.split_no + 1,
+                moe.split_count,
             });
         }
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "transcribe")) {
+        if (args.len < 4) {
+            try out.print("usage: spindle transcribe <model.bin> <audio.wav>\n", .{});
+            return;
+        }
+        const model_path = args[2];
+        const wav_path = args[3];
+
+        const wav_file = try std.Io.Dir.cwd().openFile(io, wav_path, .{});
+        defer wav_file.close(io);
+        const wav_stat = try wav_file.stat(io);
+        const wav_bytes = try gpa.alloc(u8, @intCast(wav_stat.size));
+        defer gpa.free(wav_bytes);
+        const got = try wav_file.readPositionalAll(io, wav_bytes, 0);
+        const pcm = try loadWavPcm16Mono16k(gpa, wav_bytes[0..got]);
+        defer gpa.free(pcm);
+
+        try out.print("loading {s} ...\n", .{model_path});
+        try out.flush();
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var asr = try spindle.models.encdec_asr.Model.load(gpa, io, model_path, null);
+        defer asr.deinit();
+        const t1 = std.Io.Timestamp.now(io, .awake);
+        const load_ms = t0.durationTo(t1).toMilliseconds();
+        try out.print("loaded on {s} in {d} ms (audio={d:.2}s)\n", .{
+            asr.ctx.deviceName(),
+            load_ms,
+            @as(f32, @floatFromInt(pcm.len)) / 16000.0,
+        });
+        try out.flush();
+
+        const t2 = std.Io.Timestamp.now(io, .awake);
+        const text = try asr.transcribe(pcm, .{});
+        defer gpa.free(text);
+        const t3 = std.Io.Timestamp.now(io, .awake);
+        const infer_ms = t2.durationTo(t3).toMilliseconds();
+        try out.print("transcript ({d} ms): {s}\n", .{ infer_ms, text });
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "edit")) {
+        if (args.len < 4) {
+            try out.print("usage: spindle edit <model.gguf> <text>\n", .{});
+            return;
+        }
+        const model_path = args[2];
+        const raw_text = args[3];
+
+        try out.print("loading {s} ...\n", .{model_path});
+        try out.flush();
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var lm = try text_model.Model.load(gpa, io, model_path, null, chat_config);
+        defer lm.deinit();
+        const t1 = std.Io.Timestamp.now(io, .awake);
+        try out.print("loaded on {s} in {d} ms\n", .{ lm.ctx.deviceName(), t0.durationTo(t1).toMilliseconds() });
+        try out.flush();
+
+        const res = try editTranscript(&lm, DEFAULT_SYSTEM_PROMPT, raw_text);
+        defer gpa.free(res.text);
+        const tps: f64 = if (res.decode_ms > 0) @as(f64, @floatFromInt(res.generated_tokens)) * 1000.0 / @as(f64, @floatFromInt(res.decode_ms)) else 0.0;
+        try out.print("prompt={d} tok ({d} ms) | gen={d} tok ({d} ms, {d:.1} tok/s)\n", .{
+            res.prompt_tokens,
+            res.prefill_ms,
+            res.generated_tokens,
+            res.decode_ms,
+            tps,
+        });
+        try out.print("output: {s}\n", .{std.mem.trim(u8, res.text, " \t\r\n")});
+        return;
+    }
+
     try out.print("unknown command: {s}\n", .{cmd});
+}
+
+const DEFAULT_SYSTEM_PROMPT =
+    "You are a dictation text editor. Remove filler words (um, uh, like, you know), fix grammar, " ++
+    "punctuation, and capitalization. Preserve exact names, technical terms, and meaning. " ++
+    "Output ONLY the cleaned text with no preamble or explanation.";
+
+// This chat vocabulary reserves the entire suffix beginning with end_of_text.
+const end_of_text = 248044;
+const im_start = 248045;
+const im_end = 248046;
+const think_start = 248068;
+const think_end = 248069;
+const chat_config: spindle.text.bpe.Config = .{
+    .first_special_id = end_of_text,
+    .special_ids = &.{ im_start, im_end, think_start, think_end },
+};
+
+fn editTranscript(model: *text_model.Model, system_prompt: []const u8, raw_text: []const u8) !text_model.GenerateResult {
+    const gpa = model.gpa;
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(gpa);
+
+    // Only the template appends control IDs. Role names and message bodies are plain text.
+    const tok = &model.tok;
+    try prompt.append(gpa, im_start);
+    try tok.encodeInto(gpa, "system\n", &prompt);
+    try tok.encodeInto(gpa, system_prompt, &prompt);
+    try prompt.append(gpa, im_end);
+    try tok.encodeInto(gpa, "\n", &prompt);
+    try prompt.append(gpa, im_start);
+    try tok.encodeInto(gpa, "user\n", &prompt);
+    try tok.encodeInto(gpa, raw_text, &prompt);
+    try prompt.append(gpa, im_end);
+    try tok.encodeInto(gpa, "\n", &prompt);
+    try prompt.append(gpa, im_start);
+    try tok.encodeInto(gpa, "assistant\n", &prompt);
+    try prompt.append(gpa, think_start);
+    try tok.encodeInto(gpa, "\n\n", &prompt);
+    try prompt.append(gpa, think_end);
+    try tok.encodeInto(gpa, "\n\n", &prompt);
+
+    return model.generate(prompt.items, .{ .stop_token_ids = &.{ im_end, end_of_text } });
+}
+
+fn loadWavPcm16Mono16k(gpa: std.mem.Allocator, data: []const u8) ![]f32 {
+    if (data.len < 44) return error.InvalidWav;
+    if (!std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WAVE")) {
+        return error.InvalidWav;
+    }
+    var pos: usize = 12;
+    var sample_rate: u32 = 0;
+    var channels: u16 = 0;
+    var bits_per_sample: u16 = 0;
+    var audio_fmt: u16 = 0;
+    var pcm_bytes: ?[]const u8 = null;
+
+    while (pos + 8 <= data.len) {
+        const id = data[pos .. pos + 4];
+        const sz: usize = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
+        pos += 8;
+        if (pos + sz > data.len) return error.InvalidWav;
+        if (std.mem.eql(u8, id, "fmt ") and sz >= 16) {
+            audio_fmt = std.mem.readInt(u16, data[pos..][0..2], .little);
+            channels = std.mem.readInt(u16, data[pos + 2 ..][0..2], .little);
+            sample_rate = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
+            bits_per_sample = std.mem.readInt(u16, data[pos + 14 ..][0..2], .little);
+        } else if (std.mem.eql(u8, id, "data")) {
+            pcm_bytes = data[pos .. pos + sz];
+        }
+        pos += sz + (sz & 1);
+    }
+
+    if (audio_fmt != 1 or channels != 1 or bits_per_sample != 16 or sample_rate != 16000) {
+        return error.UnsupportedWavFormat;
+    }
+    const raw = pcm_bytes orelse return error.InvalidWav;
+    const n_samples = raw.len / 2;
+    const out = try gpa.alloc(f32, n_samples);
+    for (0..n_samples) |i| {
+        const s = std.mem.readInt(i16, raw[i * 2 ..][0..2], .little);
+        out[i] = @as(f32, @floatFromInt(s)) / 32768.0;
+    }
+    return out;
 }
