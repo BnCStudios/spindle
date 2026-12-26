@@ -238,3 +238,38 @@ test "Q6_K dequant and dot handle signed scales and sanitize NaN" {
     blk.d = std.math.nan(f16);
     try std.testing.expectEqual(@as(f32, 0.0), dotQ6_KScalar(&blk, &x));
 }
+
+test "Q8_0 signed endpoints and zero scale have exact golden dots" {
+    const x: [32]f32 = @splat(1);
+    var block = Q8_0Block{ .d = 0.5, .qs = @splat(-128) };
+    block.qs[31] = 127;
+    for ([_]f16{ 0.5, 0, 65504 }) |scale| {
+        block.d = scale;
+        const expected = @as(f32, scale) * (31 * -128 + 127);
+        try std.testing.expectEqual(expected, dotQ8_0Scalar(&block, &x));
+        try std.testing.expectEqual(expected, dotQ8_0Simd(&block, &x));
+    }
+}
+
+test "Q4_K golden dot spans both scale encodings and both nibbles" {
+    // All six-bit scales/minima are 63. Weight pairs are -15.75 and 456.75.
+    var b = Q4_KBlock{ .d = 0.5, .dmin = 0.25, .scales = @splat(255), .qs = @splat(0xf0) };
+    var x: [256]f32 = @splat(1);
+    for (0..4) |i| @memset(x[i * 64 ..][0..32], -2);
+    try std.testing.expectEqual(@as(f32, 128 * (31.5 + 456.75)), dotQ4_KScalar(&b, &x));
+    b.d = 0;
+    try std.testing.expectEqual(@as(f32, 128 * 15.75), dotQ4_KScalar(&b, &x));
+    b.dmin = 0;
+    try std.testing.expectEqual(@as(f32, 0), dotQ4_KScalar(&b, &x));
+}
+
+test "Q6_K golden dot uses both 128-element halves and signed scale extremes" {
+    // Low nibbles are zero, high nibbles 15. Upper bits 00,00,11,11 give -32 and +31.
+    var b = Q6_KBlock{ .d = 0.125, .ql = @splat(0xf0), .qh = @splat(0xf0), .scales = @splat(-128) };
+    @memset(b.scales[8..], 127);
+    var x: [256]f32 = @splat(1);
+    @memset(x[128..], -1);
+    try std.testing.expectEqual(@as(f32, 64 * 255 * 0.125), dotQ6_KScalar(&b, &x));
+    b.d = 0;
+    try std.testing.expectEqual(@as(f32, 0), dotQ6_KScalar(&b, &x));
+}

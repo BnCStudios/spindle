@@ -1,3 +1,4 @@
+pub const shaders = @import("shaders.zig");
 pub const compare = @import("numeric.zig").compare;
 pub const format = struct {
     pub const gguf = @import("format/gguf.zig");
@@ -30,6 +31,7 @@ pub const models = struct {
 };
 
 test {
+    _ = shaders;
     _ = @import("numeric.zig");
     _ = format.gguf;
     _ = format.ggml_asr;

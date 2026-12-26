@@ -670,3 +670,31 @@ fn validateEmbedding(t: *const gguf.TensorInfo, width: u32, vocab: u32) !void {
     if (t.n_dims != 2 or t.dims[0] != width or t.dims[1] != vocab or vocab == 0) return error.InvalidTensor;
     try kquant.validateK(width);
 }
+
+test "embedding lookup only accepts complete Q6_K rows with the expected shape" {
+    var t = gguf.TensorInfo{ .n_dims = 2, .dims = .{ 512, 37, 1, 1 }, .ggml_type = .q4_k };
+    try std.testing.expectError(error.UnsupportedQuant, validateEmbedding(&t, 512, 37));
+    t.ggml_type = .q6_k;
+    try std.testing.expectError(error.InvalidTensor, validateEmbedding(&t, 512, 38));
+    try validateEmbedding(&t, 512, 37);
+}
+
+test "partially loaded layers release initialized buffers on either path" {
+    const mock = struct {
+        var destroyed: u64 = 0;
+        fn destroy(_: rt.VkDevice, handle: rt.VkBuffer, _: ?*const anyopaque) callconv(.c) void {
+            destroyed |= handle;
+        }
+    };
+    var ctx: rt.Context = undefined;
+    ctx.pending = false;
+    ctx.device = null;
+    ctx.vkDestroyBuffer = mock.destroy;
+    mock.destroyed = 0;
+    var layers = [_]Layer{ .{}, .{ .is_full_attn = true }, .{} };
+    layers[0].attn_norm.handle = 1;
+    layers[0].ssm_alpha.buf.handle = 2;
+    layers[1].attn_q.buf.handle = 4;
+    for (&layers) |*layer| layer.deinit(&ctx);
+    try std.testing.expectEqual(7, mock.destroyed);
+}

@@ -33,3 +33,11 @@ test "comparison rejects invalid slices and non-finite values on either side" {
         try std.testing.expectError(error.NonFinite, compare(&.{ 1, 2 }, &.{ 1, bad }, 1, 1));
     }
 }
+
+test "greedy selection checks even suppressed logits and accepts all finite negatives" {
+    try std.testing.expectEqual(1, try bestLogit(&.{ -3e35, -2e35, 0 }, 2));
+    try std.testing.expectError(error.NonFiniteLogit, bestLogit(&.{ 1, std.math.nan(f32) }, 2));
+    try std.testing.expectError(error.NonFiniteLogit, bestLogit(&.{ 1, std.math.inf(f32) }, 1));
+    try std.testing.expectError(error.Mismatch, compare(&.{1.5}, &.{1}, 0.1, 0.1));
+    _ = try compare(&.{1.125}, &.{1}, 0, 0.125);
+}

@@ -684,3 +684,29 @@ fn validateShape(hp: ggml.HParams) !void {
     }
     if (@as(i64, hp.n_text_state) * @max(hp.n_vocab, hp.n_text_ctx) > std.math.maxInt(u32)) return error.UnsupportedShape;
 }
+
+test "zero token limit returns empty text without touching the device" {
+    var model: Model = undefined;
+    model.gpa = std.testing.allocator;
+    const text = try model.transcribe(&.{}, .{ .max_tokens = 0 });
+    defer model.gpa.free(text);
+    try std.testing.expectEqual(0, text.len);
+}
+
+test "encoder and decoder enforce attention, frame and packing dimensions" {
+    const good = ggml.HParams{ .n_vocab = 51866, .n_audio_ctx = 1500, .n_audio_state = 384, .n_audio_head = 6, .n_audio_layer = 4, .n_text_ctx = 448, .n_text_state = 384, .n_text_head = 6, .n_text_layer = 4, .n_mels = 80, .ftype = 1 };
+    try validateShape(good);
+    var hp = good;
+    hp.n_audio_head = 0;
+    try std.testing.expectError(error.UnsupportedHeadDim, validateShape(hp));
+    hp = good;
+    hp.n_text_head = 5;
+    try std.testing.expectError(error.UnsupportedHeadDim, validateShape(hp));
+    hp = good;
+    hp.n_audio_ctx = 1499;
+    try std.testing.expectError(error.UnsupportedShape, validateShape(hp));
+    hp = good;
+    hp.n_audio_head = 7;
+    hp.n_audio_state = 385;
+    try std.testing.expectError(error.InvalidK, validateShape(hp));
+}

@@ -252,13 +252,19 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
     return got;
 }
 
-test "Vulkan struct ABI sizes match 64-bit spec" {
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(VkInstance));
-    try std.testing.expectEqual(@as(usize, 260), @sizeOf(VkExtensionProperties));
-    try std.testing.expectEqual(@as(usize, 504), @sizeOf(VkPhysicalDeviceLimits));
-    try std.testing.expectEqual(@as(usize, 8), @alignOf(VkPhysicalDeviceLimits));
-    try std.testing.expectEqual(@as(usize, 296), @offsetOf(VkPhysicalDeviceProperties, "limits"));
-    try std.testing.expectEqual(@as(usize, 800), @offsetOf(VkPhysicalDeviceProperties, "sparseProperties"));
-    try std.testing.expectEqual(@as(usize, 824), @sizeOf(VkPhysicalDeviceProperties));
-    try std.testing.expectEqual(@as(usize, 520), @sizeOf(VkPhysicalDeviceMemoryProperties));
+test "64-bit Vulkan loader ABI" {
+    if (@sizeOf(usize) != 8) return error.SkipZigTest;
+    const abi = @import("abi.zig").expect;
+    try std.testing.expectEqual(8, @sizeOf(VkInstance));
+    try abi(VkApplicationInfo, 48, 8, 0, .{ .sType = 0, .pNext = 8, .pApplicationName = 16, .applicationVersion = 24, .pEngineName = 32, .engineVersion = 40, .apiVersion = 44 });
+    try abi(VkInstanceCreateInfo, 64, 8, 1, .{ .sType = 0, .pNext = 8, .flags = 16, .pApplicationInfo = 24, .enabledLayerCount = 32, .ppEnabledLayerNames = 40, .enabledExtensionCount = 48, .ppEnabledExtensionNames = 56 });
+    try abi(VkPhysicalDeviceLimits, 504, 8, null, .{ .raw = 0 });
+    try abi(VkPhysicalDeviceSparseProperties, 20, 4, null, .{ .raw = 0 });
+    try abi(VkPhysicalDeviceProperties, 824, 8, null, .{ .apiVersion = 0, .driverVersion = 4, .vendorID = 8, .deviceID = 12, .deviceType = 16, .deviceName = 20, .pipelineCacheUUID = 276, .limits = 296, .sparseProperties = 800 });
+    try abi(VkMemoryType, 8, 4, null, .{ .propertyFlags = 0, .heapIndex = 4 });
+    try abi(VkMemoryHeap, 16, 8, null, .{ .size = 0, .flags = 8 });
+    try abi(VkPhysicalDeviceMemoryProperties, 520, 8, null, .{ .memoryTypeCount = 0, .memoryTypes = 4, .memoryHeapCount = 260, .memoryHeaps = 264 });
+    try abi(VkExtensionProperties, 260, 4, null, .{ .extensionName = 0, .specVersion = 256 });
+    try abi(VkPhysicalDeviceIDProperties, 64, 8, 1000071004, .{ .sType = 0, .pNext = 8, .deviceUUID = 16, .driverUUID = 32, .deviceLUID = 48, .deviceNodeMask = 56, .deviceLUIDValid = 60 });
+    try abi(VkPhysicalDeviceProperties2, 840, 8, 1000059001, .{ .sType = 0, .pNext = 8, .properties = 16 });
 }

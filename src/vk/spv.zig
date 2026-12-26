@@ -833,3 +833,8 @@ test "spv builder emits valid SPIR-V 1.5 header and vec_scale shader" {
     try std.testing.expectEqual(VERSION_1_5, words[1]);
     try std.testing.expect(words[3] > 10);
 }
+
+test "GLSL.std.450 UnpackHalf2x16 and OpSGreaterThanEqual instruction numbers" {
+    try std.testing.expectEqual(62, @backingInt(GlslExt.unpack_half_2x16));
+    try std.testing.expectEqual(175, Op.s_greater_equal);
+}

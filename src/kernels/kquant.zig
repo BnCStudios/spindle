@@ -350,3 +350,8 @@ test "Q4_K and Q6_K SPIR-V modules emit valid headers" {
 pub fn validateK(k: u32) !void {
     if (k == 0 or k % 256 != 0) return error.InvalidK;
 }
+
+test "quantized rows require whole 256-element blocks" {
+    try validateK(512);
+    for ([_]u32{ 0, 1, 255, 257, 511 }) |k| try std.testing.expectError(error.InvalidK, validateK(k));
+}
