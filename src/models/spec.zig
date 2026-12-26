@@ -1,10 +1,24 @@
 const std = @import("std");
 const gguf = @import("../format/gguf.zig");
 
-// Wire names are also used by the CLI when displaying recognized metadata.
+// Wire names used only for GGUF metadata matching.
 const dense_swa_key = "muse-glimmer";
 const deltanet_gqa_key = "qwen35";
 const deltanet_moe_key = "qwen4exp";
+
+// A default applies only when metadata is absent. A present signed negative
+// or out-of-range count must never silently select a supported kernel shape.
+fn count(h: *const gguf.Header, key: []const u8, fallback: ?u64) !u32 {
+    const value = h.getU64(key) orelse blk: {
+        if (h.findKv(key) != null) return error.UnsupportedShape;
+        break :blk fallback orelse return error.MissingMetadata;
+    };
+    return std.math.cast(u32, value) orelse error.UnsupportedShape;
+}
+
+fn validHeads(heads: u32, kv: u32) bool {
+    return heads != 0 and kv != 0 and heads % kv == 0;
+}
 
 pub const Arch = enum {
     dense_swa,
@@ -13,12 +27,7 @@ pub const Arch = enum {
     unknown,
 
     pub fn name(self: Arch) []const u8 {
-        return switch (self) {
-            .dense_swa => dense_swa_key,
-            .deltanet_gqa => deltanet_gqa_key,
-            .deltanet_moe => deltanet_moe_key,
-            .unknown => "unknown",
-        };
+        return @tagName(self);
     }
 };
 
@@ -42,33 +51,35 @@ pub const DenseSwaSpec = struct {
     pub fn fromHeader(h: *const gguf.Header) ?DenseSwaSpec {
         const arch = h.getString("general.architecture") orelse return null;
         if (!std.mem.eql(u8, arch, dense_swa_key)) return null;
-        const blocks: u32 = @intCast(h.getU64("muse-glimmer.block_count") orelse return null);
+        const blocks: u32 = count(h, dense_swa_key ++ ".block_count", null) catch return null;
         var swa: u32 = 0;
         var global: u32 = 0;
-        if (h.getBoolArray("muse-glimmer.attention.sliding_window_pattern")) |pat| {
+        if (h.getBoolArray(dense_swa_key ++ ".attention.sliding_window_pattern")) |pat| {
             for (pat) |is_swa| {
                 if (is_swa) swa += 1 else global += 1;
             }
         } else {
             global = blocks;
         }
-        return .{
+        const result: DenseSwaSpec = .{
             .block_count = blocks,
-            .context_length = @intCast(h.getU64("muse-glimmer.context_length") orelse 65536),
-            .n_embd = @intCast(h.getU64("muse-glimmer.embedding_length") orelse return null),
-            .n_ff = @intCast(h.getU64("muse-glimmer.feed_forward_length") orelse return null),
-            .n_head = @intCast(h.getU64("muse-glimmer.attention.head_count") orelse return null),
-            .n_head_kv = @intCast(h.getU64("muse-glimmer.attention.head_count_kv") orelse return null),
-            .head_dim_k = @intCast(h.getU64("muse-glimmer.attention.key_length") orelse 128),
-            .head_dim_v = @intCast(h.getU64("muse-glimmer.attention.value_length") orelse 128),
-            .rope_freq_base = h.getF64("muse-glimmer.rope.freq_base") orelse 500000.0,
-            .rms_eps = h.getF64("muse-glimmer.attention.layer_norm_rms_epsilon") orelse 1e-5,
-            .logit_scale = h.getF64("muse-glimmer.logit_scale") orelse 1.0,
-            .final_logit_softcapping = h.getF64("muse-glimmer.final_logit_softcapping") orelse 0.0,
-            .sliding_window = @intCast(h.getU64("muse-glimmer.attention.sliding_window") orelse 2048),
+            .context_length = count(h, dense_swa_key ++ ".context_length", 65536) catch return null,
+            .n_embd = count(h, dense_swa_key ++ ".embedding_length", null) catch return null,
+            .n_ff = count(h, dense_swa_key ++ ".feed_forward_length", null) catch return null,
+            .n_head = count(h, dense_swa_key ++ ".attention.head_count", null) catch return null,
+            .n_head_kv = count(h, dense_swa_key ++ ".attention.head_count_kv", null) catch return null,
+            .head_dim_k = count(h, dense_swa_key ++ ".attention.key_length", 128) catch return null,
+            .head_dim_v = count(h, dense_swa_key ++ ".attention.value_length", 128) catch return null,
+            .rope_freq_base = h.getF64(dense_swa_key ++ ".rope.freq_base") orelse 500000.0,
+            .rms_eps = h.getF64(dense_swa_key ++ ".attention.layer_norm_rms_epsilon") orelse 1e-5,
+            .logit_scale = h.getF64(dense_swa_key ++ ".logit_scale") orelse 1.0,
+            .final_logit_softcapping = h.getF64(dense_swa_key ++ ".final_logit_softcapping") orelse 0.0,
+            .sliding_window = count(h, dense_swa_key ++ ".attention.sliding_window", 2048) catch return null,
             .swa_layers = swa,
             .global_layers = global,
         };
+        if (!validHeads(result.n_head, result.n_head_kv)) return null;
+        return result;
     }
 
     pub const KvBudget = struct {
@@ -113,27 +124,31 @@ pub const DeltaNetMoeSpec = struct {
     pub fn fromHeader(h: *const gguf.Header) ?DeltaNetMoeSpec {
         const arch = h.getString("general.architecture") orelse return null;
         if (!std.mem.eql(u8, arch, deltanet_moe_key)) return null;
-        return .{
-            .block_count = @intCast(h.getU64("qwen4exp.block_count") orelse return null),
-            .context_length = @intCast(h.getU64("qwen4exp.context_length") orelse 65536),
-            .n_embd = @intCast(h.getU64("qwen4exp.embedding_length") orelse return null),
-            .n_head = @intCast(h.getU64("qwen4exp.attention.head_count") orelse return null),
-            .n_head_kv = @intCast(h.getU64("qwen4exp.attention.head_count_kv") orelse return null),
-            .head_dim_k = @intCast(h.getU64("qwen4exp.attention.key_length") orelse 256),
-            .head_dim_v = @intCast(h.getU64("qwen4exp.attention.value_length") orelse 256),
-            .rope_dim = @intCast(h.getU64("qwen4exp.rope.dimension_count") orelse 64),
-            .rope_freq_base = h.getF64("qwen4exp.rope.freq_base") orelse 10_000_000.0,
-            .expert_count = @intCast(h.getU64("qwen4exp.expert_count") orelse 0),
-            .expert_used_count = @intCast(h.getU64("qwen4exp.expert_used_count") orelse 0),
-            .expert_ff = @intCast(h.getU64("qwen4exp.expert_feed_forward_length") orelse 0),
-            .shared_ff = @intCast(h.getU64("qwen4exp.expert_shared_feed_forward_length") orelse 0),
-            .full_attention_interval = @intCast(h.getU64("qwen4exp.full_attention_interval") orelse 4),
-            .hc_count = @intCast(h.getU64("qwen4exp.hyper_connection.count") orelse 0),
-            .hc_low_rank = @intCast(h.getU64("qwen4exp.hyper_connection.low_rank") orelse 0),
-            .indexer_top_k = @intCast(h.getU64("qwen4exp.attention.indexer.top_k") orelse 0),
-            .split_no = @intCast(h.getU64("split.no") orelse 0),
-            .split_count = @intCast(h.getU64("split.count") orelse 1),
+        const result: DeltaNetMoeSpec = .{
+            .block_count = count(h, deltanet_moe_key ++ ".block_count", null) catch return null,
+            .context_length = count(h, deltanet_moe_key ++ ".context_length", 65536) catch return null,
+            .n_embd = count(h, deltanet_moe_key ++ ".embedding_length", null) catch return null,
+            .n_head = count(h, deltanet_moe_key ++ ".attention.head_count", null) catch return null,
+            .n_head_kv = count(h, deltanet_moe_key ++ ".attention.head_count_kv", null) catch return null,
+            .head_dim_k = count(h, deltanet_moe_key ++ ".attention.key_length", 256) catch return null,
+            .head_dim_v = count(h, deltanet_moe_key ++ ".attention.value_length", 256) catch return null,
+            .rope_dim = count(h, deltanet_moe_key ++ ".rope.dimension_count", 64) catch return null,
+            .rope_freq_base = h.getF64(deltanet_moe_key ++ ".rope.freq_base") orelse 10_000_000.0,
+            .expert_count = count(h, deltanet_moe_key ++ ".expert_count", 0) catch return null,
+            .expert_used_count = count(h, deltanet_moe_key ++ ".expert_used_count", 0) catch return null,
+            .expert_ff = count(h, deltanet_moe_key ++ ".expert_feed_forward_length", 0) catch return null,
+            .shared_ff = count(h, deltanet_moe_key ++ ".expert_shared_feed_forward_length", 0) catch return null,
+            .full_attention_interval = count(h, deltanet_moe_key ++ ".full_attention_interval", 4) catch return null,
+            .hc_count = count(h, deltanet_moe_key ++ ".hyper_connection.count", 0) catch return null,
+            .hc_low_rank = count(h, deltanet_moe_key ++ ".hyper_connection.low_rank", 0) catch return null,
+            .indexer_top_k = count(h, deltanet_moe_key ++ ".attention.indexer.top_k", 0) catch return null,
+            .split_no = count(h, "split.no", 0) catch return null,
+            .split_count = count(h, "split.count", 1) catch return null,
         };
+        if (result.full_attention_interval == 0 or !validHeads(result.n_head, result.n_head_kv) or
+            result.head_dim_k != 256 or result.head_dim_v != 256 or
+            result.rope_dim > 64 or result.rope_dim % 2 != 0) return null;
+        return result;
     }
 };
 
@@ -153,23 +168,39 @@ pub const DeltaNetGqaSpec = struct {
     ssm_inner: u32,
 
     pub fn fromHeader(header: *const gguf.Header) !DeltaNetGqaSpec {
-        const ssm_heads: u32 = @intCast(header.getU64(deltanet_gqa_key ++ ".ssm.group_count") orelse 16);
-        const ssm_hd: u32 = @intCast(header.getU64(deltanet_gqa_key ++ ".ssm.state_size") orelse 128);
-        return .{
-            .n_layer = @intCast(header.getU64(deltanet_gqa_key ++ ".block_count") orelse return error.MissingMetadata),
-            .n_embd = @intCast(header.getU64(deltanet_gqa_key ++ ".embedding_length") orelse return error.MissingMetadata),
-            .n_ff = @intCast(header.getU64(deltanet_gqa_key ++ ".feed_forward_length") orelse return error.MissingMetadata),
-            .n_head = @intCast(header.getU64(deltanet_gqa_key ++ ".attention.head_count") orelse return error.MissingMetadata),
-            .n_kv_head = @intCast(header.getU64(deltanet_gqa_key ++ ".attention.head_count_kv") orelse return error.MissingMetadata),
-            .head_dim = @intCast(header.getU64(deltanet_gqa_key ++ ".attention.key_length") orelse 256),
-            .rotary_dim = @intCast(header.getU64(deltanet_gqa_key ++ ".rope.dimension_count") orelse 64),
+        const ssm_heads: u32 = try count(header, deltanet_gqa_key ++ ".ssm.group_count", 16);
+        const ssm_hd: u32 = try count(header, deltanet_gqa_key ++ ".ssm.state_size", 128);
+        const result: DeltaNetGqaSpec = .{
+            .n_layer = try count(header, deltanet_gqa_key ++ ".block_count", null),
+            .n_embd = try count(header, deltanet_gqa_key ++ ".embedding_length", null),
+            .n_ff = try count(header, deltanet_gqa_key ++ ".feed_forward_length", null),
+            .n_head = try count(header, deltanet_gqa_key ++ ".attention.head_count", null),
+            .n_kv_head = try count(header, deltanet_gqa_key ++ ".attention.head_count_kv", null),
+            .head_dim = try count(header, deltanet_gqa_key ++ ".attention.key_length", 256),
+            .rotary_dim = try count(header, deltanet_gqa_key ++ ".rope.dimension_count", 64),
             .rope_freq_base = @floatCast(header.getF64(deltanet_gqa_key ++ ".rope.freq_base") orelse 10_000_000.0),
             .rms_eps = @floatCast(header.getF64(deltanet_gqa_key ++ ".attention.layer_norm_rms_epsilon") orelse 1.0e-6),
-            .full_interval = @intCast(header.getU64(deltanet_gqa_key ++ ".full_attention_interval") orelse 4),
+            .full_interval = try count(header, deltanet_gqa_key ++ ".full_attention_interval", 4),
             .ssm_heads = ssm_heads,
             .ssm_hd = ssm_hd,
-            .ssm_inner = @intCast(header.getU64(deltanet_gqa_key ++ ".ssm.inner_size") orelse (ssm_heads * ssm_hd)),
+            .ssm_inner = try count(header, deltanet_gqa_key ++ ".ssm.inner_size", (@as(u64, ssm_heads) * ssm_hd)),
         };
+        if (try count(header, deltanet_gqa_key ++ ".attention.value_length", 256) != 256) return error.UnsupportedShape;
+        try result.validate();
+        return result;
+    }
+
+    pub fn validate(self: DeltaNetGqaSpec) !void {
+        if (self.n_layer == 0 or self.n_layer > gguf.MAX_TENSORS or self.full_interval == 0 or
+            self.n_head > 65535 or !validHeads(self.n_head, self.n_kv_head) or
+            self.head_dim != 256 or self.rotary_dim > 64 or self.rotary_dim % 2 != 0 or
+            self.ssm_hd != 128 or self.ssm_heads == 0 or self.ssm_heads > 65535 or
+            self.ssm_inner != @as(u64, self.ssm_heads) * self.ssm_hd or
+            self.n_embd > 65535 * 64 or self.n_ff > 65535 * 64) return error.UnsupportedShape;
+        const quant = @import("../kernels/kquant.zig");
+        try quant.validateK(self.n_embd);
+        try quant.validateK(self.n_ff);
+        try quant.validateK(self.ssm_inner);
     }
 };
 
@@ -249,7 +280,7 @@ test "detect hybrid DeltaNet and GQA from GGUF architecture metadata" {
     try w.writeInt(u64, key.len, .little);
     try w.writeAll(key);
     try w.writeInt(u32, @backingInt(gguf.ValueType.string), .little);
-    const value = "qwen35";
+    const value = deltanet_gqa_key;
     try w.writeInt(u64, value.len, .little);
     try w.writeAll(value);
 

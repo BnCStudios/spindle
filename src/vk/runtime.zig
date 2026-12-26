@@ -1,6 +1,6 @@
 //! Zero-SDK dynamic Vulkan 1.2 compute runtime.
 //!
-//! Dynamically loads `vulkan-1.dll` (Windows) or `libvulkan.so.1` (Linux) with zero C dependencies and zero SDK
+//! Dynamically loads `vulkan-1.dll` (Windows) or `libvulkan.so.1` (Linux) without Vulkan SDK
 //! requirements. Provides device-local/host-visible `Buffer`, SPIR-V `Pipeline`, descriptor-set recycling, and
 //! command-buffer `Batch` submission with shader memory barriers.
 const std = @import("std");
@@ -28,6 +28,16 @@ pub const VK_ACCESS_SHADER_READ_BIT: u32 = 0x20;
 pub const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x40;
 pub const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x800;
 pub const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x1000;
+const host_stage = 0x4000;
+const host_read = 0x2000;
+const host_write = 0x4000;
+const compute_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+const transfer_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+const shader_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+const transfer_access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+const max_sets = 2048;
+const max_descriptors = 16384;
+
 pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 pub const VK_WHOLE_SIZE: u64 = std.math.maxInt(u64);
 pub const MAX_BINDINGS: usize = 16;
@@ -347,8 +357,23 @@ pub const Error = error{
     NoComputeQueue,
     NoMemoryType,
     VulkanFailed,
+    InvalidPushConstants,
+    BatchInProgress,
+    NoBatch,
+    DeviceLost,
+    FenceTimeout,
+    InvalidBufferSize,
     OutOfMemory,
 };
+
+fn check(result: i32) Error!void {
+    return switch (result) {
+        VK_SUCCESS => {},
+        -4 => error.DeviceLost,
+        2 => error.FenceTimeout,
+        else => error.VulkanFailed,
+    };
+}
 
 pub const Buffer = struct {
     handle: VkBuffer = 0,
@@ -357,17 +382,20 @@ pub const Buffer = struct {
     host_visible: bool = false,
 
     pub fn deinit(self: *Buffer, ctx: *Context) void {
+        ctx.drainPending();
         if (self.handle != 0) ctx.vkDestroyBuffer(ctx.device, self.handle, null);
         if (self.memory != 0) ctx.vkFreeMemory(ctx.device, self.memory, null);
         self.* = .{};
     }
 
     pub fn upload(self: *Buffer, ctx: *Context, bytes: []const u8) Error!void {
+        try ctx.requireIdle();
         if (bytes.len == 0) return;
         if (bytes.len > self.size) return error.VulkanFailed;
         if (self.host_visible) {
             var mapped: ?*anyopaque = null;
-            if (ctx.vkMapMemory(ctx.device, self.memory, 0, bytes.len, 0, &mapped) != VK_SUCCESS or mapped == null) {
+            try check(ctx.vkMapMemory(ctx.device, self.memory, 0, bytes.len, 0, &mapped));
+            if (mapped == null) {
                 return error.VulkanFailed;
             }
             const dst: [*]u8 = @ptrCast(mapped.?);
@@ -379,11 +407,13 @@ pub const Buffer = struct {
     }
 
     pub fn download(self: *Buffer, ctx: *Context, out: []u8) Error!void {
+        try ctx.requireIdle();
         if (out.len == 0) return;
         if (out.len > self.size) return error.VulkanFailed;
         if (self.host_visible) {
             var mapped: ?*anyopaque = null;
-            if (ctx.vkMapMemory(ctx.device, self.memory, 0, out.len, 0, &mapped) != VK_SUCCESS or mapped == null) {
+            try check(ctx.vkMapMemory(ctx.device, self.memory, 0, out.len, 0, &mapped));
+            if (mapped == null) {
                 return error.VulkanFailed;
             }
             const src: [*]const u8 = @ptrCast(mapped.?);
@@ -404,6 +434,7 @@ pub const Pipeline = struct {
     push_bytes: u32 = 0,
 
     pub fn deinit(self: *Pipeline, ctx: *Context) void {
+        ctx.drainPending();
         if (self.handle != 0) ctx.vkDestroyPipeline(ctx.device, self.handle, null);
         if (self.layout != 0) ctx.vkDestroyPipelineLayout(ctx.device, self.layout, null);
         if (self.dsl != 0) ctx.vkDestroyDescriptorSetLayout(ctx.device, self.dsl, null);
@@ -420,6 +451,11 @@ pub const Context = struct {
     mem_props: loader.VkPhysicalDeviceMemoryProperties,
     device_name_buf: [256]u8 = @splat(0),
     device_name_len: usize = 0,
+    uuid: [16]u8,
+    recording: bool = false,
+    pending: bool = false,
+    sets_used: u32 = 0,
+    descriptors_used: usize = 0,
     queue_family: u32,
     device: VkDevice,
     queue: VkQueue,
@@ -477,13 +513,32 @@ pub const Context = struct {
     vkQueueSubmit: PfnQueueSubmit,
     vkQueueWaitIdle: PfnQueueWaitIdle,
 
-    pub fn init(gpa: Allocator, device_index: ?usize) Error!Context {
+    /// Also accepts a legacy numeric device index. Prefer initDevice for indexed selection.
+    pub fn init(gpa: Allocator, preferred_name: anytype) Error!Context {
+        switch (@typeInfo(@TypeOf(preferred_name))) {
+            .int, .comptime_int => return initDevice(gpa, preferred_name),
+            .optional => |opt| if (opt.child == usize) return initDevice(gpa, preferred_name),
+            else => {},
+        }
+        return selectDevice(gpa, null, preferred_name);
+    }
+
+    pub fn initDevice(gpa: Allocator, device_index: ?usize) Error!Context {
+        return selectDevice(gpa, device_index, null);
+    }
+
+    pub fn deviceUuid(self: *const Context) [16]u8 {
+        return self.uuid;
+    }
+
+    fn selectDevice(gpa: Allocator, device_index: ?usize, preferred_name: ?[]const u8) Error!Context {
         var lib = try NativeLib.open();
         errdefer lib.close();
 
         const vkCreateInstance = lib.lookup(PfnCreateInstance, "vkCreateInstance") orelse return error.SymbolMissing;
         const vkDestroyInstance = lib.lookup(PfnDestroyInstance, "vkDestroyInstance") orelse return error.SymbolMissing;
         const vkEnumPhys = lib.lookup(PfnEnumPhys, "vkEnumeratePhysicalDevices") orelse return error.SymbolMissing;
+        const get2 = lib.lookup(loader.GetProperties2, "vkGetPhysicalDeviceProperties2") orelse return error.SymbolMissing;
         const vkGetProps = lib.lookup(PfnGetProps, "vkGetPhysicalDeviceProperties") orelse return error.SymbolMissing;
         const vkGetMemProps = lib.lookup(PfnGetMemProps, "vkGetPhysicalDeviceMemoryProperties") orelse return error.SymbolMissing;
         const vkGetQF = lib.lookup(PfnGetQueueFamilies, "vkGetPhysicalDeviceQueueFamilyProperties") orelse return error.SymbolMissing;
@@ -493,7 +548,7 @@ pub const Context = struct {
         const app = loader.VkApplicationInfo{ .pApplicationName = "spindle", .pEngineName = "spindle", .apiVersion = loader.VK_API_VERSION_1_2 };
         const ci = loader.VkInstanceCreateInfo{ .pApplicationInfo = &app };
         var instance: loader.VkInstance = null;
-        if (vkCreateInstance(&ci, null, &instance) != VK_SUCCESS) return error.VulkanFailed;
+        try check(vkCreateInstance(&ci, null, &instance));
         errdefer vkDestroyInstance(instance, null);
 
         var count: u32 = 0;
@@ -513,6 +568,12 @@ pub const Context = struct {
             for (0..got) |i| {
                 var props: loader.VkPhysicalDeviceProperties = undefined;
                 vkGetProps(devs[i], &props);
+                if (preferred_name) |name| {
+                    if (std.mem.indexOf(u8, std.mem.sliceTo(&props.deviceName, 0), name) != null) {
+                        chosen = i;
+                        break;
+                    }
+                }
                 var mp: loader.VkPhysicalDeviceMemoryProperties = undefined;
                 vkGetMemProps(devs[i], &mp);
                 var vram: u64 = 0;
@@ -554,7 +615,8 @@ pub const Context = struct {
         const qci = VkDeviceQueueCreateInfo{ .queueFamilyIndex = qfi, .pQueuePriorities = &prio };
         const dci = VkDeviceCreateInfo{ .pQueueCreateInfos = &qci };
         var device: VkDevice = null;
-        if (vkCreateDevice(phys, &dci, null, &device) != VK_SUCCESS or device == null) return error.VulkanFailed;
+        try check(vkCreateDevice(phys, &dci, null, &device));
+        if (device == null) return error.VulkanFailed;
 
         const loadDev = struct {
             fn get(get_addr: PfnGetDeviceProcAddr, dev: VkDevice, comptime T: type, comptime name: [:0]const u8) Error!T {
@@ -575,6 +637,7 @@ pub const Context = struct {
             .lib = lib,
             .instance = instance,
             .phys = phys,
+            .uuid = loader.physicalUuid(get2, phys),
             .mem_props = mem_props,
             .queue_family = qfi,
             .device = device,
@@ -631,16 +694,18 @@ pub const Context = struct {
         ctx.device_name_len = z;
 
         const cpci = VkCommandPoolCreateInfo{ .queueFamilyIndex = qfi };
-        if (ctx.vkCreateCommandPool(device, &cpci, null, &ctx.cmd_pool) != VK_SUCCESS) return error.VulkanFailed;
+        try check(ctx.vkCreateCommandPool(device, &cpci, null, &ctx.cmd_pool));
+        errdefer ctx.vkDestroyCommandPool(device, ctx.cmd_pool, null);
         const cbai = VkCommandBufferAllocateInfo{ .commandPool = ctx.cmd_pool };
-        if (ctx.vkAllocateCommandBuffers(device, &cbai, &ctx.cmd_buf) != VK_SUCCESS) return error.VulkanFailed;
+        try check(ctx.vkAllocateCommandBuffers(device, &cbai, &ctx.cmd_buf));
 
-        const pool_size = VkDescriptorPoolSize{ .descriptorCount = 16384 };
-        const dpci = VkDescriptorPoolCreateInfo{ .maxSets = 2048, .pPoolSizes = &pool_size };
-        if (ctx.vkCreateDescriptorPool(device, &dpci, null, &ctx.desc_pool) != VK_SUCCESS) return error.VulkanFailed;
+        const pool_size = VkDescriptorPoolSize{ .descriptorCount = max_descriptors };
+        const dpci = VkDescriptorPoolCreateInfo{ .maxSets = max_sets, .pPoolSizes = &pool_size };
+        try check(ctx.vkCreateDescriptorPool(device, &dpci, null, &ctx.desc_pool));
 
+        errdefer ctx.vkDestroyDescriptorPool(device, ctx.desc_pool, null);
         const fci = VkFenceCreateInfo{};
-        if (ctx.vkCreateFence(device, &fci, null, &ctx.fence) != VK_SUCCESS) return error.VulkanFailed;
+        try check(ctx.vkCreateFence(device, &fci, null, &ctx.fence));
 
         return ctx;
     }
@@ -650,7 +715,7 @@ pub const Context = struct {
     }
 
     pub fn deinit(self: *Context) void {
-        _ = self.vkQueueWaitIdle(self.queue);
+        self.drainPending();
         self.staging.deinit(self);
         if (self.fence != 0) self.vkDestroyFence(self.device, self.fence, null);
         if (self.desc_pool != 0) self.vkDestroyDescriptorPool(self.device, self.desc_pool, null);
@@ -672,11 +737,12 @@ pub const Context = struct {
     }
 
     pub fn createBuffer(self: *Context, size_bytes: u64, host_visible: bool) Error!Buffer {
+        if (size_bytes == 0) return error.InvalidBufferSize;
         const size = @max(@as(u64, 16), size_bytes);
         const usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         const bci = VkBufferCreateInfo{ .size = size, .usage = usage };
         var handle: VkBuffer = 0;
-        if (self.vkCreateBuffer(self.device, &bci, null, &handle) != VK_SUCCESS) return error.VulkanFailed;
+        try check(self.vkCreateBuffer(self.device, &bci, null, &handle));
         errdefer self.vkDestroyBuffer(self.device, handle, null);
 
         var req: VkMemoryRequirements = undefined;
@@ -691,23 +757,27 @@ pub const Context = struct {
 
         const mai = VkMemoryAllocateInfo{ .allocationSize = req.size, .memoryTypeIndex = mem_type };
         var memory: VkDeviceMemory = 0;
-        if (self.vkAllocateMemory(self.device, &mai, null, &memory) != VK_SUCCESS) return error.VulkanFailed;
+        try check(self.vkAllocateMemory(self.device, &mai, null, &memory));
         errdefer self.vkFreeMemory(self.device, memory, null);
 
-        if (self.vkBindBufferMemory(self.device, handle, memory, 0) != VK_SUCCESS) return error.VulkanFailed;
-        const is_hv = (self.mem_props.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        try check(self.vkBindBufferMemory(self.device, handle, memory, 0));
+        const mapped_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const is_hv = (self.mem_props.memoryTypes[mem_type].propertyFlags & mapped_flags) == mapped_flags;
         return .{ .handle = handle, .memory = memory, .size = size, .host_visible = is_hv };
     }
 
     fn ensureStaging(self: *Context, need: u64) Error!void {
         if (self.staging_cap >= need) return;
         self.staging.deinit(self);
+        self.staging_cap = 0;
         const cap = @max(need, 16 * 1024 * 1024);
         self.staging = try self.createBuffer(cap, true);
         self.staging_cap = cap;
     }
 
-    fn uploadStaged(self: *Context, dst: *Buffer, dst_off: u64, bytes: []const u8) Error!void {
+    pub fn uploadStaged(self: *Context, dst: *Buffer, dst_off: u64, bytes: []const u8) Error!void {
+        try self.requireIdle();
+        if (dst_off > dst.size or bytes.len > dst.size - dst_off) return error.InvalidBufferSize;
         const chunk_max: usize = 64 * 1024 * 1024;
         var off: usize = 0;
         while (off < bytes.len) {
@@ -716,14 +786,18 @@ pub const Context = struct {
             try self.staging.upload(self, bytes[off .. off + n]);
 
             try self.beginCmd();
+            self.beforeTransfer();
             const region = VkBufferCopy{ .srcOffset = 0, .dstOffset = dst_off + off, .size = n };
             self.vkCmdCopyBuffer(self.cmd_buf, self.staging.handle, dst.handle, 1, &region);
+            self.afterTransfer();
             try self.submitAndWait();
             off += n;
         }
     }
 
-    fn downloadStaged(self: *Context, src: *Buffer, src_off: u64, out: []u8) Error!void {
+    pub fn downloadStaged(self: *Context, src: *Buffer, src_off: u64, out: []u8) Error!void {
+        try self.requireIdle();
+        if (src_off > src.size or out.len > src.size - src_off) return error.InvalidBufferSize;
         const chunk_max: usize = 64 * 1024 * 1024;
         var off: usize = 0;
         while (off < out.len) {
@@ -731,8 +805,10 @@ pub const Context = struct {
             try self.ensureStaging(n);
 
             try self.beginCmd();
+            self.beforeTransfer();
             const region = VkBufferCopy{ .srcOffset = src_off + off, .dstOffset = 0, .size = n };
             self.vkCmdCopyBuffer(self.cmd_buf, src.handle, self.staging.handle, 1, &region);
+            self.afterTransfer();
             try self.submitAndWait();
 
             try self.staging.download(self, out[off .. off + n]);
@@ -741,12 +817,13 @@ pub const Context = struct {
     }
 
     pub fn createPipeline(self: *Context, spirv_words: []const u32, num_bindings: u32, push_bytes: u32) Error!Pipeline {
+        if (push_bytes % 4 != 0) return error.InvalidPushConstants;
         const smci = VkShaderModuleCreateInfo{
             .codeSize = spirv_words.len * @sizeOf(u32),
             .pCode = spirv_words.ptr,
         };
         var shader: VkShaderModule = 0;
-        if (self.vkCreateShaderModule(self.device, &smci, null, &shader) != VK_SUCCESS) return error.VulkanFailed;
+        try check(self.vkCreateShaderModule(self.device, &smci, null, &shader));
         errdefer self.vkDestroyShaderModule(self.device, shader, null);
 
         var bindings: [MAX_BINDINGS]VkDescriptorSetLayoutBinding = undefined;
@@ -755,7 +832,7 @@ pub const Context = struct {
 
         const dslci = VkDescriptorSetLayoutCreateInfo{ .bindingCount = num_bindings, .pBindings = &bindings };
         var dsl: VkDescriptorSetLayout = 0;
-        if (self.vkCreateDescriptorSetLayout(self.device, &dslci, null, &dsl) != VK_SUCCESS) return error.VulkanFailed;
+        try check(self.vkCreateDescriptorSetLayout(self.device, &dslci, null, &dsl));
         errdefer self.vkDestroyDescriptorSetLayout(self.device, dsl, null);
 
         const pc_range = VkPushConstantRange{ .size = push_bytes };
@@ -765,7 +842,7 @@ pub const Context = struct {
             .pPushConstantRanges = if (push_bytes > 0) &pc_range else null,
         };
         var layout: VkPipelineLayout = 0;
-        if (self.vkCreatePipelineLayout(self.device, &plci, null, &layout) != VK_SUCCESS) return error.VulkanFailed;
+        try check(self.vkCreatePipelineLayout(self.device, &plci, null, &layout));
         errdefer self.vkDestroyPipelineLayout(self.device, layout, null);
 
         const cpci = VkComputePipelineCreateInfo{
@@ -773,7 +850,7 @@ pub const Context = struct {
             .layout = layout,
         };
         var pipe: VkPipeline = 0;
-        if (self.vkCreateComputePipelines(self.device, 0, 1, &cpci, null, &pipe) != VK_SUCCESS) return error.VulkanFailed;
+        try check(self.vkCreateComputePipelines(self.device, 0, 1, &cpci, null, &pipe));
 
         return .{
             .shader = shader,
@@ -785,24 +862,60 @@ pub const Context = struct {
         };
     }
 
+    // Resources referenced by a timed-out submission must remain alive until the queue drains.
+    fn drainPending(self: *Context) void {
+        if (self.pending) {
+            _ = self.vkQueueWaitIdle(self.queue);
+            self.pending = false;
+        }
+    }
+
+    fn requireIdle(self: *const Context) Error!void {
+        if (self.recording) return error.BatchInProgress;
+        if (self.pending) return error.FenceTimeout;
+    }
+
+    fn barrier(self: *Context, src: u32, dst: u32, written: u32, access: u32) void {
+        const memory = VkMemoryBarrier{ .srcAccessMask = written, .dstAccessMask = access };
+        self.vkCmdPipelineBarrier(self.cmd_buf, src, dst, 0, 1, &memory, 0, null, 0, null);
+    }
+
+    fn beforeTransfer(self: *Context) void {
+        self.barrier(host_stage | compute_stage | transfer_stage, transfer_stage, host_write | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, transfer_access);
+    }
+
+    fn afterTransfer(self: *Context) void {
+        self.barrier(transfer_stage, compute_stage | host_stage, VK_ACCESS_TRANSFER_WRITE_BIT, shader_access | host_read);
+    }
+
     pub fn beginCmd(self: *Context) Error!void {
-        if (self.vkResetCommandBuffer(self.cmd_buf, 0) != VK_SUCCESS) return error.VulkanFailed;
+        try self.requireIdle();
+        try check(self.vkResetCommandBuffer(self.cmd_buf, 0));
         const bi = VkCommandBufferBeginInfo{};
-        if (self.vkBeginCommandBuffer(self.cmd_buf, &bi) != VK_SUCCESS) return error.VulkanFailed;
+        try check(self.vkBeginCommandBuffer(self.cmd_buf, &bi));
+        self.recording = true;
     }
 
     pub fn submitAndWait(self: *Context) Error!void {
-        if (self.vkEndCommandBuffer(self.cmd_buf) != VK_SUCCESS) return error.VulkanFailed;
-        if (self.vkResetFences(self.device, 1, &self.fence) != VK_SUCCESS) return error.VulkanFailed;
+        if (!self.recording) return error.NoBatch;
+        defer self.recording = false;
+        try check(self.vkEndCommandBuffer(self.cmd_buf));
+        try check(self.vkResetFences(self.device, 1, &self.fence));
         const si = VkSubmitInfo{ .pCommandBuffers = &self.cmd_buf };
-        if (self.vkQueueSubmit(self.queue, 1, &si, self.fence) != VK_SUCCESS) return error.VulkanFailed;
-        if (self.vkWaitForFences(self.device, 1, &self.fence, 1, std.math.maxInt(u64)) != VK_SUCCESS) return error.VulkanFailed;
+        try check(self.vkQueueSubmit(self.queue, 1, &si, self.fence));
+        self.pending = true;
+        try check(self.vkWaitForFences(self.device, 1, &self.fence, 1, 10_000_000_000));
+        self.pending = false;
     }
 
     /// Begins a batched compute command buffer and resets the descriptor pool for the batch.
     pub fn beginBatch(self: *Context) Error!void {
-        if (self.vkResetDescriptorPool(self.device, self.desc_pool, 0) != VK_SUCCESS) return error.VulkanFailed;
+        try self.requireIdle();
+        try check(self.vkResetDescriptorPool(self.device, self.desc_pool, 0));
         try self.beginCmd();
+        self.sets_used = 0;
+        self.descriptors_used = 0;
+        self.barrier(host_stage | transfer_stage, compute_stage, host_write | VK_ACCESS_TRANSFER_WRITE_BIT, shader_access);
     }
 
     /// Records one compute dispatch with a `SHADER_WRITE -> SHADER_READ` barrier after it.
@@ -815,19 +928,23 @@ pub const Context = struct {
         gy: u32,
         gz: u32,
     ) Error!void {
+        if (push_bytes.len != pipe.push_bytes or push_bytes.len % 4 != 0) return error.InvalidPushConstants;
+        if (!self.recording) return error.NoBatch;
         if (buffers.len != pipe.num_bindings) return error.VulkanFailed;
 
+        // Some drivers allow over-allocation. Roll over deterministically at either limit.
+        if (self.sets_used == max_sets or self.descriptors_used + buffers.len > max_descriptors) {
+            try self.endBatch();
+            try self.beginBatch();
+        }
         const dsai = VkDescriptorSetAllocateInfo{
             .descriptorPool = self.desc_pool,
             .pSetLayouts = &pipe.dsl,
         };
         var ds: VkDescriptorSet = 0;
-        if (self.vkAllocateDescriptorSets(self.device, &dsai, &ds) != VK_SUCCESS) {
-            // Flush current batch automatically when the descriptor pool fills up.
-            try self.submitAndWait();
-            try self.beginBatch();
-            if (self.vkAllocateDescriptorSets(self.device, &dsai, &ds) != VK_SUCCESS) return error.VulkanFailed;
-        }
+        try check(self.vkAllocateDescriptorSets(self.device, &dsai, &ds));
+        self.sets_used += 1;
+        self.descriptors_used += buffers.len;
 
         var infos: [MAX_BINDINGS]VkDescriptorBufferInfo = undefined;
         var writes: [MAX_BINDINGS]VkWriteDescriptorSet = undefined;
@@ -843,30 +960,17 @@ pub const Context = struct {
 
         self.vkCmdBindPipeline(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.handle);
         self.vkCmdBindDescriptorSets(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &ds, 0, null);
-        if (pipe.push_bytes > 0 and push_bytes.len > 0) {
-            self.vkCmdPushConstants(self.cmd_buf, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @intCast(@min(push_bytes.len, pipe.push_bytes)), push_bytes.ptr);
+        if (pipe.push_bytes > 0) {
+            self.vkCmdPushConstants(self.cmd_buf, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pipe.push_bytes, push_bytes.ptr);
         }
         self.vkCmdDispatch(self.cmd_buf, gx, gy, gz);
 
-        const barrier = VkMemoryBarrier{
-            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-        };
-        self.vkCmdPipelineBarrier(
-            self.cmd_buf,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            0,
-            1,
-            &barrier,
-            0,
-            null,
-            0,
-            null,
-        );
+        self.barrier(compute_stage, compute_stage, VK_ACCESS_SHADER_WRITE_BIT, shader_access);
     }
 
     pub fn endBatch(self: *Context) Error!void {
+        if (!self.recording) return error.NoBatch;
+        self.barrier(compute_stage, transfer_stage | host_stage, VK_ACCESS_SHADER_WRITE_BIT, transfer_access | host_read);
         try self.submitAndWait();
     }
 };

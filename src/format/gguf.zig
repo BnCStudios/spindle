@@ -151,6 +151,7 @@ pub const ParseError = error{
     InvalidValueType,
     Overflow,
     BadAlignment,
+    InvalidDimension,
 };
 
 pub const BoolArray = struct {
@@ -355,7 +356,8 @@ const Reader = struct {
         return try self.readBytes(len);
     }
 
-    fn skipValue(self: *Reader, vt: ValueType) ParseError!void {
+    fn skipValue(self: *Reader, vt: ValueType, depth: u8) ParseError!void {
+        if (depth > 32) return error.InvalidValueType;
         switch (vt) {
             .uint8, .int8, .bool_ => _ = try self.readBytes(1),
             .uint16, .int16 => _ = try self.readBytes(2),
@@ -371,7 +373,7 @@ const Reader = struct {
                     _ = try self.readBytes(bytes);
                 } else {
                     for (0..count) |_| {
-                        try self.skipValue(elem_vt);
+                        try self.skipValue(elem_vt, depth + 1);
                     }
                 }
             },
@@ -415,7 +417,7 @@ pub fn parseInto(bytes: []const u8, out: *Header) ParseError!void {
         const vt: ValueType = @fromBackingInt(@intCast(try r.readInt(u32)));
         var entry = KvEntry{};
         if (k.len > MAX_NAME_BYTES) {
-            try r.skipValue(vt);
+            try r.skipValue(vt, 0);
             continue;
         }
         @memcpy(entry.key_buf[0..k.len], k);
@@ -494,7 +496,7 @@ pub fn parseInto(bytes: []const u8, out: *Header) ParseError!void {
                     entry.array_len = count_u64;
                 } else {
                     for (0..count) |_| {
-                        try r.skipValue(elem_vt);
+                        try r.skipValue(elem_vt, 0);
                     }
                     entry.tag = .skipped;
                     entry.array_len = count_u64;
@@ -518,6 +520,7 @@ pub fn parseInto(bytes: []const u8, out: *Header) ParseError!void {
         const tname = try r.readString();
         if (tname.len > MAX_NAME_BYTES) return error.NameTooLong;
         const n_dims = try r.readInt(u32);
+        if (n_dims == 0) return error.InvalidDimension;
         if (n_dims > MAX_DIMS) return error.TooManyDims;
 
         var info = TensorInfo{};
@@ -526,9 +529,11 @@ pub fn parseInto(bytes: []const u8, out: *Header) ParseError!void {
         info.n_dims = @intCast(n_dims);
         for (0..@intCast(n_dims)) |i| {
             info.dims[i] = try r.readInt(u64);
+            if (info.dims[i] == 0 or info.dims[i] > std.math.maxInt(i64)) return error.InvalidDimension;
         }
         info.ggml_type = @fromBackingInt(@intCast(try r.readInt(u32)));
         info.offset = try r.readInt(u64);
+        _ = try info.elementCount();
 
         out.tensors[out.tensor_len] = info;
         out.tensor_len += 1;
@@ -537,6 +542,10 @@ pub fn parseInto(bytes: []const u8, out: *Header) ParseError!void {
     const pos_u64: u64 = @intCast(r.pos);
     const rem = pos_u64 % out.alignment;
     out.data_offset = if (rem == 0) pos_u64 else std.math.add(u64, pos_u64, out.alignment - rem) catch return error.Overflow;
+    for (out.tensors[0..out.tensor_len]) |*t| {
+        const start = std.math.add(u64, out.data_offset, t.offset) catch return error.Overflow;
+        _ = std.math.add(u64, start, (try t.byteSize()) orelse 0) catch return error.Overflow;
+    }
     out.assertInvariants();
 }
 
@@ -552,11 +561,11 @@ test "parse synthetic GGUF v3 header with bool array and IQ3_S tensor" {
     try fbs.writeInt(u64, k1.len, .little);
     try fbs.writeAll(k1);
     try fbs.writeInt(u32, @backingInt(ValueType.string), .little);
-    const v1 = "muse-glimmer";
+    const v1 = "sample";
     try fbs.writeInt(u64, v1.len, .little);
     try fbs.writeAll(v1);
 
-    const k2 = "muse-glimmer.attention.sliding_window_pattern";
+    const k2 = "sample.attention.sliding_window_pattern";
     try fbs.writeInt(u64, k2.len, .little);
     try fbs.writeAll(k2);
     try fbs.writeInt(u32, @backingInt(ValueType.array), .little);
@@ -577,8 +586,8 @@ test "parse synthetic GGUF v3 header with bool array and IQ3_S tensor" {
     defer std.testing.allocator.destroy(header);
     try parseInto(fbs.buffered(), header);
 
-    try std.testing.expectEqualStrings("muse-glimmer", header.getString("general.architecture").?);
-    const pat = header.getBoolArray("muse-glimmer.attention.sliding_window_pattern").?;
+    try std.testing.expectEqualStrings("sample", header.getString("general.architecture").?);
+    const pat = header.getBoolArray("sample.attention.sliding_window_pattern").?;
     try std.testing.expectEqual(@as(usize, 4), pat.len);
     try std.testing.expect(pat[0] and pat[1] and pat[2] and !pat[3]);
     try std.testing.expectEqual(@as(usize, 1), header.tensor_len);

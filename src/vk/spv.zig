@@ -47,7 +47,7 @@ pub const GlslExt = enum(u32) {
     sqrt = 31,
     f_min = 37,
     f_max = 40,
-    unpack_half_2x16 = 58,
+    unpack_half_2x16 = 62,
 };
 
 pub const Op = struct {
@@ -99,7 +99,7 @@ pub const Op = struct {
     pub const u_greater_than: u16 = 172;
     pub const u_less_than: u16 = 176;
     pub const s_less_than: u16 = 177;
-    pub const s_greater_equal: u16 = 179;
+    pub const s_greater_equal: u16 = 175;
     pub const u_less_equal: u16 = 178;
     pub const f_ord_equal: u16 = 180;
     pub const f_ord_less_than: u16 = 184;

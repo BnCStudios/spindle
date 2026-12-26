@@ -5,6 +5,11 @@ const Builder = spv.Builder;
 const Op = spv.Op;
 const Id = spv.Id;
 
+pub fn emitTanh(sb: *Builder, value: Id) Allocator.Error!Id {
+    const lo = try sb.glsl2(sb.t_f32, .f_max, value, try sb.constF32(-10));
+    return sb.glsl1(sb.t_f32, .tanh, try sb.glsl2(sb.t_f32, .f_min, lo, try sb.constF32(10)));
+}
+
 pub fn emitSilu(sb: *Builder, x: Id) Allocator.Error!Id {
     const one = try sb.constF32(1.0);
     const neg_x = try sb.unOp(Op.f_negate, sb.t_f32, x);
@@ -59,7 +64,7 @@ pub fn buildGeluInplace(gpa: Allocator) Allocator.Error![]u32 {
             const xv = try sb.loadBufF32(c.x, c.i);
             const x3 = try sb.binOp(Op.f_mul, sb.t_f32, try sb.binOp(Op.f_mul, sb.t_f32, xv, xv), xv);
             const inner = try sb.binOp(Op.f_mul, sb.t_f32, k0, try sb.binOp(Op.f_add, sb.t_f32, xv, try sb.binOp(Op.f_mul, sb.t_f32, k1, x3)));
-            const th = try sb.glsl1(sb.t_f32, .tanh, inner);
+            const th = try emitTanh(sb, inner);
             const r = try sb.binOp(Op.f_mul, sb.t_f32, try sb.binOp(Op.f_mul, sb.t_f32, half, xv), try sb.binOp(Op.f_add, sb.t_f32, one, th));
             try sb.storeBufF32(c.x, c.i, r);
         }

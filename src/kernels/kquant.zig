@@ -346,3 +346,7 @@ test "Q4_K and Q6_K SPIR-V modules emit valid headers" {
     try std.testing.expectEqual(spv.VERSION_1_5, s6[1]);
     try std.testing.expect(s6.len > 80);
 }
+
+pub fn validateK(k: u32) !void {
+    if (k == 0 or k % 256 != 0) return error.InvalidK;
+}
