@@ -37,6 +37,7 @@ pub const BuiltIn = enum(u32) {
 };
 
 pub const GlslExt = enum(u32) {
+    round_even = 2,
     f_abs = 4,
     sin = 13,
     cos = 14,
@@ -835,6 +836,7 @@ test "spv builder emits valid SPIR-V 1.5 header and vec_scale shader" {
 }
 
 test "GLSL.std.450 UnpackHalf2x16 and OpSGreaterThanEqual instruction numbers" {
+    try std.testing.expectEqual(2, @backingInt(GlslExt.round_even));
     try std.testing.expectEqual(62, @backingInt(GlslExt.unpack_half_2x16));
     try std.testing.expectEqual(175, Op.s_greater_equal);
 }
