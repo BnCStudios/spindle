@@ -191,9 +191,13 @@ pub fn buildRopePartial(gpa: Allocator) Allocator.Error![]u32 {
             const two_pi_2 = try sb.constF32(0.001934051513671875);
             const two_pi_3 = try sb.constF32(1.2556659e-6);
             const turns = try sb.glsl1(sb.t_f32, .round_even, try sb.binOp(Op.f_mul, sb.t_f32, theta, inv_2pi));
-            const r1 = try sb.binOp(Op.f_sub, sb.t_f32, theta, try sb.binOp(Op.f_mul, sb.t_f32, turns, two_pi_1));
-            const r2 = try sb.binOp(Op.f_sub, sb.t_f32, r1, try sb.binOp(Op.f_mul, sb.t_f32, turns, two_pi_2));
-            const reduced = try sb.binOp(Op.f_sub, sb.t_f32, r2, try sb.binOp(Op.f_mul, sb.t_f32, turns, two_pi_3));
+            const m1 = try sb.binOp(Op.f_mul, sb.t_f32, turns, two_pi_1);
+            const r1 = try sb.binOp(Op.f_sub, sb.t_f32, theta, m1);
+            const m2 = try sb.binOp(Op.f_mul, sb.t_f32, turns, two_pi_2);
+            const r2 = try sb.binOp(Op.f_sub, sb.t_f32, r1, m2);
+            const m3 = try sb.binOp(Op.f_mul, sb.t_f32, turns, two_pi_3);
+            const reduced = try sb.binOp(Op.f_sub, sb.t_f32, r2, m3);
+            for ([_]Id{ m1, r1, m2, r2, m3, reduced }) |id| try sb.decorate(id, .no_contraction, &.{});
             const cs = try sb.glsl1(sb.t_f32, .cos, reduced);
             const sn = try sb.glsl1(sb.t_f32, .sin, reduced);
             const base = try sb.binOp(Op.i_mul, sb.t_u32, c.h, c.hd);

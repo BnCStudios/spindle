@@ -27,6 +27,7 @@ pub const Decoration = enum(u32) {
     binding = 33,
     descriptor_set = 34,
     offset = 35,
+    no_contraction = 42,
 };
 
 pub const BuiltIn = enum(u32) {
@@ -839,4 +840,5 @@ test "GLSL.std.450 UnpackHalf2x16 and OpSGreaterThanEqual instruction numbers" {
     try std.testing.expectEqual(2, @backingInt(GlslExt.round_even));
     try std.testing.expectEqual(62, @backingInt(GlslExt.unpack_half_2x16));
     try std.testing.expectEqual(175, Op.s_greater_equal);
+    try std.testing.expectEqual(42, @backingInt(Decoration.no_contraction));
 }
