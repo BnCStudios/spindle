@@ -4,7 +4,7 @@ const gguf = spindle.format.gguf;
 const model_spec = spindle.models.spec;
 const text_model = spindle.models.deltanet_gqa;
 const vk_loader = spindle.vk.loader;
-const vk_rt = spindle.vk.runtime;
+const gpu_test = @import("gpu_test.zig");
 
 const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
 
@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test | dump-spv <dir> | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | dump-spv <dir> | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
         return;
     }
 
@@ -40,10 +40,11 @@ pub fn main(init: std.process.Init) !void {
             const maj = d.api_version >> 22;
             const min = (d.api_version >> 12) & 0x3FF;
             try out.print(
-                "  [{d}] {s} ({s}, {d} MiB VRAM, vk {d}.{d}) coopmat={} fp16_int8={} int_dot={} subgroup_ctrl={}\n",
+                "  [{d}] {s} uuid={s} ({s}, {d} MiB VRAM, vk {d}.{d}) coopmat={} fp16_int8={} int_dot={} subgroup_ctrl={}\n",
                 .{
                     i,
                     d.name(),
+                    std.fmt.bytesToHex(d.uuid, .lower),
                     if (d.isDiscrete()) "discrete" else "other",
                     d.vram_mib,
                     maj,
@@ -59,212 +60,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "gpu-test")) {
-        var ctx = try vk_rt.Context.init(gpa, null);
-        defer ctx.deinit();
-        try out.print("gpu-test device: {s}\n", .{ctx.deviceName()});
-
-        // Emit pure-Zig SPIR-V 1.5 compute kernel: out[i] = in[i] * scale.
-        const scale_spv = try spindle.shaders.get("vec_scale").build(gpa);
-        defer gpa.free(scale_spv);
-
-        var pipe = try ctx.createPipeline(scale_spv, 2, 8);
-        defer pipe.deinit(&ctx);
-
-        const n: usize = 1024;
-        var in_data: [n]f32 = undefined;
-        var out_data: [n]f32 = @splat(0);
-        for (&in_data, 0..) |*v, i| v.* = @floatFromInt(i);
-        var d_in = try ctx.createBuffer(n * 4, false);
-        defer d_in.deinit(&ctx);
-        var d_out = try ctx.createBuffer(n * 4, false);
-        defer d_out.deinit(&ctx);
-        try d_in.upload(&ctx, std.mem.sliceAsBytes(&in_data));
-
-        const ScalePc = extern struct { n: u32, scale: f32 };
-        const pc: ScalePc = .{ .n = n, .scale = 3.25 };
-        try ctx.beginBatch();
-        try ctx.dispatch(&pipe, &.{ &d_in, &d_out }, std.mem.asBytes(&pc), (n + 63) / 64, 1, 1);
-        try ctx.endBatch();
-        try d_out.download(&ctx, std.mem.sliceAsBytes(&out_data));
-
-        for (&in_data) |*v| v.* *= 3.25;
-        const max_err = try spindle.compare(&out_data, &in_data, 1e-4, 0);
-        try out.print("vec_scale max_err={d:.6} (n={d})\n", .{ max_err, n });
-
-        // Emit pure-Zig SPIR-V FP16 matvec kernel using GLSL.std.450 UnpackHalf2x16.
-        const mv_spv = try spindle.shaders.get("matvec_f16").build(gpa);
-        defer gpa.free(mv_spv);
-        try out.flush();
-        var mv_pipe = try ctx.createPipeline(mv_spv, 3, 8);
-        defer mv_pipe.deinit(&ctx);
-
-        const rows: usize = 64;
-        const cols: usize = 128;
-        var xv: [cols]f32 = undefined;
-        var wf16: [rows * cols]f16 = undefined;
-        var yv: [rows]f32 = @splat(0);
-        for (&xv, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13);
-        for (&wf16, 0..) |*v, i| v.* = @floatCast(@cos(@as(f32, @floatFromInt(i)) * 0.07));
-        var dx = try ctx.createBuffer(xv.len * 4, false);
-        defer dx.deinit(&ctx);
-        var dw = try ctx.createBuffer(wf16.len * 2, false);
-        defer dw.deinit(&ctx);
-        var dy = try ctx.createBuffer(yv.len * 4, false);
-        defer dy.deinit(&ctx);
-        try dx.upload(&ctx, std.mem.sliceAsBytes(&xv));
-        try dw.upload(&ctx, std.mem.sliceAsBytes(&wf16));
-
-        const MvPc = extern struct { rows: u32, k_pairs: u32 };
-        const mvpc: MvPc = .{ .rows = rows, .k_pairs = cols / 2 };
-        try ctx.beginBatch();
-        try ctx.dispatch(&mv_pipe, &.{ &dx, &dw, &dy }, std.mem.asBytes(&mvpc), (rows + 63) / 64, 1, 1);
-        try ctx.endBatch();
-        try dy.download(&ctx, std.mem.sliceAsBytes(&yv));
-
-        var mv_ref: [rows]f32 = undefined;
-        for (0..rows) |r| {
-            var ref: f32 = 0;
-            for (0..cols) |c| ref += xv[c] * @as(f32, @floatCast(wf16[r * cols + c]));
-            mv_ref[r] = ref;
-        }
-        const mv_err = try spindle.compare(&yv, &mv_ref, 1e-3, 0);
-        try out.print("matvec_f16 max_err={d:.6} ({d}x{d})\n", .{ mv_err, rows, cols });
-
-        // Verify workgroup-tiled gemm_f16 with non-multiple-of-64 dimensions and bias.
-        const gemm_spv = try spindle.kernels.dense_f16.buildGemmF16(gpa);
-        defer gpa.free(gemm_spv);
-        var gemm_pipe = try ctx.createPipeline(gemm_spv, 4, 16);
-        defer gemm_pipe.deinit(&ctx);
-
-        const gm: usize = 70;
-        const gn: usize = 75;
-        const gk: usize = 48;
-        var gx_host: [gm * gk]f32 = undefined;
-        var gw_host: [gn * gk]f16 = undefined;
-        var gb_host: [gn]f32 = undefined;
-        var gy_host: [gm * gn]f32 = @splat(0);
-        for (&gx_host, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.11);
-        for (&gw_host, 0..) |*v, i| v.* = @floatCast(@cos(@as(f32, @floatFromInt(i)) * 0.05));
-        for (&gb_host, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.02 - 0.5;
-
-        var d_gx = try ctx.createBuffer(gx_host.len * 4, false);
-        defer d_gx.deinit(&ctx);
-        var d_gw = try ctx.createBuffer(gw_host.len * 2, false);
-        defer d_gw.deinit(&ctx);
-        var d_gb = try ctx.createBuffer(gb_host.len * 4, false);
-        defer d_gb.deinit(&ctx);
-        var d_gy = try ctx.createBuffer(gy_host.len * 4, false);
-        defer d_gy.deinit(&ctx);
-        try d_gx.upload(&ctx, std.mem.sliceAsBytes(&gx_host));
-        try d_gw.upload(&ctx, std.mem.sliceAsBytes(&gw_host));
-        try d_gb.upload(&ctx, std.mem.sliceAsBytes(&gb_host));
-
-        try spindle.kernels.dense_f16.validateK(gk);
-        const GemmPc = extern struct { m: u32, n: u32, k: u32, has_bias: u32 };
-        const gpc: GemmPc = .{ .m = gm, .n = gn, .k = gk, .has_bias = 1 };
-        try ctx.beginBatch();
-        try ctx.dispatch(&gemm_pipe, &.{ &d_gx, &d_gw, &d_gb, &d_gy }, std.mem.asBytes(&gpc), (gn + 63) / 64, (gm + 63) / 64, 1);
-        try ctx.endBatch();
-        try d_gy.download(&ctx, std.mem.sliceAsBytes(&gy_host));
-
-        var gemm_ref: [gm * gn]f32 = undefined;
-        for (0..gm) |mi| {
-            for (0..gn) |ni| {
-                var ref: f32 = gb_host[ni];
-                for (0..gk) |ki| ref += gx_host[mi * gk + ki] * @as(f32, @floatCast(gw_host[ni * gk + ki]));
-                gemm_ref[mi * gn + ni] = ref;
-            }
-        }
-        const gemm_err = try spindle.compare(&gy_host, &gemm_ref, 1e-3, 0);
-        try out.print("gemm_f16 max_err={d:.6} ({d}x{d}x{d})\n", .{ gemm_err, gm, gn, gk });
-
-        // Verify Q4_K and Q6_K matvec kernels against CPU scalar references (testing 2D grid wrap too).
-        const qn: usize = 37;
-        const qk: usize = 512;
-        try spindle.kernels.kquant.validateK(qk);
-        const q_blocks: usize = qk / 256;
-        const q_stride: u32 = 16;
-        var qx_host: [qk]f32 = undefined;
-        for (&qx_host, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.073);
-        var d_qx = try ctx.createBuffer(qx_host.len * 4, false);
-        defer d_qx.deinit(&ctx);
-        try d_qx.upload(&ctx, std.mem.sliceAsBytes(&qx_host));
-        var qy_host: [qn]f32 = @splat(0);
-        var d_qy = try ctx.createBuffer(qy_host.len * 4, false);
-        defer d_qy.deinit(&ctx);
-
-        const QPc = extern struct { n: u32, k: u32, grid_x_stride: u32 };
-        const qpc: QPc = .{ .n = qn, .k = qk, .grid_x_stride = q_stride };
-
-        // Q4_K
-        const q4_spv = try spindle.kernels.kquant.buildMatvecQ4K(gpa);
-        defer gpa.free(q4_spv);
-        var q4_pipe = try ctx.createPipeline(q4_spv, 3, 12);
-        defer q4_pipe.deinit(&ctx);
-
-        var q4_host: [qn * q_blocks]spindle.format.quant.Q4_KBlock = undefined;
-        for (&q4_host, 0..) |*blk, i| {
-            blk.d = @floatCast(@as(f32, 0.05) + @as(f32, @floatFromInt(i % 7)) * 0.01);
-            blk.dmin = @floatCast(@as(f32, 0.02) + @as(f32, @floatFromInt(i % 5)) * 0.005);
-            for (&blk.scales, 0..) |*s, si| s.* = @intCast((i * 19 + si * 37 + 11) & 0xFF);
-            for (&blk.qs, 0..) |*q, qi| q.* = @intCast((i * 53 + qi * 17 + 5) & 0xFF);
-        }
-        var d_q4 = try ctx.createBuffer(std.mem.sliceAsBytes(&q4_host).len, false);
-        defer d_q4.deinit(&ctx);
-        try d_q4.upload(&ctx, std.mem.sliceAsBytes(&q4_host));
-
-        try ctx.beginBatch();
-        try ctx.dispatch(&q4_pipe, &.{ &d_qx, &d_q4, &d_qy }, std.mem.asBytes(&qpc), q_stride, (qn + q_stride - 1) / q_stride, 1);
-        try ctx.endBatch();
-        try d_qy.download(&ctx, std.mem.sliceAsBytes(&qy_host));
-
-        var q4_ref: [qn]f32 = undefined;
-        for (0..qn) |r| {
-            var ref: f32 = 0;
-            for (0..q_blocks) |bi| {
-                ref += spindle.format.quant.dotQ4_KScalar(&q4_host[r * q_blocks + bi], qx_host[bi * 256 ..][0..256]);
-            }
-            q4_ref[r] = ref;
-        }
-        const q4_err = try spindle.compare(&qy_host, &q4_ref, 1e-4, 1e-4);
-        try out.print("matvec_q4k max_err={d:.6} ({d}x{d})\n", .{ q4_err, qn, qk });
-
-        // Q6_K (pad GPU buffer size to 4-byte multiple since 210 % 4 == 2).
-        const q6_spv = try spindle.kernels.kquant.buildMatvecQ6K(gpa);
-        defer gpa.free(q6_spv);
-        var q6_pipe = try ctx.createPipeline(q6_spv, 3, 12);
-        defer q6_pipe.deinit(&ctx);
-
-        var q6_host: [qn * q_blocks]spindle.format.quant.Q6_KBlock = undefined;
-        for (&q6_host, 0..) |*blk, i| {
-            blk.d = @floatCast(@as(f32, 0.01) + @as(f32, @floatFromInt(i % 9)) * 0.004);
-            for (&blk.ql, 0..) |*q, qi| q.* = @intCast((i * 41 + qi * 13 + 7) & 0xFF);
-            for (&blk.qh, 0..) |*q, qi| q.* = @intCast((i * 29 + qi * 23 + 3) & 0xFF);
-            for (&blk.scales, 0..) |*s, si| s.* = @intCast(@as(i32, @intCast((i * 7 + si * 11) % 31)) - 15);
-        }
-        const q6_raw = std.mem.sliceAsBytes(&q6_host);
-        const q6_padded_len = (q6_raw.len + 3) & ~@as(usize, 3);
-        var d_q6 = try ctx.createBuffer(q6_padded_len, false);
-        defer d_q6.deinit(&ctx);
-        try d_q6.upload(&ctx, q6_raw);
-
-        try ctx.beginBatch();
-        try ctx.dispatch(&q6_pipe, &.{ &d_qx, &d_q6, &d_qy }, std.mem.asBytes(&qpc), q_stride, (qn + q_stride - 1) / q_stride, 1);
-        try ctx.endBatch();
-        try d_qy.download(&ctx, std.mem.sliceAsBytes(&qy_host));
-
-        var q6_ref: [qn]f32 = undefined;
-        for (0..qn) |r| {
-            var ref: f32 = 0;
-            for (0..q_blocks) |bi| {
-                ref += spindle.format.quant.dotQ6_KScalar(&q6_host[r * q_blocks + bi], qx_host[bi * 256 ..][0..256]);
-            }
-            q6_ref[r] = ref;
-        }
-        const q6_err = try spindle.compare(&qy_host, &q6_ref, 1e-4, 1e-4);
-        try out.print("matvec_q6k max_err={d:.6} ({d}x{d})\n", .{ q6_err, qn, qk });
-
-        return;
+        const index: ?usize = if (args.len == 2) null else if (args.len == 4 and std.mem.eql(u8, args[2], "--device"))
+            try std.fmt.parseInt(usize, args[3], 10)
+        else
+            return error.InvalidArguments;
+        return gpu_test.run(gpa, io, out, index);
     }
 
     if (std.mem.eql(u8, cmd, "inspect")) {
