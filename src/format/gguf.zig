@@ -601,3 +601,37 @@ test "reject bad magic and unsupported version" {
     try std.testing.expectError(error.InvalidMagic, parseInto("BAD!\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", header));
     try std.testing.expectError(error.UnsupportedVersion, parseInto("GGUF\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", header));
 }
+
+test "every incomplete tensor header fails and invalid extents cannot wrap" {
+    const t = std.testing;
+    const h = try t.allocator.create(Header);
+    defer t.allocator.destroy(h);
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.writeAll(MAGIC);
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 1, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 1, .little);
+    try w.writeAll("x");
+    try w.writeInt(u32, 2, .little);
+    const dim = w.buffered().len;
+    try w.writeInt(u64, 8, .little);
+    try w.writeInt(u64, 3, .little);
+    try w.writeInt(u32, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    const bytes = w.buffered();
+    try parseInto(bytes, h);
+    for (0..bytes.len) |cut| try t.expectError(error.Truncated, parseInto(bytes[0..cut], h));
+    buf[0] = 0;
+    try t.expectError(error.InvalidMagic, parseInto(bytes, h));
+    buf[0] = 'G';
+    for ([_]u64{ 0, std.math.maxInt(u64) }) |invalid| {
+        std.mem.writeInt(u64, buf[dim..][0..8], invalid, .little);
+        try t.expectError(error.InvalidDimension, parseInto(bytes, h));
+    }
+    for ([_]u64{ std.math.maxInt(i64), 1 << 61 }) |large| {
+        std.mem.writeInt(u64, buf[dim..][0..8], large, .little);
+        try t.expectError(error.Overflow, parseInto(bytes, h));
+    }
+}

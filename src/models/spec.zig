@@ -289,3 +289,47 @@ test "detect hybrid DeltaNet and GQA from GGUF architecture metadata" {
     try gguf.parseInto(w.buffered(), header);
     try std.testing.expectEqual(Arch.deltanet_gqa, detectArch(header));
 }
+
+test "hybrid dispatch rejects incompatible metadata before layer allocation" {
+    const valid = DeltaNetGqaSpec{
+        .n_layer = 24,
+        .n_embd = 2048,
+        .n_ff = 6144,
+        .n_head = 8,
+        .n_kv_head = 2,
+        .head_dim = 256,
+        .rotary_dim = 64,
+        .rope_freq_base = 10000000,
+        .rms_eps = 1e-6,
+        .full_interval = 4,
+        .ssm_heads = 16,
+        .ssm_hd = 128,
+        .ssm_inner = 2048,
+    };
+    try valid.validate();
+    inline for (.{ "head_dim", "ssm_hd", "rotary_dim", "rotary_dim", "n_head", "n_kv_head", "full_interval", "ssm_inner" }, .{ 128, 64, 66, 63, 7, 0, 0, 1024 }) |field, value| {
+        var invalid = valid;
+        @field(invalid, field) = value;
+        try std.testing.expectError(error.UnsupportedShape, invalid.validate());
+    }
+    var odd = valid;
+    odd.n_ff += 1;
+    try std.testing.expectError(error.InvalidK, odd.validate());
+}
+
+test "metadata defaults never mask negative or overflowing dimension values" {
+    const t = std.testing;
+    const header = try t.allocator.create(gguf.Header);
+    defer t.allocator.destroy(header);
+    header.kv_len = 0;
+    try t.expectEqual(4, try count(header, "interval", 4));
+    try t.expectError(error.MissingMetadata, count(header, "interval", null));
+    header.kv_len = 1;
+    const field = &header.kvs[0];
+    field.* = .{ .key_len = 8, .tag = .int, .i64_val = -1 };
+    @memcpy(field.key_buf[0..8], "interval");
+    try t.expectError(error.UnsupportedShape, count(header, "interval", 4));
+    field.tag = .uint;
+    field.u64_val = 1 << 32;
+    try t.expectError(error.UnsupportedShape, count(header, "interval", 4));
+}

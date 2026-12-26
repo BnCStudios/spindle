@@ -974,3 +974,93 @@ pub const Context = struct {
         try self.submitAndWait();
     }
 };
+
+test "64-bit Vulkan runtime ABI" {
+    if (@sizeOf(usize) != 8) return error.SkipZigTest;
+    const abi = @import("abi.zig").expect;
+    try abi(VkQueueFamilyProperties, 24, 4, null, .{ .queueFlags = 0, .queueCount = 4, .timestampValidBits = 8, .minImageTransferGranularity = 12 });
+    try abi(VkDeviceQueueCreateInfo, 40, 8, 2, .{ .sType = 0, .pNext = 8, .flags = 16, .queueFamilyIndex = 20, .queueCount = 24, .pQueuePriorities = 32 });
+    try abi(VkDeviceCreateInfo, 72, 8, 3, .{ .sType = 0, .pNext = 8, .flags = 16, .queueCreateInfoCount = 20, .pQueueCreateInfos = 24, .enabledLayerCount = 32, .ppEnabledLayerNames = 40, .enabledExtensionCount = 48, .ppEnabledExtensionNames = 56, .pEnabledFeatures = 64 });
+    try abi(VkBufferCreateInfo, 56, 8, 12, .{ .sType = 0, .pNext = 8, .flags = 16, .size = 24, .usage = 32, .sharingMode = 36, .queueFamilyIndexCount = 40, .pQueueFamilyIndices = 48 });
+    try abi(VkMemoryRequirements, 24, 8, null, .{ .size = 0, .alignment = 8, .memoryTypeBits = 16 });
+    try abi(VkMemoryAllocateInfo, 32, 8, 5, .{ .sType = 0, .pNext = 8, .allocationSize = 16, .memoryTypeIndex = 24 });
+    try abi(VkShaderModuleCreateInfo, 40, 8, 16, .{ .sType = 0, .pNext = 8, .flags = 16, .codeSize = 24, .pCode = 32 });
+    try abi(VkDescriptorSetLayoutBinding, 24, 8, null, .{ .binding = 0, .descriptorType = 4, .descriptorCount = 8, .stageFlags = 12, .pImmutableSamplers = 16 });
+    try abi(VkDescriptorSetLayoutCreateInfo, 32, 8, 32, .{ .sType = 0, .pNext = 8, .flags = 16, .bindingCount = 20, .pBindings = 24 });
+    try abi(VkPushConstantRange, 12, 4, null, .{ .stageFlags = 0, .offset = 4, .size = 8 });
+    try abi(VkPipelineLayoutCreateInfo, 48, 8, 30, .{ .sType = 0, .pNext = 8, .flags = 16, .setLayoutCount = 20, .pSetLayouts = 24, .pushConstantRangeCount = 32, .pPushConstantRanges = 40 });
+    try abi(VkPipelineShaderStageCreateInfo, 48, 8, 18, .{ .sType = 0, .pNext = 8, .flags = 16, .stage = 20, .module = 24, .pName = 32, .pSpecializationInfo = 40 });
+    try abi(VkComputePipelineCreateInfo, 96, 8, 29, .{ .sType = 0, .pNext = 8, .flags = 16, .stage = 24, .layout = 72, .basePipelineHandle = 80, .basePipelineIndex = 88 });
+    try abi(VkDescriptorPoolSize, 8, 4, null, .{ .type = 0, .descriptorCount = 4 });
+    try abi(VkDescriptorPoolCreateInfo, 40, 8, 33, .{ .sType = 0, .pNext = 8, .flags = 16, .maxSets = 20, .poolSizeCount = 24, .pPoolSizes = 32 });
+    try abi(VkDescriptorSetAllocateInfo, 40, 8, 34, .{ .sType = 0, .pNext = 8, .descriptorPool = 16, .descriptorSetCount = 24, .pSetLayouts = 32 });
+    try abi(VkDescriptorBufferInfo, 24, 8, null, .{ .buffer = 0, .offset = 8, .range = 16 });
+    try abi(VkWriteDescriptorSet, 64, 8, 35, .{ .sType = 0, .pNext = 8, .dstSet = 16, .dstBinding = 24, .dstArrayElement = 28, .descriptorCount = 32, .descriptorType = 36, .pImageInfo = 40, .pBufferInfo = 48, .pTexelBufferView = 56 });
+    try abi(VkCommandPoolCreateInfo, 24, 8, 39, .{ .sType = 0, .pNext = 8, .flags = 16, .queueFamilyIndex = 20 });
+    try abi(VkCommandBufferAllocateInfo, 32, 8, 40, .{ .sType = 0, .pNext = 8, .commandPool = 16, .level = 24, .commandBufferCount = 28 });
+    try abi(VkCommandBufferBeginInfo, 32, 8, 42, .{ .sType = 0, .pNext = 8, .flags = 16, .pInheritanceInfo = 24 });
+    try abi(VkFenceCreateInfo, 24, 8, 8, .{ .sType = 0, .pNext = 8, .flags = 16 });
+    try abi(VkSubmitInfo, 72, 8, 4, .{ .sType = 0, .pNext = 8, .waitSemaphoreCount = 16, .pWaitSemaphores = 24, .pWaitDstStageMask = 32, .commandBufferCount = 40, .pCommandBuffers = 48, .signalSemaphoreCount = 56, .pSignalSemaphores = 64 });
+    try abi(VkMemoryBarrier, 24, 8, 46, .{ .sType = 0, .pNext = 8, .srcAccessMask = 16, .dstAccessMask = 20 });
+    try abi(VkBufferCopy, 24, 8, null, .{ .srcOffset = 0, .dstOffset = 8, .size = 16 });
+}
+
+test "reject invalid recording, push sizes and buffer sizes before calling Vulkan" {
+    const t = std.testing;
+    var ctx: Context = undefined;
+    ctx.recording = true;
+    ctx.pending = false;
+    var b = Buffer{};
+    try t.expectError(error.BatchInProgress, b.upload(&ctx, &.{}));
+    try t.expectError(error.BatchInProgress, b.download(&ctx, &.{}));
+    try t.expectError(error.BatchInProgress, ctx.beginBatch());
+    try t.expectError(error.InvalidBufferSize, ctx.createBuffer(0, false));
+    try t.expectError(error.InvalidPushConstants, ctx.createPipeline(&.{}, 0, 2));
+    const pc: [8]u8 = @splat(0);
+    for ([_]usize{ 0, 2, 8 }) |n| try t.expectError(error.InvalidPushConstants, ctx.dispatch(&.{ .push_bytes = 4 }, &.{}, pc[0..n], 1, 1, 1));
+    ctx.recording = false;
+    try t.expectError(error.NoBatch, ctx.endBatch());
+}
+
+test "coherent mapping requires both flags and Vulkan failures stay distinct" {
+    var ctx: Context = undefined;
+    ctx.mem_props.memoryTypeCount = 2;
+    ctx.mem_props.memoryTypes[0] = .{ .propertyFlags = 2, .heapIndex = 0 };
+    ctx.mem_props.memoryTypes[1] = .{ .propertyFlags = 6, .heapIndex = 0 };
+    const both = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    try std.testing.expectError(error.NoMemoryType, ctx.findMemoryType(1, both));
+    try std.testing.expectEqual(1, try ctx.findMemoryType(3, both));
+    try std.testing.expectError(error.DeviceLost, check(-4));
+    try std.testing.expectError(error.FenceTimeout, check(2));
+    try std.testing.expectError(error.VulkanFailed, check(-2));
+}
+
+test "fence timeout is bounded and prevents command buffer reuse" {
+    const mock = struct {
+        fn end(_: VkCommandBuffer) callconv(.c) i32 {
+            return VK_SUCCESS;
+        }
+        fn reset(_: VkDevice, _: u32, _: *const VkFence) callconv(.c) i32 {
+            return VK_SUCCESS;
+        }
+        fn submit(_: VkQueue, _: u32, _: *const VkSubmitInfo, _: VkFence) callconv(.c) i32 {
+            return VK_SUCCESS;
+        }
+        fn wait(_: VkDevice, _: u32, _: *const VkFence, _: u32, timeout: u64) callconv(.c) i32 {
+            if (timeout == 0 or timeout > 10_000_000_000) return -1;
+            return 2;
+        }
+    };
+    var ctx: Context = undefined;
+    ctx.recording = true;
+    ctx.device = null;
+    ctx.queue = null;
+    ctx.cmd_buf = null;
+    ctx.fence = 1;
+    ctx.vkEndCommandBuffer = mock.end;
+    ctx.vkResetFences = mock.reset;
+    ctx.vkQueueSubmit = mock.submit;
+    ctx.vkWaitForFences = mock.wait;
+    try std.testing.expectError(error.FenceTimeout, ctx.submitAndWait());
+    try std.testing.expectError(error.FenceTimeout, ctx.beginBatch());
+}

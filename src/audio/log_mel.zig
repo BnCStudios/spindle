@@ -1,7 +1,7 @@
 //! Pure-Zig 128-bin log-Mel spectrogram extractor.
 //!
 //! Audio preprocessing for the encoder
-//!  - 16 kHz mono PCM padded/truncated to 30 s (480,000 samples)
+//!  - 16 kHz mono PCM padded to 30 s, longer input rejected (480,000 samples)
 //!  - `N_FFT = 400`, `HOP = 160`, reflect-padded by `N_FFT / 2 = 200` on each side → 3,000 frames
 //!  - Periodic Hann window: `0.5 * (1 - cos(2*pi*i / N_FFT))`
 //!  - Power spectrum (`201` bins) × model's exact `[n_mel, 201]` filterbank
@@ -18,7 +18,9 @@ pub const CHUNK_SAMPLES: usize = 30 * SAMPLE_RATE; // 480,000
 pub const N_FRAMES: usize = 3000;
 
 /// Computes `[n_mel, N_FRAMES]` row-major log-Mel spectrogram.
-pub fn compute(gpa: Allocator, pcm: []const f32, mel_filters: []const f32, n_mel: usize) Allocator.Error![]f32 {
+pub fn compute(gpa: Allocator, pcm: []const f32, mel_filters: []const f32, n_mel: usize) ![]f32 {
+    if (pcm.len > CHUNK_SAMPLES) return error.AudioTooLong;
+    if (n_mel == 0 or mel_filters.len % N_BINS != 0 or mel_filters.len / N_BINS != n_mel) return error.InvalidFilters;
     const out = try gpa.alloc(f32, n_mel * N_FRAMES);
     errdefer gpa.free(out);
     @memset(out, 0);
@@ -43,7 +45,7 @@ pub fn compute(gpa: Allocator, pcm: []const f32, mel_filters: []const f32, n_mel
     }
 
     // Only compute active frames (+ small margin); silent padded tail stays at floor.
-    const active_samples = @min(pcm.len, CHUNK_SAMPLES);
+    const active_samples = pcm.len;
     const pad = N_FFT / 2;
     var win_buf: [N_FFT]f32 = undefined;
     var power: [N_BINS]f32 = undefined;
@@ -114,4 +116,32 @@ test "mel spectrogram produces finite normalized [n_mel, 3000] output" {
     defer gpa.free(mel);
     try std.testing.expectEqual(n_mel * N_FRAMES, mel.len);
     for (mel) |v| try std.testing.expect(std.math.isFinite(v));
+}
+
+test "silence, 1 kHz sine and centered impulse have finite expected spectra" {
+    const t = std.testing;
+    var filters: [2 * N_BINS]f32 = @splat(0);
+    filters[25] = 1;
+    filters[N_BINS + 100] = 1;
+    var pcm: [800]f32 = @splat(0);
+    const silence = try compute(t.allocator, &pcm, &filters, 2);
+    defer t.allocator.free(silence);
+    for (silence) |v| try t.expectEqual(@as(f32, -1.5), v);
+    pcm[320] = 1;
+    const pulse = try compute(t.allocator, &pcm, &filters, 2);
+    defer t.allocator.free(pulse);
+    try t.expectApproxEqAbs(@as(f32, 1), pulse[2], 1e-5);
+    try t.expectApproxEqAbs(pulse[2], pulse[N_FRAMES + 2], 1e-5);
+    for (&pcm, 0..) |*x, i| x.* = @sin(2 * std.math.pi * @as(f32, @floatFromInt(i)) / 16);
+    const tone = try compute(t.allocator, &pcm, &filters, 2);
+    defer t.allocator.free(tone);
+    try t.expect(tone[2] > tone[N_FRAMES + 2] + 1);
+    for (pulse, tone) |x, y| try t.expect(std.math.isFinite(x) and std.math.isFinite(y));
+}
+
+test "audio beyond one 30 second window must be segmented explicitly" {
+    const pcm = try std.testing.allocator.alloc(f32, CHUNK_SAMPLES + 1);
+    defer std.testing.allocator.free(pcm);
+    try std.testing.expectError(error.AudioTooLong, compute(std.testing.allocator, pcm, &.{}, 1));
+    try std.testing.expectError(error.InvalidFilters, compute(std.testing.allocator, &.{}, &.{}, 1));
 }

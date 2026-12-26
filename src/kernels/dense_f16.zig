@@ -344,3 +344,9 @@ pub fn buildEmbedPosF16(gpa: Allocator) Allocator.Error![]u32 {
     try b.ret();
     return b.finish(gpa, 64, 1, 1);
 }
+
+test "packed linear inputs require whole pairs" {
+    try validateK(48);
+    try std.testing.expectError(error.InvalidK, validateK(47));
+    try std.testing.expectError(error.InvalidK, validateK(0));
+}

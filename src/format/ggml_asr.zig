@@ -276,3 +276,44 @@ test "ASR SpecialTokens match multilingual v3 (n_vocab=51866)" {
     try std.testing.expectEqual(@as(u32, 50364), sp.notimestamps);
     try std.testing.expectEqual(@as(u32, 50365), sp.timestamp_begin);
 }
+
+test "minimal GGML file rejects every truncation and malformed signed count without leaks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var data: [160]u8 = undefined;
+    var w = std.Io.Writer.fixed(&data);
+    try w.writeInt(u32, MAGIC, .little);
+    // Ten positive hparams, ftype, one mel filter, one vocabulary byte.
+    for (0..10) |_| try w.writeInt(i32, 1, .little);
+    for ([_]i32{ 0, 1, 1, 0, 1, 1 }) |v| try w.writeInt(i32, v, .little);
+    try w.writeAll("a");
+    const tensor = w.buffered().len;
+    for ([_]i32{ 3, 1, 0, 1, 1, 1 }) |v| try w.writeInt(i32, v, .little);
+    try w.writeAll("w");
+    try w.writeInt(u32, 0, .little);
+    const bytes = w.buffered();
+    const file = struct {
+        fn check(dir: std.Io.Dir, raw: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = "fixture", .data = raw });
+            const path = try dir.realPathFileAlloc(t.io, "fixture", t.allocator);
+            defer t.allocator.free(path);
+            var opened = try ModelFile.open(t.allocator, t.io, path);
+            defer opened.file.close(t.io);
+            defer opened.model.deinit();
+        }
+    }.check;
+    try file(tmp.dir, bytes);
+    for (0..bytes.len) |cut| try t.expectError(error.Truncated, file(tmp.dir, bytes[0..cut]));
+    data[0] ^= 1;
+    try t.expectError(error.InvalidMagic, file(tmp.dir, bytes));
+    data[0] ^= 1;
+    for ([_]usize{ 4, 48, 52, 60, tensor, tensor + 4, tensor + 12 }) |offset| {
+        const old = data[offset..][0..4].*;
+        std.mem.writeInt(i32, data[offset..][0..4], -1, .little);
+        try t.expectError(error.InvalidDimension, file(tmp.dir, bytes));
+        data[offset..][0..4].* = old;
+    }
+    for (0..3) |i| std.mem.writeInt(i32, data[tensor + 12 + 4 * i ..][0..4], std.math.maxInt(i32), .little);
+    try t.expectError(error.Overflow, file(tmp.dir, bytes));
+}

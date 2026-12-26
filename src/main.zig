@@ -4,7 +4,6 @@ const gguf = spindle.format.gguf;
 const model_spec = spindle.models.spec;
 const text_model = spindle.models.deltanet_gqa;
 const vk_loader = spindle.vk.loader;
-const vk_spv = spindle.vk.spv;
 const vk_rt = spindle.vk.runtime;
 
 const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
@@ -19,11 +18,17 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test | dump-spv <dir> | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
         return;
     }
 
     const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "dump-spv")) {
+        if (args.len != 3) return error.InvalidArguments;
+        try spindle.shaders.dump(gpa, io, args[2]);
+        try out.print("wrote {d} SPIR-V modules to {s}\n", .{ spindle.shaders.all.len, args[2] });
+        return;
+    }
     if (std.mem.eql(u8, cmd, "devices")) {
         var devs: [vk_loader.MAX_DEVICES]vk_loader.DeviceInfo = undefined;
         const n = vk_loader.probeDevices(&devs) catch |err| {
@@ -59,25 +64,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("gpu-test device: {s}\n", .{ctx.deviceName()});
 
         // Emit pure-Zig SPIR-V 1.5 compute kernel: out[i] = in[i] * scale.
-        var b = try vk_spv.Builder.init(gpa);
-        defer b.deinit();
-        const a_buf = try b.addStorageF32(0, 0);
-        const o_buf = try b.addStorageF32(0, 1);
-        _ = try b.addPushConstants(2);
-        const n_id = try b.loadPushU32(0);
-        const scale_id = try b.loadPushF32(1);
-        const idx_id = try b.gid(0);
-        const in_bounds = try b.binOp(vk_spv.Op.u_less_than, b.t_bool, idx_id, n_id);
-        const ScaleCtx = struct { a: vk_spv.Id, o: vk_spv.Id, i: vk_spv.Id, s: vk_spv.Id };
-        try b.emitIf(in_bounds, ScaleCtx{ .a = a_buf, .o = o_buf, .i = idx_id, .s = scale_id }, struct {
-            fn run(sb: *vk_spv.Builder, c: ScaleCtx) std.mem.Allocator.Error!void {
-                const v = try sb.loadBufF32(c.a, c.i);
-                const r = try sb.binOp(vk_spv.Op.f_mul, sb.t_f32, v, c.s);
-                try sb.storeBufF32(c.o, c.i, r);
-            }
-        }.run);
-        try b.ret();
-        const scale_spv = try b.finish(gpa, 64, 1, 1);
+        const scale_spv = try spindle.shaders.get("vec_scale").build(gpa);
         defer gpa.free(scale_spv);
 
         var pipe = try ctx.createPipeline(scale_spv, 2, 8);
@@ -105,47 +92,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("vec_scale max_err={d:.6} (n={d})\n", .{ max_err, n });
 
         // Emit pure-Zig SPIR-V FP16 matvec kernel using GLSL.std.450 UnpackHalf2x16.
-        var bm = try vk_spv.Builder.init(gpa);
-        defer bm.deinit();
-        const x_buf = try bm.addStorageF32(0, 0);
-        const w_buf = try bm.addStorageU32(0, 1);
-        const y_buf = try bm.addStorageF32(0, 2);
-        _ = try bm.addPushConstants(2); // rows, k_pairs (K / 2)
-        const rows_id = try bm.loadPushU32(0);
-        const kpairs_id = try bm.loadPushU32(1);
-        const row_id = try bm.gid(0);
-        const r_ok = try bm.binOp(vk_spv.Op.u_less_than, bm.t_bool, row_id, rows_id);
-        const MvCtx = struct { x: vk_spv.Id, w: vk_spv.Id, y: vk_spv.Id, row: vk_spv.Id, kp: vk_spv.Id };
-        try bm.emitIf(r_ok, MvCtx{ .x = x_buf, .w = w_buf, .y = y_buf, .row = row_id, .kp = kpairs_id }, struct {
-            fn run(sb: *vk_spv.Builder, c: MvCtx) std.mem.Allocator.Error!void {
-                const acc = try sb.localVar(sb.t_f32);
-                const zero = try sb.constF32(0.0);
-                try sb.store(acc.id, zero);
-                const two = try sb.constU32(2);
-                const Inner = struct { x: vk_spv.Id, w: vk_spv.Id, acc: vk_spv.Id, row_base: vk_spv.Id, two: vk_spv.Id };
-                const row_base = try sb.binOp(vk_spv.Op.i_mul, sb.t_u32, c.row, c.kp);
-                try sb.emitFor(sb.c_u32_0, c.kp, sb.c_u32_1, Inner{ .x = c.x, .w = c.w, .acc = acc.id, .row_base = row_base, .two = two }, struct {
-                    fn step(sb2: *vk_spv.Builder, k: vk_spv.Id, ic: Inner) std.mem.Allocator.Error!void {
-                        const widx = try sb2.binOp(vk_spv.Op.i_add, sb2.t_u32, ic.row_base, k);
-                        const pair = try sb2.loadHalfPair(ic.w, widx);
-                        const x0_idx = try sb2.binOp(vk_spv.Op.i_mul, sb2.t_u32, k, ic.two);
-                        const x1_idx = try sb2.binOp(vk_spv.Op.i_add, sb2.t_u32, x0_idx, sb2.c_u32_1);
-                        const x0 = try sb2.loadBufF32(ic.x, x0_idx);
-                        const x1 = try sb2.loadBufF32(ic.x, x1_idx);
-                        const p0 = try sb2.binOp(vk_spv.Op.f_mul, sb2.t_f32, x0, pair.lo);
-                        const p1 = try sb2.binOp(vk_spv.Op.f_mul, sb2.t_f32, x1, pair.hi);
-                        const sum = try sb2.binOp(vk_spv.Op.f_add, sb2.t_f32, p0, p1);
-                        const cur = try sb2.load(sb2.t_f32, ic.acc);
-                        const nxt = try sb2.binOp(vk_spv.Op.f_add, sb2.t_f32, cur, sum);
-                        try sb2.store(ic.acc, nxt);
-                    }
-                }.step);
-                const final_val = try sb.load(sb.t_f32, acc.id);
-                try sb.storeBufF32(c.y, c.row, final_val);
-            }
-        }.run);
-        try bm.ret();
-        const mv_spv = try bm.finish(gpa, 64, 1, 1);
+        const mv_spv = try spindle.shaders.get("matvec_f16").build(gpa);
         defer gpa.free(mv_spv);
         try out.flush();
         var mv_pipe = try ctx.createPipeline(mv_spv, 3, 8);
