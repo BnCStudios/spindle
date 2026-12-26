@@ -16,21 +16,21 @@ pub const TranscribeOptions = struct {
 };
 
 const EncLayer = struct {
-    attn_ln_w: rt.Buffer,
-    attn_ln_b: rt.Buffer,
-    q_w: rt.Buffer,
-    q_b: rt.Buffer,
-    k_w: rt.Buffer,
-    v_w: rt.Buffer,
-    v_b: rt.Buffer,
-    o_w: rt.Buffer,
-    o_b: rt.Buffer,
-    mlp_ln_w: rt.Buffer,
-    mlp_ln_b: rt.Buffer,
-    mlp0_w: rt.Buffer,
-    mlp0_b: rt.Buffer,
-    mlp2_w: rt.Buffer,
-    mlp2_b: rt.Buffer,
+    attn_ln_w: rt.Buffer = .{},
+    attn_ln_b: rt.Buffer = .{},
+    q_w: rt.Buffer = .{},
+    q_b: rt.Buffer = .{},
+    k_w: rt.Buffer = .{},
+    v_w: rt.Buffer = .{},
+    v_b: rt.Buffer = .{},
+    o_w: rt.Buffer = .{},
+    o_b: rt.Buffer = .{},
+    mlp_ln_w: rt.Buffer = .{},
+    mlp_ln_b: rt.Buffer = .{},
+    mlp0_w: rt.Buffer = .{},
+    mlp0_b: rt.Buffer = .{},
+    mlp2_w: rt.Buffer = .{},
+    mlp2_b: rt.Buffer = .{},
 
     fn deinit(self: *EncLayer, ctx: *rt.Context) void {
         self.attn_ln_w.deinit(ctx);
@@ -52,36 +52,36 @@ const EncLayer = struct {
 };
 
 const DecLayer = struct {
-    attn_ln_w: rt.Buffer,
-    attn_ln_b: rt.Buffer,
-    q_w: rt.Buffer,
-    q_b: rt.Buffer,
-    k_w: rt.Buffer,
-    v_w: rt.Buffer,
-    v_b: rt.Buffer,
-    o_w: rt.Buffer,
-    o_b: rt.Buffer,
-    cross_ln_w: rt.Buffer,
-    cross_ln_b: rt.Buffer,
-    cross_q_w: rt.Buffer,
-    cross_q_b: rt.Buffer,
-    cross_k_w: rt.Buffer,
-    cross_v_w: rt.Buffer,
-    cross_v_b: rt.Buffer,
-    cross_o_w: rt.Buffer,
-    cross_o_b: rt.Buffer,
-    mlp_ln_w: rt.Buffer,
-    mlp_ln_b: rt.Buffer,
-    mlp0_w: rt.Buffer,
-    mlp0_b: rt.Buffer,
-    mlp2_w: rt.Buffer,
-    mlp2_b: rt.Buffer,
+    attn_ln_w: rt.Buffer = .{},
+    attn_ln_b: rt.Buffer = .{},
+    q_w: rt.Buffer = .{},
+    q_b: rt.Buffer = .{},
+    k_w: rt.Buffer = .{},
+    v_w: rt.Buffer = .{},
+    v_b: rt.Buffer = .{},
+    o_w: rt.Buffer = .{},
+    o_b: rt.Buffer = .{},
+    cross_ln_w: rt.Buffer = .{},
+    cross_ln_b: rt.Buffer = .{},
+    cross_q_w: rt.Buffer = .{},
+    cross_q_b: rt.Buffer = .{},
+    cross_k_w: rt.Buffer = .{},
+    cross_v_w: rt.Buffer = .{},
+    cross_v_b: rt.Buffer = .{},
+    cross_o_w: rt.Buffer = .{},
+    cross_o_b: rt.Buffer = .{},
+    mlp_ln_w: rt.Buffer = .{},
+    mlp_ln_b: rt.Buffer = .{},
+    mlp0_w: rt.Buffer = .{},
+    mlp0_b: rt.Buffer = .{},
+    mlp2_w: rt.Buffer = .{},
+    mlp2_b: rt.Buffer = .{},
 
     // Cached KV buffers on VRAM.
-    self_k: rt.Buffer,
-    self_v: rt.Buffer,
-    cross_k: rt.Buffer,
-    cross_v: rt.Buffer,
+    self_k: rt.Buffer = .{},
+    self_v: rt.Buffer = .{},
+    cross_k: rt.Buffer = .{},
+    cross_v: rt.Buffer = .{},
 
     fn deinit(self: *DecLayer, ctx: *rt.Context) void {
         self.attn_ln_w.deinit(ctx);
@@ -228,12 +228,6 @@ pub const Model = struct {
     logits: rt.Buffer,
 
     pub fn load(gpa: Allocator, io: std.Io, path: []const u8, device_index: ?usize) !Model {
-        var ctx = try rt.Context.init(gpa, device_index);
-        errdefer ctx.deinit();
-
-        var pipes = try Pipelines.init(gpa, &ctx);
-        errdefer pipes.deinit(&ctx);
-
         const opened = try ggml.ModelFile.open(gpa, io, path);
         var meta = opened.model;
         errdefer meta.deinit();
@@ -241,21 +235,32 @@ pub const Model = struct {
         defer file.close(io);
 
         const hp = meta.hparams;
+        try validateShape(hp);
+        if (meta.mel_n_mel != hp.n_mels or meta.mel_n_fft != mel.N_BINS or
+            meta.vocab.len > hp.n_vocab) return error.UnsupportedShape;
+
+        var ctx = try rt.Context.initDevice(gpa, device_index);
+        errdefer ctx.deinit();
+
+        var pipes = try Pipelines.init(gpa, &ctx);
+        errdefer pipes.deinit(&ctx);
         const d_audio: usize = @intCast(hp.n_audio_state);
         const t_enc: usize = @intCast(hp.n_audio_ctx); // 1500
         const n_enc: usize = @intCast(hp.n_audio_layer);
-        const n_head_enc: usize = @intCast(hp.n_audio_head);
         const d_text: usize = @intCast(hp.n_text_state);
         const t_dec: usize = @intCast(hp.n_text_ctx); // 448
         const n_dec: usize = @intCast(hp.n_text_layer);
-        const n_head_dec: usize = @intCast(hp.n_text_head);
         const n_mels: usize = @intCast(hp.n_mels);
         const n_vocab: usize = @intCast(hp.n_vocab);
         const n_ff = d_audio * 4;
-        if (d_audio / n_head_enc > 64 or d_text / n_head_dec > 64) return error.UnsupportedHeadDim;
 
         const uploadTensor = struct {
-            fn load(g: Allocator, io_h: std.Io, f: std.Io.File, m: *const ggml.ModelFile, c: *rt.Context, name: []const u8) !rt.Buffer {
+            fn load(g: Allocator, io_h: std.Io, f: std.Io.File, m: *const ggml.ModelFile, c: *rt.Context, name: []const u8, ftype: i32, dims: []const usize) !rt.Buffer {
+                const info = m.tensors.get(name) orelse return error.MissingTensor;
+                // Convolution biases can be stored with a singleton time dimension.
+                const shape = info.dims[0..info.n_dims];
+                const column_bias = dims.len == 1 and shape.len == 2 and shape[0] == 1 and shape[1] == dims[0];
+                if (info.ftype != ftype or (!column_bias and !std.mem.eql(usize, shape, dims))) return error.InvalidTensor;
                 const bytes = try m.readTensorBytes(io_h, f, name);
                 defer g.free(bytes);
                 var buf = try c.createBuffer(bytes.len, false);
@@ -267,99 +272,134 @@ pub const Model = struct {
 
         var name_buf: [128]u8 = undefined;
         const enc_layers = try gpa.alloc(EncLayer, n_enc);
-        errdefer gpa.free(enc_layers);
+        @memset(enc_layers, .{});
+        errdefer {
+            for (enc_layers) |*layer| layer.deinit(&ctx);
+            gpa.free(enc_layers);
+        }
         for (enc_layers, 0..) |*l, i| {
-            l.* = .{
-                .attn_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn_ln.weight", .{i})),
-                .attn_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn_ln.bias", .{i})),
-                .q_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.query.weight", .{i})),
-                .q_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.query.bias", .{i})),
-                .k_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.key.weight", .{i})),
-                .v_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.value.weight", .{i})),
-                .v_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.value.bias", .{i})),
-                .o_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.out.weight", .{i})),
-                .o_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.out.bias", .{i})),
-                .mlp_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp_ln.weight", .{i})),
-                .mlp_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp_ln.bias", .{i})),
-                .mlp0_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp.0.weight", .{i})),
-                .mlp0_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp.0.bias", .{i})),
-                .mlp2_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp.2.weight", .{i})),
-                .mlp2_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp.2.bias", .{i})),
-            };
+            l.attn_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn_ln.weight", .{i}), 0, &.{d_audio});
+            l.attn_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn_ln.bias", .{i}), 0, &.{d_audio});
+            l.q_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.query.weight", .{i}), 1, &.{ d_audio, d_audio });
+            l.q_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.query.bias", .{i}), 0, &.{d_audio});
+            l.k_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.key.weight", .{i}), 1, &.{ d_audio, d_audio });
+            l.v_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.value.weight", .{i}), 1, &.{ d_audio, d_audio });
+            l.v_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.value.bias", .{i}), 0, &.{d_audio});
+            l.o_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.out.weight", .{i}), 1, &.{ d_audio, d_audio });
+            l.o_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.attn.out.bias", .{i}), 0, &.{d_audio});
+            l.mlp_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp_ln.weight", .{i}), 0, &.{d_audio});
+            l.mlp_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp_ln.bias", .{i}), 0, &.{d_audio});
+            l.mlp0_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp.0.weight", .{i}), 1, &.{ d_audio, d_audio * 4 });
+            l.mlp0_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp.0.bias", .{i}), 0, &.{d_audio * 4});
+            l.mlp2_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp.2.weight", .{i}), 1, &.{ d_audio * 4, d_audio });
+            l.mlp2_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "encoder.blocks.{d}.mlp.2.bias", .{i}), 0, &.{d_audio});
         }
 
         const dec_layers = try gpa.alloc(DecLayer, n_dec);
-        errdefer gpa.free(dec_layers);
+        @memset(dec_layers, .{});
+        errdefer {
+            for (dec_layers) |*layer| layer.deinit(&ctx);
+            gpa.free(dec_layers);
+        }
         for (dec_layers, 0..) |*l, i| {
-            l.* = .{
-                .attn_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn_ln.weight", .{i})),
-                .attn_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn_ln.bias", .{i})),
-                .q_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.query.weight", .{i})),
-                .q_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.query.bias", .{i})),
-                .k_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.key.weight", .{i})),
-                .v_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.value.weight", .{i})),
-                .v_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.value.bias", .{i})),
-                .o_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.out.weight", .{i})),
-                .o_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.out.bias", .{i})),
-                .cross_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn_ln.weight", .{i})),
-                .cross_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn_ln.bias", .{i})),
-                .cross_q_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.query.weight", .{i})),
-                .cross_q_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.query.bias", .{i})),
-                .cross_k_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.key.weight", .{i})),
-                .cross_v_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.value.weight", .{i})),
-                .cross_v_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.value.bias", .{i})),
-                .cross_o_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.out.weight", .{i})),
-                .cross_o_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.out.bias", .{i})),
-                .mlp_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp_ln.weight", .{i})),
-                .mlp_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp_ln.bias", .{i})),
-                .mlp0_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp.0.weight", .{i})),
-                .mlp0_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp.0.bias", .{i})),
-                .mlp2_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp.2.weight", .{i})),
-                .mlp2_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp.2.bias", .{i})),
-                .self_k = try ctx.createBuffer(t_dec * d_text * 4, false),
-                .self_v = try ctx.createBuffer(t_dec * d_text * 4, false),
-                .cross_k = try ctx.createBuffer(t_enc * d_text * 4, false),
-                .cross_v = try ctx.createBuffer(t_enc * d_text * 4, false),
-            };
+            l.attn_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn_ln.weight", .{i}), 0, &.{d_text});
+            l.attn_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn_ln.bias", .{i}), 0, &.{d_text});
+            l.q_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.query.weight", .{i}), 1, &.{ d_text, d_text });
+            l.q_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.query.bias", .{i}), 0, &.{d_text});
+            l.k_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.key.weight", .{i}), 1, &.{ d_text, d_text });
+            l.v_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.value.weight", .{i}), 1, &.{ d_text, d_text });
+            l.v_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.value.bias", .{i}), 0, &.{d_text});
+            l.o_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.out.weight", .{i}), 1, &.{ d_text, d_text });
+            l.o_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.attn.out.bias", .{i}), 0, &.{d_text});
+            l.cross_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn_ln.weight", .{i}), 0, &.{d_text});
+            l.cross_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn_ln.bias", .{i}), 0, &.{d_text});
+            l.cross_q_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.query.weight", .{i}), 1, &.{ d_text, d_text });
+            l.cross_q_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.query.bias", .{i}), 0, &.{d_text});
+            l.cross_k_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.key.weight", .{i}), 1, &.{ d_audio, d_text });
+            l.cross_v_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.value.weight", .{i}), 1, &.{ d_audio, d_text });
+            l.cross_v_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.value.bias", .{i}), 0, &.{d_text});
+            l.cross_o_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.out.weight", .{i}), 1, &.{ d_text, d_text });
+            l.cross_o_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.cross_attn.out.bias", .{i}), 0, &.{d_text});
+            l.mlp_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp_ln.weight", .{i}), 0, &.{d_text});
+            l.mlp_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp_ln.bias", .{i}), 0, &.{d_text});
+            l.mlp0_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp.0.weight", .{i}), 1, &.{ d_text, d_text * 4 });
+            l.mlp0_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp.0.bias", .{i}), 0, &.{d_text * 4});
+            l.mlp2_w = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp.2.weight", .{i}), 1, &.{ d_text * 4, d_text });
+            l.mlp2_b = try uploadTensor(gpa, io, file, &meta, &ctx, try std.fmt.bufPrint(&name_buf, "decoder.blocks.{d}.mlp.2.bias", .{i}), 0, &.{d_text});
+            l.self_k = try ctx.createBuffer(t_dec * d_text * 4, false);
+            l.self_v = try ctx.createBuffer(t_dec * d_text * 4, false);
+            l.cross_k = try ctx.createBuffer(t_enc * d_text * 4, false);
+            l.cross_v = try ctx.createBuffer(t_enc * d_text * 4, false);
         }
 
         const zeros = try gpa.alloc(f32, @max(d_audio, d_text));
         defer gpa.free(zeros);
         @memset(zeros, 0);
         var zero_bias = try ctx.createBuffer(zeros.len * 4, false);
+        errdefer zero_bias.deinit(&ctx);
         try zero_bias.upload(&ctx, std.mem.sliceAsBytes(zeros));
 
-        const conv1_w = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.conv1.weight");
-        const conv1_b = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.conv1.bias");
-        const conv2_w = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.conv2.weight");
-        const conv2_b = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.conv2.bias");
-        const enc_pos = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.positional_embedding");
-        const enc_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.ln_post.weight");
-        const enc_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.ln_post.bias");
-        const tok_emb = try uploadTensor(gpa, io, file, &meta, &ctx, "decoder.token_embedding.weight");
-        const dec_pos = try uploadTensor(gpa, io, file, &meta, &ctx, "decoder.positional_embedding");
-        const dec_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, "decoder.ln.weight");
-        const dec_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, "decoder.ln.bias");
+        var conv1_w = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.conv1.weight", 1, &.{ 3, n_mels, d_audio });
+        errdefer conv1_w.deinit(&ctx);
+        var conv1_b = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.conv1.bias", 0, &.{d_audio});
+        errdefer conv1_b.deinit(&ctx);
+        var conv2_w = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.conv2.weight", 1, &.{ 3, d_audio, d_audio });
+        errdefer conv2_w.deinit(&ctx);
+        var conv2_b = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.conv2.bias", 0, &.{d_audio});
+        errdefer conv2_b.deinit(&ctx);
+        var enc_pos = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.positional_embedding", 0, &.{ d_audio, t_enc });
+        errdefer enc_pos.deinit(&ctx);
+        var enc_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.ln_post.weight", 0, &.{d_audio});
+        errdefer enc_ln_w.deinit(&ctx);
+        var enc_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, "encoder.ln_post.bias", 0, &.{d_audio});
+        errdefer enc_ln_b.deinit(&ctx);
+        var tok_emb = try uploadTensor(gpa, io, file, &meta, &ctx, "decoder.token_embedding.weight", 1, &.{ d_text, n_vocab });
+        errdefer tok_emb.deinit(&ctx);
+        var dec_pos = try uploadTensor(gpa, io, file, &meta, &ctx, "decoder.positional_embedding", 0, &.{ d_text, t_dec });
+        errdefer dec_pos.deinit(&ctx);
+        var dec_ln_w = try uploadTensor(gpa, io, file, &meta, &ctx, "decoder.ln.weight", 0, &.{d_text});
+        errdefer dec_ln_w.deinit(&ctx);
+        var dec_ln_b = try uploadTensor(gpa, io, file, &meta, &ctx, "decoder.ln.bias", 0, &.{d_text});
+        errdefer dec_ln_b.deinit(&ctx);
 
-        const mel_buf = try ctx.createBuffer(n_mels * mel.N_FRAMES * 4, false);
-        const enc_c1 = try ctx.createBuffer(mel.N_FRAMES * d_audio * 4, false);
-        const enc_x = try ctx.createBuffer(t_enc * d_audio * 4, false);
-        const enc_n = try ctx.createBuffer(t_enc * d_audio * 4, false);
-        const enc_q = try ctx.createBuffer(t_enc * d_audio * 4, false);
-        const enc_k = try ctx.createBuffer(t_enc * d_audio * 4, false);
-        const enc_v = try ctx.createBuffer(t_enc * d_audio * 4, false);
-        const enc_attn = try ctx.createBuffer(t_enc * d_audio * 4, false);
-        const enc_proj = try ctx.createBuffer(t_enc * d_audio * 4, false);
-        const enc_ff = try ctx.createBuffer(t_enc * n_ff * 4, false);
-        const dec_x = try ctx.createBuffer(d_text * 4, false);
-        const dec_n = try ctx.createBuffer(d_text * 4, false);
-        const dec_q = try ctx.createBuffer(d_text * 4, false);
-        const dec_k = try ctx.createBuffer(d_text * 4, false);
-        const dec_v = try ctx.createBuffer(d_text * 4, false);
-        const dec_attn = try ctx.createBuffer(d_text * 4, false);
-        const dec_proj = try ctx.createBuffer(d_text * 4, false);
-        const dec_ff = try ctx.createBuffer(d_text * 4 * 4, false);
-        const logits = try ctx.createBuffer(n_vocab * 4, true);
+        var mel_buf = try ctx.createBuffer(n_mels * mel.N_FRAMES * 4, false);
+        errdefer mel_buf.deinit(&ctx);
+        var enc_c1 = try ctx.createBuffer(mel.N_FRAMES * d_audio * 4, false);
+        errdefer enc_c1.deinit(&ctx);
+        var enc_x = try ctx.createBuffer(t_enc * d_audio * 4, false);
+        errdefer enc_x.deinit(&ctx);
+        var enc_n = try ctx.createBuffer(t_enc * d_audio * 4, false);
+        errdefer enc_n.deinit(&ctx);
+        var enc_q = try ctx.createBuffer(t_enc * d_audio * 4, false);
+        errdefer enc_q.deinit(&ctx);
+        var enc_k = try ctx.createBuffer(t_enc * d_audio * 4, false);
+        errdefer enc_k.deinit(&ctx);
+        var enc_v = try ctx.createBuffer(t_enc * d_audio * 4, false);
+        errdefer enc_v.deinit(&ctx);
+        var enc_attn = try ctx.createBuffer(t_enc * d_audio * 4, false);
+        errdefer enc_attn.deinit(&ctx);
+        var enc_proj = try ctx.createBuffer(t_enc * d_audio * 4, false);
+        errdefer enc_proj.deinit(&ctx);
+        var enc_ff = try ctx.createBuffer(t_enc * n_ff * 4, false);
+        errdefer enc_ff.deinit(&ctx);
+        var dec_x = try ctx.createBuffer(d_text * 4, false);
+        errdefer dec_x.deinit(&ctx);
+        var dec_n = try ctx.createBuffer(d_text * 4, false);
+        errdefer dec_n.deinit(&ctx);
+        var dec_q = try ctx.createBuffer(d_text * 4, false);
+        errdefer dec_q.deinit(&ctx);
+        var dec_k = try ctx.createBuffer(d_text * 4, false);
+        errdefer dec_k.deinit(&ctx);
+        var dec_v = try ctx.createBuffer(d_text * 4, false);
+        errdefer dec_v.deinit(&ctx);
+        var dec_attn = try ctx.createBuffer(d_text * 4, false);
+        errdefer dec_attn.deinit(&ctx);
+        var dec_proj = try ctx.createBuffer(d_text * 4, false);
+        errdefer dec_proj.deinit(&ctx);
+        var dec_ff = try ctx.createBuffer(d_text * 4 * 4, false);
+        errdefer dec_ff.deinit(&ctx);
+        var logits = try ctx.createBuffer(n_vocab * 4, true);
+        errdefer logits.deinit(&ctx);
 
         return .{
             .gpa = gpa,
@@ -448,6 +488,7 @@ pub const Model = struct {
     }
 
     pub fn transcribe(self: *Model, pcm_16k: []const f32, opts: TranscribeOptions) ![]u8 {
+        if (opts.max_tokens == 0) return self.gpa.alloc(u8, 0);
         const hp = self.file_meta.hparams;
         const d_audio: u32 = @intCast(hp.n_audio_state);
         const t_enc: u32 = @intCast(hp.n_audio_ctx);
@@ -545,10 +586,11 @@ pub const Model = struct {
 
         var pos: u32 = 0;
         const max_pos: u32 = @intCast(hp.n_text_ctx);
-        const max_gen = @min(opts.max_tokens, max_pos -| @as(u32, @intCast(prompt_toks.items.len)));
+        if (prompt_toks.items.len > max_pos) return error.PromptTooLong;
+        const max_gen = @min(opts.max_tokens, max_pos - prompt_toks.items.len + 1);
 
         var next_tok: u32 = 0;
-        const total_steps = prompt_toks.items.len + max_gen;
+        const total_steps = prompt_toks.items.len + max_gen - 1;
         for (0..total_steps) |step| {
             if (opts.cancelled) |cf| if (cf.load(.acquire)) return error.Canceled;
             if (pos >= max_pos) break;
@@ -608,15 +650,7 @@ pub const Model = struct {
 
             try self.logits.download(&self.ctx, std.mem.sliceAsBytes(logits_host));
             // Suppress non-text control tokens except EOT.
-            var best_id: u32 = sp.eot;
-            var best_val: f32 = -1.0e30;
-            for (0..n_vocab) |vid| {
-                if (vid > sp.eot) break;
-                if (logits_host[vid] > best_val) {
-                    best_val = logits_host[vid];
-                    best_id = @intCast(vid);
-                }
-            }
+            const best_id = try @import("../numeric.zig").bestLogit(logits_host, sp.eot + 1);
             if (best_id == sp.eot) break;
             try emitted.append(self.gpa, best_id);
             next_tok = best_id;
@@ -636,3 +670,17 @@ pub const Model = struct {
         return self.file_meta.decodeTokens(self.gpa, emitted.items);
     }
 };
+
+fn validateShape(hp: ggml.HParams) !void {
+    if (hp.n_audio_ctx != mel.N_FRAMES / 2 or hp.n_text_ctx < 4 or hp.n_mels <= 0 or
+        hp.n_mels > 65535 or hp.n_audio_layer <= 0 or hp.n_text_layer <= 0 or
+        hp.n_audio_layer > 65535 or hp.n_text_layer > 65535 or
+        hp.n_vocab <= ggml.SpecialTokens.fromVocab(hp.n_vocab).notimestamps or
+        hp.n_vocab > 65535 * 64) return error.UnsupportedShape;
+    for ([_]i32{ hp.n_audio_state, hp.n_text_state }, [_]i32{ hp.n_audio_head, hp.n_text_head }) |d, heads| {
+        if (d <= 0 or d > 16384 or heads <= 0 or @mod(d, heads) != 0 or @divExact(d, heads) > 64)
+            return error.UnsupportedHeadDim;
+        try dense_f16.validateK(@intCast(d));
+    }
+    if (@as(i64, hp.n_text_state) * @max(hp.n_vocab, hp.n_text_ctx) > std.math.maxInt(u32)) return error.UnsupportedShape;
+}

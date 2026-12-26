@@ -30,7 +30,7 @@ pub const GenerateResult = struct {
 };
 
 const QuantMat = struct {
-    buf: rt.Buffer,
+    buf: rt.Buffer = .{},
     kind: gguf.GgmlType,
 
     fn deinit(self: *QuantMat, ctx: *rt.Context) void {
@@ -39,14 +39,14 @@ const QuantMat = struct {
 };
 
 const Layer = struct {
-    is_full_attn: bool,
+    is_full_attn: bool = false,
 
     // Shared norms + SwiGLU MLP.
-    attn_norm: rt.Buffer,
-    post_attn_norm: rt.Buffer,
-    ffn_gate: QuantMat,
-    ffn_up: QuantMat,
-    ffn_down: QuantMat,
+    attn_norm: rt.Buffer = .{},
+    post_attn_norm: rt.Buffer = .{},
+    ffn_gate: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    ffn_up: QuantMat = .{ .buf = .{}, .kind = .f32 },
+    ffn_down: QuantMat = .{ .buf = .{}, .kind = .f32 },
 
     // DeltaNet weights & recurrent state (18 layers).
     attn_qkv: QuantMat = .{ .buf = .{}, .kind = .f32 },
@@ -265,7 +265,10 @@ pub const Model = struct {
         const ssm_qkv: u32 = params.ssm_inner * 3;
         const n_vocab: u32 = @intCast(tok.vocab.len);
 
-        var ctx = try rt.Context.init(gpa, device_index);
+        const tok_ti = findTensor(header, "token_embd.weight") orelse return error.MissingTensor;
+        try validateEmbedding(tok_ti, params.n_embd, n_vocab);
+
+        var ctx = try rt.Context.initDevice(gpa, device_index);
         errdefer ctx.deinit();
 
         var pipes = try Pipelines.init(gpa, &ctx);
@@ -275,6 +278,7 @@ pub const Model = struct {
             fn f32Buf(g: Allocator, io_h: std.Io, f: std.Io.File, h: *const gguf.Header, c: *rt.Context, name: []const u8) !rt.Buffer {
                 const ti = findTensor(h, name) orelse return error.MissingTensor;
                 const bs: usize = @intCast((try ti.byteSize()) orelse return error.InvalidTensor);
+                if (bs == 0 or bs > std.math.maxInt(u32)) return error.InvalidTensor;
                 const raw = try g.alloc(u8, bs);
                 defer g.free(raw);
                 if (try f.readPositionalAll(io_h, raw, h.data_offset + ti.offset) != bs) return error.Truncated;
@@ -286,8 +290,10 @@ pub const Model = struct {
             }
             fn quantMat(g: Allocator, io_h: std.Io, f: std.Io.File, h: *const gguf.Header, c: *rt.Context, name: []const u8) !QuantMat {
                 const ti = findTensor(h, name) orelse return error.MissingTensor;
+                if (ti.n_dims != 2 or ti.dims[0] % 256 != 0) return error.InvalidTensor;
                 if (ti.ggml_type != .q4_k and ti.ggml_type != .q6_k) return error.UnsupportedQuant;
                 const bs: usize = @intCast((try ti.byteSize()) orelse return error.InvalidTensor);
+                if (bs == 0 or bs > std.math.maxInt(u32)) return error.InvalidTensor;
                 const raw = try g.alloc(u8, bs);
                 defer g.free(raw);
                 if (try f.readPositionalAll(io_h, raw, h.data_offset + ti.offset) != bs) return error.Truncated;
@@ -299,11 +305,12 @@ pub const Model = struct {
             }
         };
 
-        const tok_ti = findTensor(header, "token_embd.weight") orelse return error.MissingTensor;
-        const tok_emb = try uploadRaw.quantMat(gpa, io, file, header, &ctx, "token_embd.weight");
+        var tok_emb = try uploadRaw.quantMat(gpa, io, file, header, &ctx, "token_embd.weight");
+        errdefer tok_emb.deinit(&ctx);
         const tok_emb_file_offset = header.data_offset + tok_ti.offset;
         const tok_emb_row_bytes: usize = (@as(usize, params.n_embd) / 256) * @sizeOf(quant.Q6_KBlock);
-        const output_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, "output_norm.weight");
+        var output_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, "output_norm.weight");
+        errdefer output_norm.deinit(&ctx);
 
         const ssm_state_bytes: usize = @as(usize, params.ssm_heads) * params.ssm_hd * params.ssm_hd * 4;
         const conv_state_bytes: usize = 3 * @as(usize, ssm_qkv) * 4;
@@ -311,17 +318,19 @@ pub const Model = struct {
 
         var name_buf: [128]u8 = undefined;
         const layers = try gpa.alloc(Layer, params.n_layer);
-        errdefer gpa.free(layers);
+        @memset(layers, .{});
+        errdefer {
+            for (layers) |*layer| layer.deinit(&ctx);
+            gpa.free(layers);
+        }
         for (layers, 0..) |*l, i| {
             const is_full = ((i + 1) % params.full_interval) == 0;
-            l.* = .{
-                .is_full_attn = is_full,
-                .attn_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_norm.weight", .{i})),
-                .post_attn_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.post_attention_norm.weight", .{i})),
-                .ffn_gate = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate.weight", .{i})),
-                .ffn_up = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up.weight", .{i})),
-                .ffn_down = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down.weight", .{i})),
-            };
+            l.is_full_attn = is_full;
+            l.attn_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_norm.weight", .{i}));
+            l.post_attn_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.post_attention_norm.weight", .{i}));
+            l.ffn_gate = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate.weight", .{i}));
+            l.ffn_up = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up.weight", .{i}));
+            l.ffn_down = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down.weight", .{i}));
             if (is_full) {
                 l.attn_q = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q.weight", .{i}));
                 l.attn_k = try uploadRaw.quantMat(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k.weight", .{i}));
@@ -347,31 +356,54 @@ pub const Model = struct {
         }
 
         // Allocate all scratch buffers BEFORE returning `.ctx = ctx` by value.
-        const x_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
-        const n_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
-        const proj_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
-        const qkv_buf = try ctx.createBuffer(@as(u64, ssm_qkv) * 4, false);
-        const qkv_conv = try ctx.createBuffer(@as(u64, ssm_qkv) * 4, false);
-        const gate_buf = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
-        const alpha_buf = try ctx.createBuffer(@as(u64, params.ssm_heads) * 4, false);
-        const beta_buf = try ctx.createBuffer(@as(u64, params.ssm_heads) * 4, false);
-        const ssm_y = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
-        const ssm_yg = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
-        const q_full = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 2 * 4, false);
-        const q_buf = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
-        const qg_buf = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
-        const k_buf = try ctx.createBuffer(@as(u64, params.n_kv_head) * params.head_dim * 4, false);
-        const v_buf = try ctx.createBuffer(@as(u64, params.n_kv_head) * params.head_dim * 4, false);
-        const attn_out = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
-        const ff_gate = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
-        const ff_up = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
-        const ff_mid = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
-        const logits = try ctx.createBuffer(@as(u64, n_vocab) * 4, true);
+        var x_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
+        errdefer x_buf.deinit(&ctx);
+        var n_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
+        errdefer n_buf.deinit(&ctx);
+        var proj_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
+        errdefer proj_buf.deinit(&ctx);
+        var qkv_buf = try ctx.createBuffer(@as(u64, ssm_qkv) * 4, false);
+        errdefer qkv_buf.deinit(&ctx);
+        var qkv_conv = try ctx.createBuffer(@as(u64, ssm_qkv) * 4, false);
+        errdefer qkv_conv.deinit(&ctx);
+        var gate_buf = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
+        errdefer gate_buf.deinit(&ctx);
+        var alpha_buf = try ctx.createBuffer(@as(u64, params.ssm_heads) * 4, false);
+        errdefer alpha_buf.deinit(&ctx);
+        var beta_buf = try ctx.createBuffer(@as(u64, params.ssm_heads) * 4, false);
+        errdefer beta_buf.deinit(&ctx);
+        var ssm_y = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
+        errdefer ssm_y.deinit(&ctx);
+        var ssm_yg = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
+        errdefer ssm_yg.deinit(&ctx);
+        var q_full = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 2 * 4, false);
+        errdefer q_full.deinit(&ctx);
+        var q_buf = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
+        errdefer q_buf.deinit(&ctx);
+        var qg_buf = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
+        errdefer qg_buf.deinit(&ctx);
+        var k_buf = try ctx.createBuffer(@as(u64, params.n_kv_head) * params.head_dim * 4, false);
+        errdefer k_buf.deinit(&ctx);
+        var v_buf = try ctx.createBuffer(@as(u64, params.n_kv_head) * params.head_dim * 4, false);
+        errdefer v_buf.deinit(&ctx);
+        var attn_out = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
+        errdefer attn_out.deinit(&ctx);
+        var ff_gate = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
+        errdefer ff_gate.deinit(&ctx);
+        var ff_up = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
+        errdefer ff_up.deinit(&ctx);
+        var ff_mid = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
+        errdefer ff_mid.deinit(&ctx);
+        var logits = try ctx.createBuffer(@as(u64, n_vocab) * 4, true);
+        errdefer logits.deinit(&ctx);
 
         const zero_state_host = try gpa.alloc(u8, @max(ssm_state_bytes, conv_state_bytes));
+        errdefer gpa.free(zero_state_host);
         @memset(zero_state_host, 0);
         const emb_row_raw = try gpa.alloc(u8, tok_emb_row_bytes);
+        errdefer gpa.free(emb_row_raw);
         const emb_row_f32 = try gpa.alloc(f32, params.n_embd);
+        errdefer gpa.free(emb_row_f32);
         const logits_host = try gpa.alloc(f32, n_vocab);
 
         return .{
@@ -477,6 +509,7 @@ pub const Model = struct {
     }
 
     fn dispatchMatvec(self: *Model, x: *const rt.Buffer, w: *const QuantMat, y: *const rt.Buffer, n: u32, k: u32) !void {
+        try kquant.validateK(k);
         const Pc = extern struct { n: u32, k: u32, grid_x_stride: u32 };
         const stride = kquant.DEFAULT_GRID_X_STRIDE;
         const pc: Pc = .{ .n = n, .k = k, .grid_x_stride = stride };
@@ -596,15 +629,7 @@ pub const Model = struct {
         for (0..max_gen) |_| {
             if (opts.cancelled) |cf| if (cf.load(.acquire)) return error.Canceled;
             try self.logits.download(&self.ctx, std.mem.sliceAsBytes(self.logits_host));
-            var best_id: ?u32 = null;
-            var best_val: f32 = -1.0e30;
-            for (self.logits_host, 0..) |v, id| {
-                if (v > best_val) {
-                    best_val = v;
-                    best_id = @intCast(id);
-                }
-            }
-            const next = best_id orelse break;
+            const next = try @import("../numeric.zig").bestLogit(self.logits_host, self.logits_host.len);
             if (next == self.tok.eos_token_id or std.mem.findScalar(u32, opts.stop_token_ids, next) != null) break;
             try gen.append(self.gpa, next);
 
@@ -638,4 +663,10 @@ fn findTensor(header: *const gguf.Header, name: []const u8) ?*const gguf.TensorI
         if (std.mem.eql(u8, t.name(), name)) return t;
     }
     return null;
+}
+
+fn validateEmbedding(t: *const gguf.TensorInfo, width: u32, vocab: u32) !void {
+    if (t.ggml_type != .q6_k) return error.UnsupportedQuant;
+    if (t.n_dims != 2 or t.dims[0] != width or t.dims[1] != vocab or vocab == 0) return error.InvalidTensor;
+    try kquant.validateK(width);
 }

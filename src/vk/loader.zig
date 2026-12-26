@@ -41,7 +41,7 @@ pub const VkPhysicalDeviceLimits = extern struct {
 };
 
 pub const VkPhysicalDeviceSparseProperties = extern struct {
-    raw: [20]u8,
+    raw: [5]u32,
 };
 
 pub const VkPhysicalDeviceProperties = extern struct {
@@ -78,6 +78,29 @@ pub const VkExtensionProperties = extern struct {
     specVersion: u32,
 };
 
+const VkPhysicalDeviceIDProperties = extern struct {
+    sType: u32 = 1000071004,
+    pNext: ?*anyopaque = null,
+    deviceUUID: [16]u8 = undefined,
+    driverUUID: [16]u8 = undefined,
+    deviceLUID: [8]u8 = undefined,
+    deviceNodeMask: u32 = undefined,
+    deviceLUIDValid: u32 = undefined,
+};
+const VkPhysicalDeviceProperties2 = extern struct {
+    sType: u32 = 1000059001,
+    pNext: ?*anyopaque,
+    properties: VkPhysicalDeviceProperties = undefined,
+};
+pub const GetProperties2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(.c) void;
+
+pub fn physicalUuid(get: GetProperties2, phys: VkPhysicalDevice) [16]u8 {
+    var id = VkPhysicalDeviceIDProperties{};
+    var props = VkPhysicalDeviceProperties2{ .pNext = &id };
+    get(phys, &props);
+    return id.deviceUUID;
+}
+
 const PfnCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*const VkAllocationCallbacks, *VkInstance) callconv(.c) i32;
 const PfnDestroyInstance = *const fn (VkInstance, ?*const VkAllocationCallbacks) callconv(.c) void;
 const PfnEnumeratePhysicalDevices = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(.c) i32;
@@ -86,6 +109,7 @@ const PfnGetPhysicalDeviceMemoryProperties = *const fn (VkPhysicalDevice, *VkPhy
 const PfnEnumerateDeviceExtensionProperties = *const fn (VkPhysicalDevice, ?[*:0]const u8, *u32, ?[*]VkExtensionProperties) callconv(.c) i32;
 
 pub const DeviceInfo = struct {
+    uuid: [16]u8 = @splat(0),
     name_buf: [256]u8 = @splat(0),
     name_len: usize = 0,
     vendor_id: u32 = 0,
@@ -159,6 +183,7 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
     const vkCreateInstance = lib.lookup(PfnCreateInstance, "vkCreateInstance") orelse return error.SymbolMissing;
     const vkDestroyInstance = lib.lookup(PfnDestroyInstance, "vkDestroyInstance") orelse return error.SymbolMissing;
     const vkEnumPhys = lib.lookup(PfnEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices") orelse return error.SymbolMissing;
+    const get2 = lib.lookup(GetProperties2, "vkGetPhysicalDeviceProperties2") orelse return error.SymbolMissing;
     const vkGetProps = lib.lookup(PfnGetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties") orelse return error.SymbolMissing;
     const vkGetMemProps = lib.lookup(PfnGetPhysicalDeviceMemoryProperties, "vkGetPhysicalDeviceMemoryProperties") orelse return error.SymbolMissing;
     const vkEnumExts = lib.lookup(PfnEnumerateDeviceExtensionProperties, "vkEnumerateDeviceExtensionProperties") orelse return error.SymbolMissing;
@@ -195,6 +220,7 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
         }
 
         var info = DeviceInfo{
+            .uuid = physicalUuid(get2, devs[i]),
             .vendor_id = props.vendorID,
             .device_id = props.deviceID,
             .device_type = props.deviceType,

@@ -1,3 +1,4 @@
+pub const compare = @import("numeric.zig").compare;
 pub const format = struct {
     pub const gguf = @import("format/gguf.zig");
     pub const ggml_asr = @import("format/ggml_asr.zig");
@@ -29,6 +30,7 @@ pub const models = struct {
 };
 
 test {
+    _ = @import("numeric.zig");
     _ = format.gguf;
     _ = format.ggml_asr;
     _ = format.quant;

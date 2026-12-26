@@ -9,6 +9,22 @@ const Builder = spv.Builder;
 const Op = spv.Op;
 const Id = spv.Id;
 
+pub fn validateK(k: u32) !void {
+    if (k == 0 or k % 2 != 0) return error.InvalidK;
+}
+
+fn optionalBias(b: *Builder, enabled: Id, buf: Id, index: Id) Allocator.Error!Id {
+    const slot = try b.localVar(b.t_f32);
+    try b.store(slot.id, try b.constF32(0));
+    const Bias = struct { slot: Id, buf: Id, index: Id };
+    try b.emitIf(enabled, Bias{ .slot = slot.id, .buf = buf, .index = index }, struct {
+        fn load(sb: *Builder, c: Bias) Allocator.Error!void {
+            try sb.store(c.slot, try sb.loadBufF32(c.buf, c.index));
+        }
+    }.load);
+    return b.load(b.t_f32, slot.id);
+}
+
 /// `Y[m, n] = (has_bias != 0 ? B[n] : 0) + sum_{k=0..K-1} X[m, k] * f32(W_f16[n, k])`
 /// Bindings: 0=X(f32), 1=W(u32 packed f16), 2=B(f32), 3=Y(f32).
 /// Push (16B): `{ M: u32, N: u32, K: u32, has_bias: u32 }`. Grid: `(ceil(N/64), M, 1)`.
@@ -35,10 +51,8 @@ pub fn buildLinearF16(gpa: Allocator) Allocator.Error![]u32 {
     try b.emitIf(ok, Ctx{ .x = x_buf, .w = w_buf, .b = b_buf, .y = y_buf, .m = m_idx, .n = n_idx, .n_dim = n_dim, .k_dim = k_dim, .has_bias = has_bias }, struct {
         fn run(sb: *Builder, c: Ctx) Allocator.Error!void {
             const acc = try sb.localVar(sb.t_f32);
-            const zero = try sb.constF32(0.0);
-            const bval = try sb.loadBufF32(c.b, c.n);
             const use_b = try sb.binOp(Op.i_not_equal, sb.t_bool, c.has_bias, sb.c_u32_0);
-            try sb.store(acc.id, try sb.select(sb.t_f32, use_b, bval, zero));
+            try sb.store(acc.id, try optionalBias(sb, use_b, c.b, c.n));
 
             const k_pairs = try sb.binOp(Op.shift_right_logical, sb.t_u32, c.k_dim, sb.c_u32_1);
             const x_base = try sb.binOp(Op.i_mul, sb.t_u32, c.m, c.k_dim);
@@ -197,8 +211,7 @@ pub fn buildGemmF16(gpa: Allocator) Allocator.Error![]u32 {
         const off_c = try b.constU32(@intCast(c * 16));
         const gn = try b.binOp(Op.i_add, b.t_u32, n0, try b.binOp(Op.i_add, b.t_u32, lx, off_c));
         const ok_n = try b.binOp(Op.u_less_than, b.t_bool, gn, n_dim);
-        const safe_n = try b.select(b.t_u32, ok_n, gn, b.c_u32_0);
-        const bias = try b.select(b.t_f32, try b.binOp(Op.logical_and, b.t_bool, use_b, ok_n), try b.loadBufF32(b_buf, safe_n), zero);
+        const bias = try optionalBias(&b, try b.binOp(Op.logical_and, b.t_bool, use_b, ok_n), b_buf, gn);
         inline for (0..4) |r| {
             const off_r = try b.constU32(@intCast(r * 16));
             const gm = try b.binOp(Op.i_add, b.t_u32, m0, try b.binOp(Op.i_add, b.t_u32, ly, off_r));
@@ -293,7 +306,7 @@ pub fn buildConv1dF16(gpa: Allocator) Allocator.Error![]u32 {
             const xv = try sb.load(sb.t_f32, acc.id);
             const x3 = try sb.binOp(Op.f_mul, sb.t_f32, try sb.binOp(Op.f_mul, sb.t_f32, xv, xv), xv);
             const inner = try sb.binOp(Op.f_mul, sb.t_f32, k0, try sb.binOp(Op.f_add, sb.t_f32, xv, try sb.binOp(Op.f_mul, sb.t_f32, k1, x3)));
-            const th = try sb.glsl1(sb.t_f32, .tanh, inner);
+            const th = try @import("elementwise.zig").emitTanh(sb, inner);
             const r = try sb.binOp(Op.f_mul, sb.t_f32, try sb.binOp(Op.f_mul, sb.t_f32, half, xv), try sb.binOp(Op.f_add, sb.t_f32, one, th));
 
             const out_idx = try sb.binOp(Op.i_add, sb.t_u32, try sb.binOp(Op.i_mul, sb.t_u32, c.t, c.c_out), c.oc);

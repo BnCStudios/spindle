@@ -62,6 +62,11 @@ pub const SpecialTokens = struct {
     }
 };
 
+fn positive(value: i32) !usize {
+    if (value <= 0) return error.InvalidDimension;
+    return @intCast(value);
+}
+
 pub const ModelFile = struct {
     gpa: Allocator,
     hparams: HParams,
@@ -76,6 +81,7 @@ pub const ModelFile = struct {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
 
+        const file_size = (try file.stat(io)).size;
         var pos: u64 = 0;
         var magic_buf: [4]u8 = undefined;
         if (try file.readPositionalAll(io, &magic_buf, pos) != 4) return error.Truncated;
@@ -87,14 +93,18 @@ pub const ModelFile = struct {
         pos += 44;
         var hp: HParams = undefined;
         @memcpy(std.mem.asBytes(&hp), &hp_buf);
+        inline for (@typeInfo(HParams).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "ftype")) _ = try positive(@field(hp, field));
+        }
 
         // Mel filterbank: [n_mel:i32, n_fft:i32, filters: f32[n_mel * n_fft]].
         var mel_hdr: [8]u8 = undefined;
         if (try file.readPositionalAll(io, &mel_hdr, pos) != 8) return error.Truncated;
         pos += 8;
-        const mel_n_mel: usize = @intCast(std.mem.readInt(i32, mel_hdr[0..4], .little));
-        const mel_n_fft: usize = @intCast(std.mem.readInt(i32, mel_hdr[4..8], .little));
-        const mel_count = mel_n_mel * mel_n_fft;
+        const mel_n_mel: usize = try positive(std.mem.readInt(i32, mel_hdr[0..4], .little));
+        const mel_n_fft: usize = try positive(std.mem.readInt(i32, mel_hdr[4..8], .little));
+        const mel_count = try std.math.mul(usize, mel_n_mel, mel_n_fft);
+        if (mel_count > (file_size - pos) / 4) return error.Truncated;
         const mel_filters = try gpa.alloc(f32, mel_count);
         errdefer gpa.free(mel_filters);
         const mel_bytes = std.mem.sliceAsBytes(mel_filters);
@@ -105,7 +115,8 @@ pub const ModelFile = struct {
         var nv_buf: [4]u8 = undefined;
         if (try file.readPositionalAll(io, &nv_buf, pos) != 4) return error.Truncated;
         pos += 4;
-        const nv: usize = @intCast(std.mem.readInt(i32, &nv_buf, .little));
+        const nv: usize = try positive(std.mem.readInt(i32, &nv_buf, .little));
+        if (nv > (file_size - pos) / 4) return error.Truncated;
         const vocab = try gpa.alloc([]u8, nv);
         var vocab_loaded: usize = 0;
         errdefer {
@@ -117,6 +128,7 @@ pub const ModelFile = struct {
             if (try file.readPositionalAll(io, &lb, pos) != 4) return error.Truncated;
             pos += 4;
             const len: usize = std.mem.readInt(u32, &lb, .little);
+            if (len > file_size - pos) return error.Truncated;
             const s = try gpa.alloc(u8, len);
             errdefer gpa.free(s);
             if (len > 0 and try file.readPositionalAll(io, s, pos) != len) return error.Truncated;
@@ -132,13 +144,12 @@ pub const ModelFile = struct {
             tensors.deinit(gpa);
         }
 
-        const file_size = (try file.stat(io)).size;
-        while (pos + 12 <= file_size) {
+        while (pos < file_size) {
             var th: [12]u8 = undefined;
-            if (try file.readPositionalAll(io, &th, pos) != 12) break;
+            if (try file.readPositionalAll(io, &th, pos) != 12) return error.Truncated;
             pos += 12;
-            const n_dims: usize = @intCast(std.mem.readInt(i32, th[0..4], .little));
-            const name_len: usize = @intCast(std.mem.readInt(i32, th[4..8], .little));
+            const n_dims: usize = try positive(std.mem.readInt(i32, th[0..4], .little));
+            const name_len: usize = try positive(std.mem.readInt(i32, th[4..8], .little));
             const ttype: i32 = std.mem.readInt(i32, th[8..12], .little);
             if (n_dims == 0 or n_dims > 4 or name_len > 256) return error.InvalidTensor;
 
@@ -148,9 +159,9 @@ pub const ModelFile = struct {
             pos += n_dims * 4;
             var elems: u64 = 1;
             for (0..n_dims) |d| {
-                const dim: usize = @intCast(std.mem.readInt(i32, dbuf[d * 4 ..][0..4], .little));
+                const dim: usize = try positive(std.mem.readInt(i32, dbuf[d * 4 ..][0..4], .little));
                 dims[d] = dim;
-                elems *= dim;
+                elems = try std.math.mul(u64, elems, dim);
             }
 
             const name = try gpa.alloc(u8, name_len);
@@ -163,7 +174,9 @@ pub const ModelFile = struct {
                 1 => 2,
                 else => return error.UnsupportedTensorType,
             };
-            const byte_size = elems * elem_bytes;
+            const byte_size = try std.math.mul(u64, elems, elem_bytes);
+            if (byte_size > file_size - pos) return error.Truncated;
+            if (tensors.contains(name)) return error.InvalidTensor;
             const info: TensorInfo = .{
                 .name = name,
                 .ftype = ttype,
@@ -176,6 +189,7 @@ pub const ModelFile = struct {
             pos += byte_size;
         }
 
+        if (tensors.count() == 0) return error.Truncated;
         return .{
             .model = .{
                 .gpa = gpa,
