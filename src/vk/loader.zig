@@ -37,7 +37,7 @@ pub const VkInstanceCreateInfo = extern struct {
 };
 
 pub const VkPhysicalDeviceLimits = extern struct {
-    raw: [504]u8,
+    raw: [63]u64,
 };
 
 pub const VkPhysicalDeviceSparseProperties = extern struct {
@@ -229,4 +229,10 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
 test "Vulkan struct ABI sizes match 64-bit spec" {
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(VkInstance));
     try std.testing.expectEqual(@as(usize, 260), @sizeOf(VkExtensionProperties));
+    try std.testing.expectEqual(@as(usize, 504), @sizeOf(VkPhysicalDeviceLimits));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(VkPhysicalDeviceLimits));
+    try std.testing.expectEqual(@as(usize, 296), @offsetOf(VkPhysicalDeviceProperties, "limits"));
+    try std.testing.expectEqual(@as(usize, 800), @offsetOf(VkPhysicalDeviceProperties, "sparseProperties"));
+    try std.testing.expectEqual(@as(usize, 824), @sizeOf(VkPhysicalDeviceProperties));
+    try std.testing.expectEqual(@as(usize, 520), @sizeOf(VkPhysicalDeviceMemoryProperties));
 }
