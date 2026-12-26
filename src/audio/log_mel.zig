@@ -1,6 +1,6 @@
-//! Pure-Zig Whisper 128-bin log-Mel spectrogram extractor.
+//! Pure-Zig 128-bin log-Mel spectrogram extractor.
 //!
-//! Matches OpenAI Whisper / `whisper.cpp` preprocessing exactly:
+//! Audio preprocessing for the encoder
 //!  - 16 kHz mono PCM padded/truncated to 30 s (480,000 samples)
 //!  - `N_FFT = 400`, `HOP = 160`, reflect-padded by `N_FFT / 2 = 200` on each side → 3,000 frames
 //!  - Periodic Hann window: `0.5 * (1 - cos(2*pi*i / N_FFT))`
@@ -17,7 +17,7 @@ pub const HOP: usize = 160;
 pub const CHUNK_SAMPLES: usize = 30 * SAMPLE_RATE; // 480,000
 pub const N_FRAMES: usize = 3000;
 
-/// Computes `[n_mel, N_FRAMES]` row-major log-Mel spectrogram matching Whisper exactly.
+/// Computes `[n_mel, N_FRAMES]` row-major log-Mel spectrogram.
 pub fn compute(gpa: Allocator, pcm: []const f32, mel_filters: []const f32, n_mel: usize) Allocator.Error![]f32 {
     const out = try gpa.alloc(f32, n_mel * N_FRAMES);
     errdefer gpa.free(out);

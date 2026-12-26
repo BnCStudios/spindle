@@ -1,13 +1,15 @@
-//! End-to-end pure-Zig Qwen3.5 2B hybrid Gated DeltaNet + GQA GPU engine on Vulkan Compute.
-//!
-//! Runs `openwhispr-text-edit-2b-v1-Q4_K_M.gguf` directly on the GPU with zero C/C++, zero `llama.cpp`,
-//! and zero external SDKs.
+//! Hybrid Gated DeltaNet and GQA inference on Vulkan Compute.
 const std = @import("std");
-const gguf = @import("../gguf.zig");
-const quant = @import("../quant.zig");
+const gguf = @import("../format/gguf.zig");
+const spec = @import("spec.zig");
+const quant = @import("../format/quant.zig");
 const rt = @import("../vk/runtime.zig");
-const kernels = @import("kernels.zig");
-const tokenizer = @import("tokenizer.zig");
+const kquant = @import("../kernels/kquant.zig");
+const norm = @import("../kernels/norm.zig");
+const elementwise = @import("../kernels/elementwise.zig");
+const attention = @import("../kernels/attention.zig");
+const deltanet = @import("../kernels/deltanet.zig");
+const tokenizer = @import("../text/bpe.zig");
 const Allocator = std.mem.Allocator;
 
 const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
@@ -104,12 +106,96 @@ const Layer = struct {
     }
 };
 
+const Pipelines = struct {
+    matvec_q4k: rt.Pipeline,
+    matvec_q6k: rt.Pipeline,
+    rmsnorm: rt.Pipeline,
+    rmsnorm_gated_silu: rt.Pipeline,
+    swiglu_mul: rt.Pipeline,
+    add_inplace: rt.Pipeline,
+    ssm_conv1d_silu: rt.Pipeline,
+    deltanet_step: rt.Pipeline,
+    split_q_gate: rt.Pipeline,
+    rope_partial: rt.Pipeline,
+    copy_kv: rt.Pipeline,
+    gqa_attn_gated: rt.Pipeline,
+
+    pub fn init(gpa: Allocator, ctx: *rt.Context) !Pipelines {
+        const s_q4 = try kquant.buildMatvecQ4K(gpa);
+        defer gpa.free(s_q4);
+        const s_q6 = try kquant.buildMatvecQ6K(gpa);
+        defer gpa.free(s_q6);
+        const s_rms = try norm.buildRmsNorm(gpa);
+        defer gpa.free(s_rms);
+        const s_rmsg = try norm.buildRmsNormGatedSilu(gpa);
+        defer gpa.free(s_rmsg);
+        const s_swi = try elementwise.buildSwiGluMul(gpa);
+        defer gpa.free(s_swi);
+        const s_add = try elementwise.buildAddInplaceHybrid(gpa);
+        defer gpa.free(s_add);
+        const s_conv = try deltanet.buildSsmConv1dSilu(gpa);
+        defer gpa.free(s_conv);
+        const s_dn = try deltanet.buildDeltaNetStep(gpa);
+        defer gpa.free(s_dn);
+        const s_sqg = try attention.buildSplitQGate(gpa);
+        defer gpa.free(s_sqg);
+        const s_rope = try attention.buildRopePartial(gpa);
+        defer gpa.free(s_rope);
+        const s_cp = try elementwise.buildCopyKvHybrid(gpa);
+        defer gpa.free(s_cp);
+        const s_gqa = try attention.buildGqaAttnGated(gpa);
+        defer gpa.free(s_gqa);
+
+        var p: Pipelines = undefined;
+        p.matvec_q4k = try ctx.createPipeline(s_q4, 3, 12);
+        errdefer p.matvec_q4k.deinit(ctx);
+        p.matvec_q6k = try ctx.createPipeline(s_q6, 3, 12);
+        errdefer p.matvec_q6k.deinit(ctx);
+        p.rmsnorm = try ctx.createPipeline(s_rms, 3, 12);
+        errdefer p.rmsnorm.deinit(ctx);
+        p.rmsnorm_gated_silu = try ctx.createPipeline(s_rmsg, 4, 12);
+        errdefer p.rmsnorm_gated_silu.deinit(ctx);
+        p.swiglu_mul = try ctx.createPipeline(s_swi, 3, 4);
+        errdefer p.swiglu_mul.deinit(ctx);
+        p.add_inplace = try ctx.createPipeline(s_add, 2, 4);
+        errdefer p.add_inplace.deinit(ctx);
+        p.ssm_conv1d_silu = try ctx.createPipeline(s_conv, 4, 4);
+        errdefer p.ssm_conv1d_silu.deinit(ctx);
+        p.deltanet_step = try ctx.createPipeline(s_dn, 7, 12);
+        errdefer p.deltanet_step.deinit(ctx);
+        p.split_q_gate = try ctx.createPipeline(s_sqg, 3, 8);
+        errdefer p.split_q_gate.deinit(ctx);
+        p.rope_partial = try ctx.createPipeline(s_rope, 1, 20);
+        errdefer p.rope_partial.deinit(ctx);
+        p.copy_kv = try ctx.createPipeline(s_cp, 2, 8);
+        errdefer p.copy_kv.deinit(ctx);
+        p.gqa_attn_gated = try ctx.createPipeline(s_gqa, 5, 24);
+        return p;
+    }
+
+    pub fn deinit(self: *Pipelines, ctx: *rt.Context) void {
+        self.matvec_q4k.deinit(ctx);
+        self.matvec_q6k.deinit(ctx);
+        self.rmsnorm.deinit(ctx);
+        self.rmsnorm_gated_silu.deinit(ctx);
+        self.swiglu_mul.deinit(ctx);
+        self.add_inplace.deinit(ctx);
+        self.ssm_conv1d_silu.deinit(ctx);
+        self.deltanet_step.deinit(ctx);
+        self.split_q_gate.deinit(ctx);
+        self.rope_partial.deinit(ctx);
+        self.copy_kv.deinit(ctx);
+        self.gqa_attn_gated.deinit(ctx);
+        self.* = undefined;
+    }
+};
+
 pub const Model = struct {
     gpa: Allocator,
     io: std.Io,
     file: std.Io.File,
     ctx: rt.Context,
-    pipes: kernels.Pipelines,
+    pipes: Pipelines,
     tok: tokenizer.Tokenizer,
 
     // Hyperparameters.
@@ -179,26 +265,14 @@ pub const Model = struct {
         var tok = try tokenizer.Tokenizer.loadFromGgufBytes(gpa, hdr_bytes);
         errdefer tok.deinit();
 
-        const n_layer: usize = @intCast(header.getU64("qwen35.block_count") orelse return error.MissingMetadata);
-        const n_embd: u32 = @intCast(header.getU64("qwen35.embedding_length") orelse return error.MissingMetadata);
-        const n_ff: u32 = @intCast(header.getU64("qwen35.feed_forward_length") orelse return error.MissingMetadata);
-        const n_head: u32 = @intCast(header.getU64("qwen35.attention.head_count") orelse return error.MissingMetadata);
-        const n_kv_head: u32 = @intCast(header.getU64("qwen35.attention.head_count_kv") orelse return error.MissingMetadata);
-        const head_dim: u32 = @intCast(header.getU64("qwen35.attention.key_length") orelse 256);
-        const rotary_dim: u32 = @intCast(header.getU64("qwen35.rope.dimension_count") orelse 64);
-        const rope_freq_base: f32 = @floatCast(header.getF64("qwen35.rope.freq_base") orelse 10_000_000.0);
-        const rms_eps: f32 = @floatCast(header.getF64("qwen35.attention.layer_norm_rms_epsilon") orelse 1.0e-6);
-        const full_interval: usize = @intCast(header.getU64("qwen35.full_attention_interval") orelse 4);
-        const ssm_heads: u32 = @intCast(header.getU64("qwen35.ssm.group_count") orelse 16);
-        const ssm_hd: u32 = @intCast(header.getU64("qwen35.ssm.state_size") orelse 128);
-        const ssm_inner: u32 = @intCast(header.getU64("qwen35.ssm.inner_size") orelse (ssm_heads * ssm_hd));
-        const ssm_qkv: u32 = ssm_inner * 3;
+        const params = try spec.DeltaNetGqaSpec.fromHeader(header);
+        const ssm_qkv: u32 = params.ssm_inner * 3;
         const n_vocab: u32 = @intCast(tok.vocab.len);
 
         var ctx = try rt.Context.init(gpa, device_index);
         errdefer ctx.deinit();
 
-        var pipes = try kernels.Pipelines.init(gpa, &ctx);
+        var pipes = try Pipelines.init(gpa, &ctx);
         errdefer pipes.deinit(&ctx);
 
         const uploadRaw = struct {
@@ -232,18 +306,18 @@ pub const Model = struct {
         const tok_ti = findTensor(header, "token_embd.weight") orelse return error.MissingTensor;
         const tok_emb = try uploadRaw.quantMat(gpa, io, file, header, &ctx, "token_embd.weight");
         const tok_emb_file_offset = header.data_offset + tok_ti.offset;
-        const tok_emb_row_bytes: usize = (@as(usize, n_embd) / 256) * @sizeOf(quant.Q6_KBlock);
+        const tok_emb_row_bytes: usize = (@as(usize, params.n_embd) / 256) * @sizeOf(quant.Q6_KBlock);
         const output_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, "output_norm.weight");
 
-        const ssm_state_bytes: usize = @as(usize, ssm_heads) * ssm_hd * ssm_hd * 4;
+        const ssm_state_bytes: usize = @as(usize, params.ssm_heads) * params.ssm_hd * params.ssm_hd * 4;
         const conv_state_bytes: usize = 3 * @as(usize, ssm_qkv) * 4;
-        const kv_cache_bytes: usize = MAX_CTX * @as(usize, n_kv_head) * head_dim * 4;
+        const kv_cache_bytes: usize = MAX_CTX * @as(usize, params.n_kv_head) * params.head_dim * 4;
 
         var name_buf: [128]u8 = undefined;
-        const layers = try gpa.alloc(Layer, n_layer);
+        const layers = try gpa.alloc(Layer, params.n_layer);
         errdefer gpa.free(layers);
         for (layers, 0..) |*l, i| {
-            const is_full = ((i + 1) % full_interval) == 0;
+            const is_full = ((i + 1) % params.full_interval) == 0;
             l.* = .{
                 .is_full_attn = is_full,
                 .attn_norm = try uploadRaw.f32Buf(gpa, io, file, header, &ctx, try std.fmt.bufPrint(&name_buf, "blk.{d}.attn_norm.weight", .{i})),
@@ -277,31 +351,31 @@ pub const Model = struct {
         }
 
         // Allocate all scratch buffers BEFORE returning `.ctx = ctx` by value.
-        const x_buf = try ctx.createBuffer(@as(u64, n_embd) * 4, false);
-        const n_buf = try ctx.createBuffer(@as(u64, n_embd) * 4, false);
-        const proj_buf = try ctx.createBuffer(@as(u64, n_embd) * 4, false);
+        const x_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
+        const n_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
+        const proj_buf = try ctx.createBuffer(@as(u64, params.n_embd) * 4, false);
         const qkv_buf = try ctx.createBuffer(@as(u64, ssm_qkv) * 4, false);
         const qkv_conv = try ctx.createBuffer(@as(u64, ssm_qkv) * 4, false);
-        const gate_buf = try ctx.createBuffer(@as(u64, ssm_inner) * 4, false);
-        const alpha_buf = try ctx.createBuffer(@as(u64, ssm_heads) * 4, false);
-        const beta_buf = try ctx.createBuffer(@as(u64, ssm_heads) * 4, false);
-        const ssm_y = try ctx.createBuffer(@as(u64, ssm_inner) * 4, false);
-        const ssm_yg = try ctx.createBuffer(@as(u64, ssm_inner) * 4, false);
-        const q_full = try ctx.createBuffer(@as(u64, n_head) * head_dim * 2 * 4, false);
-        const q_buf = try ctx.createBuffer(@as(u64, n_head) * head_dim * 4, false);
-        const qg_buf = try ctx.createBuffer(@as(u64, n_head) * head_dim * 4, false);
-        const k_buf = try ctx.createBuffer(@as(u64, n_kv_head) * head_dim * 4, false);
-        const v_buf = try ctx.createBuffer(@as(u64, n_kv_head) * head_dim * 4, false);
-        const attn_out = try ctx.createBuffer(@as(u64, n_head) * head_dim * 4, false);
-        const ff_gate = try ctx.createBuffer(@as(u64, n_ff) * 4, false);
-        const ff_up = try ctx.createBuffer(@as(u64, n_ff) * 4, false);
-        const ff_mid = try ctx.createBuffer(@as(u64, n_ff) * 4, false);
+        const gate_buf = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
+        const alpha_buf = try ctx.createBuffer(@as(u64, params.ssm_heads) * 4, false);
+        const beta_buf = try ctx.createBuffer(@as(u64, params.ssm_heads) * 4, false);
+        const ssm_y = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
+        const ssm_yg = try ctx.createBuffer(@as(u64, params.ssm_inner) * 4, false);
+        const q_full = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 2 * 4, false);
+        const q_buf = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
+        const qg_buf = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
+        const k_buf = try ctx.createBuffer(@as(u64, params.n_kv_head) * params.head_dim * 4, false);
+        const v_buf = try ctx.createBuffer(@as(u64, params.n_kv_head) * params.head_dim * 4, false);
+        const attn_out = try ctx.createBuffer(@as(u64, params.n_head) * params.head_dim * 4, false);
+        const ff_gate = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
+        const ff_up = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
+        const ff_mid = try ctx.createBuffer(@as(u64, params.n_ff) * 4, false);
         const logits = try ctx.createBuffer(@as(u64, n_vocab) * 4, true);
 
         const zero_state_host = try gpa.alloc(u8, @max(ssm_state_bytes, conv_state_bytes));
         @memset(zero_state_host, 0);
         const emb_row_raw = try gpa.alloc(u8, tok_emb_row_bytes);
-        const emb_row_f32 = try gpa.alloc(f32, n_embd);
+        const emb_row_f32 = try gpa.alloc(f32, params.n_embd);
         const logits_host = try gpa.alloc(f32, n_vocab);
 
         return .{
@@ -311,19 +385,19 @@ pub const Model = struct {
             .ctx = ctx,
             .pipes = pipes,
             .tok = tok,
-            .n_layer = n_layer,
-            .n_embd = n_embd,
-            .n_ff = n_ff,
+            .n_layer = params.n_layer,
+            .n_embd = params.n_embd,
+            .n_ff = params.n_ff,
             .n_vocab = n_vocab,
-            .n_head = n_head,
-            .n_kv_head = n_kv_head,
-            .head_dim = head_dim,
-            .rotary_dim = rotary_dim,
-            .rope_freq_base = rope_freq_base,
-            .rms_eps = rms_eps,
-            .ssm_heads = ssm_heads,
-            .ssm_hd = ssm_hd,
-            .ssm_inner = ssm_inner,
+            .n_head = params.n_head,
+            .n_kv_head = params.n_kv_head,
+            .head_dim = params.head_dim,
+            .rotary_dim = params.rotary_dim,
+            .rope_freq_base = params.rope_freq_base,
+            .rms_eps = params.rms_eps,
+            .ssm_heads = params.ssm_heads,
+            .ssm_hd = params.ssm_hd,
+            .ssm_inner = params.ssm_inner,
             .ssm_qkv = ssm_qkv,
             .tok_emb = tok_emb,
             .tok_emb_file_offset = tok_emb_file_offset,
@@ -408,7 +482,7 @@ pub const Model = struct {
 
     fn dispatchMatvec(self: *Model, x: *const rt.Buffer, w: *const QuantMat, y: *const rt.Buffer, n: u32, k: u32) !void {
         const Pc = extern struct { n: u32, k: u32, grid_x_stride: u32 };
-        const stride = kernels.DEFAULT_GRID_X_STRIDE;
+        const stride = kquant.DEFAULT_GRID_X_STRIDE;
         const pc: Pc = .{ .n = n, .k = k, .grid_x_stride = stride };
         const gx = @min(n, stride);
         const gy = (n + stride - 1) / stride;
@@ -472,8 +546,8 @@ pub const Model = struct {
 
                 const rq: RopePc = .{ .n_head = self.n_head, .hd = self.head_dim, .rotary_dim = self.rotary_dim, .pos = pos, .freq_base = self.rope_freq_base };
                 const rk: RopePc = .{ .n_head = self.n_kv_head, .hd = self.head_dim, .rotary_dim = self.rotary_dim, .pos = pos, .freq_base = self.rope_freq_base };
-                try self.ctx.dispatch(&self.pipes.rope_neox_partial, &.{&self.q_buf}, std.mem.asBytes(&rq), self.n_head, 1, 1);
-                try self.ctx.dispatch(&self.pipes.rope_neox_partial, &.{&self.k_buf}, std.mem.asBytes(&rk), self.n_kv_head, 1, 1);
+                try self.ctx.dispatch(&self.pipes.rope_partial, &.{&self.q_buf}, std.mem.asBytes(&rq), self.n_head, 1, 1);
+                try self.ctx.dispatch(&self.pipes.rope_partial, &.{&self.k_buf}, std.mem.asBytes(&rk), self.n_kv_head, 1, 1);
 
                 const cpc: CopyPc = .{ .d = kv_dim, .pos = pos };
                 try self.ctx.dispatch(&self.pipes.copy_kv, &.{ &self.k_buf, &l.k_cache }, std.mem.asBytes(&cpc), (kv_dim + 63) / 64, 1, 1);

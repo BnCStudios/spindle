@@ -787,6 +787,22 @@ pub const Builder = struct {
     }
 };
 
+pub fn emitReduce64(sb: *Builder, wg: Id, tid: Id) Allocator.Error!void {
+    inline for ([_]u32{ 32, 16, 8, 4, 2, 1 }) |stride| {
+        const s_c = try sb.constU32(stride);
+        const active = try sb.binOp(Op.u_less_than, sb.t_bool, tid, s_c);
+        const RCtx = struct { wg: Id, tid: Id, s: Id };
+        try sb.emitIf(active, RCtx{ .wg = wg, .tid = tid, .s = s_c }, struct {
+            fn addPair(sb2: *Builder, rc: RCtx) Allocator.Error!void {
+                const a = try sb2.loadWgF32(rc.wg, rc.tid);
+                const b_val = try sb2.loadWgF32(rc.wg, try sb2.binOp(Op.i_add, sb2.t_u32, rc.tid, rc.s));
+                try sb2.storeWgF32(rc.wg, rc.tid, try sb2.binOp(Op.f_add, sb2.t_f32, a, b_val));
+            }
+        }.addPair);
+        try sb.workgroupBarrier();
+    }
+}
+
 test "spv builder emits valid SPIR-V 1.5 header and vec_scale shader" {
     const gpa = std.testing.allocator;
     var b = try Builder.init(gpa);

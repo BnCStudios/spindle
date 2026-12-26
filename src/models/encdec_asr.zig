@@ -1,11 +1,12 @@
-//! End-to-end pure-Zig Whisper FP16 GPU engine on Vulkan Compute.
-//!
-//! Runs `ggml-large-v3-turbo.bin` directly on the GPU with zero C/C++, zero `whisper.cpp`, and zero external SDKs.
+//! FP16 encoder-decoder speech recognition on Vulkan Compute.
 const std = @import("std");
 const rt = @import("../vk/runtime.zig");
-const ggml = @import("ggml.zig");
-const mel = @import("mel.zig");
-const kernels = @import("kernels.zig");
+const ggml = @import("../format/ggml_asr.zig");
+const mel = @import("../audio/log_mel.zig");
+const dense_f16 = @import("../kernels/dense_f16.zig");
+const norm = @import("../kernels/norm.zig");
+const elementwise = @import("../kernels/elementwise.zig");
+const attention = @import("../kernels/attention.zig");
 const Allocator = std.mem.Allocator;
 
 pub const TranscribeOptions = struct {
@@ -114,10 +115,76 @@ const DecLayer = struct {
     }
 };
 
+const Pipelines = struct {
+    linear_f16: rt.Pipeline,
+    gemm_f16: rt.Pipeline,
+    layernorm: rt.Pipeline,
+    add_inplace: rt.Pipeline,
+    gelu_inplace: rt.Pipeline,
+    conv1d_f16: rt.Pipeline,
+    attention: rt.Pipeline,
+    embed_pos_f16: rt.Pipeline,
+    copy_kv: rt.Pipeline,
+
+    pub fn init(gpa: Allocator, ctx: *rt.Context) !Pipelines {
+        const s_lin = try dense_f16.buildLinearF16(gpa);
+        defer gpa.free(s_lin);
+        const s_gemm = try dense_f16.buildGemmF16(gpa);
+        defer gpa.free(s_gemm);
+        const s_ln = try norm.buildLayerNorm(gpa);
+        defer gpa.free(s_ln);
+        const s_add = try elementwise.buildAddInplace(gpa);
+        defer gpa.free(s_add);
+        const s_gelu = try elementwise.buildGeluInplace(gpa);
+        defer gpa.free(s_gelu);
+        const s_conv = try dense_f16.buildConv1dF16(gpa);
+        defer gpa.free(s_conv);
+        const s_attn = try attention.buildAttention(gpa);
+        defer gpa.free(s_attn);
+        const s_emb = try dense_f16.buildEmbedPosF16(gpa);
+        defer gpa.free(s_emb);
+        const s_cp = try elementwise.buildCopyKv(gpa);
+        defer gpa.free(s_cp);
+
+        var p: Pipelines = undefined;
+        p.linear_f16 = try ctx.createPipeline(s_lin, 4, 16);
+        errdefer p.linear_f16.deinit(ctx);
+        p.gemm_f16 = try ctx.createPipeline(s_gemm, 4, 16);
+        errdefer p.gemm_f16.deinit(ctx);
+        p.layernorm = try ctx.createPipeline(s_ln, 4, 12);
+        errdefer p.layernorm.deinit(ctx);
+        p.add_inplace = try ctx.createPipeline(s_add, 2, 4);
+        errdefer p.add_inplace.deinit(ctx);
+        p.gelu_inplace = try ctx.createPipeline(s_gelu, 1, 4);
+        errdefer p.gelu_inplace.deinit(ctx);
+        p.conv1d_f16 = try ctx.createPipeline(s_conv, 4, 24);
+        errdefer p.conv1d_f16.deinit(ctx);
+        p.attention = try ctx.createPipeline(s_attn, 4, 24);
+        errdefer p.attention.deinit(ctx);
+        p.embed_pos_f16 = try ctx.createPipeline(s_emb, 3, 12);
+        errdefer p.embed_pos_f16.deinit(ctx);
+        p.copy_kv = try ctx.createPipeline(s_cp, 2, 8);
+        return p;
+    }
+
+    pub fn deinit(self: *Pipelines, ctx: *rt.Context) void {
+        self.linear_f16.deinit(ctx);
+        self.gemm_f16.deinit(ctx);
+        self.layernorm.deinit(ctx);
+        self.add_inplace.deinit(ctx);
+        self.gelu_inplace.deinit(ctx);
+        self.conv1d_f16.deinit(ctx);
+        self.attention.deinit(ctx);
+        self.embed_pos_f16.deinit(ctx);
+        self.copy_kv.deinit(ctx);
+        self.* = undefined;
+    }
+};
+
 pub const Model = struct {
     gpa: Allocator,
     ctx: rt.Context,
-    pipes: kernels.Pipelines,
+    pipes: Pipelines,
     file_meta: ggml.ModelFile,
 
     // Encoder weights.
@@ -164,7 +231,7 @@ pub const Model = struct {
         var ctx = try rt.Context.init(gpa, device_index);
         errdefer ctx.deinit();
 
-        var pipes = try kernels.Pipelines.init(gpa, &ctx);
+        var pipes = try Pipelines.init(gpa, &ctx);
         errdefer pipes.deinit(&ctx);
 
         const opened = try ggml.ModelFile.open(gpa, io, path);
