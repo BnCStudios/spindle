@@ -3,16 +3,19 @@ const gguf = @import("../format/gguf.zig");
 
 // Wire names are also used by the CLI when displaying recognized metadata.
 const dense_swa_key = "muse-glimmer";
+const deltanet_gqa_key = "qwen35";
 const deltanet_moe_key = "qwen4exp";
 
 pub const Arch = enum {
     dense_swa,
+    deltanet_gqa,
     deltanet_moe,
     unknown,
 
     pub fn name(self: Arch) []const u8 {
         return switch (self) {
             .dense_swa => dense_swa_key,
+            .deltanet_gqa => deltanet_gqa_key,
             .deltanet_moe => deltanet_moe_key,
             .unknown => "unknown",
         };
@@ -150,22 +153,22 @@ pub const DeltaNetGqaSpec = struct {
     ssm_inner: u32,
 
     pub fn fromHeader(header: *const gguf.Header) !DeltaNetGqaSpec {
-        const ssm_heads: u32 = @intCast(header.getU64("qwen35.ssm.group_count") orelse 16);
-        const ssm_hd: u32 = @intCast(header.getU64("qwen35.ssm.state_size") orelse 128);
+        const ssm_heads: u32 = @intCast(header.getU64(deltanet_gqa_key ++ ".ssm.group_count") orelse 16);
+        const ssm_hd: u32 = @intCast(header.getU64(deltanet_gqa_key ++ ".ssm.state_size") orelse 128);
         return .{
-            .n_layer = @intCast(header.getU64("qwen35.block_count") orelse return error.MissingMetadata),
-            .n_embd = @intCast(header.getU64("qwen35.embedding_length") orelse return error.MissingMetadata),
-            .n_ff = @intCast(header.getU64("qwen35.feed_forward_length") orelse return error.MissingMetadata),
-            .n_head = @intCast(header.getU64("qwen35.attention.head_count") orelse return error.MissingMetadata),
-            .n_kv_head = @intCast(header.getU64("qwen35.attention.head_count_kv") orelse return error.MissingMetadata),
-            .head_dim = @intCast(header.getU64("qwen35.attention.key_length") orelse 256),
-            .rotary_dim = @intCast(header.getU64("qwen35.rope.dimension_count") orelse 64),
-            .rope_freq_base = @floatCast(header.getF64("qwen35.rope.freq_base") orelse 10_000_000.0),
-            .rms_eps = @floatCast(header.getF64("qwen35.attention.layer_norm_rms_epsilon") orelse 1.0e-6),
-            .full_interval = @intCast(header.getU64("qwen35.full_attention_interval") orelse 4),
+            .n_layer = @intCast(header.getU64(deltanet_gqa_key ++ ".block_count") orelse return error.MissingMetadata),
+            .n_embd = @intCast(header.getU64(deltanet_gqa_key ++ ".embedding_length") orelse return error.MissingMetadata),
+            .n_ff = @intCast(header.getU64(deltanet_gqa_key ++ ".feed_forward_length") orelse return error.MissingMetadata),
+            .n_head = @intCast(header.getU64(deltanet_gqa_key ++ ".attention.head_count") orelse return error.MissingMetadata),
+            .n_kv_head = @intCast(header.getU64(deltanet_gqa_key ++ ".attention.head_count_kv") orelse return error.MissingMetadata),
+            .head_dim = @intCast(header.getU64(deltanet_gqa_key ++ ".attention.key_length") orelse 256),
+            .rotary_dim = @intCast(header.getU64(deltanet_gqa_key ++ ".rope.dimension_count") orelse 64),
+            .rope_freq_base = @floatCast(header.getF64(deltanet_gqa_key ++ ".rope.freq_base") orelse 10_000_000.0),
+            .rms_eps = @floatCast(header.getF64(deltanet_gqa_key ++ ".attention.layer_norm_rms_epsilon") orelse 1.0e-6),
+            .full_interval = @intCast(header.getU64(deltanet_gqa_key ++ ".full_attention_interval") orelse 4),
             .ssm_heads = ssm_heads,
             .ssm_hd = ssm_hd,
-            .ssm_inner = @intCast(header.getU64("qwen35.ssm.inner_size") orelse (ssm_heads * ssm_hd)),
+            .ssm_inner = @intCast(header.getU64(deltanet_gqa_key ++ ".ssm.inner_size") orelse (ssm_heads * ssm_hd)),
         };
     }
 };
@@ -206,6 +209,7 @@ pub fn planTp2Sharding(h: *const gguf.Header) gguf.ParseError!Tp2ShardPlan {
 pub fn detectArch(h: *const gguf.Header) Arch {
     const a = h.getString("general.architecture") orelse return .unknown;
     if (std.mem.eql(u8, a, dense_swa_key)) return .dense_swa;
+    if (std.mem.eql(u8, a, deltanet_gqa_key)) return .deltanet_gqa;
     if (std.mem.eql(u8, a, deltanet_moe_key)) return .deltanet_moe;
     return .unknown;
 }
@@ -232,4 +236,25 @@ test "Dense SWA 64K FP16 KV budget equals 910 MiB" {
     try std.testing.expectEqual(@as(u64, 832 * 1024 * 1024), kv.global_bytes);
     try std.testing.expectEqual(@as(u64, 78 * 1024 * 1024), kv.swa_bytes);
     try std.testing.expectEqual(@as(u64, 910 * 1024 * 1024), kv.total_bytes);
+}
+
+test "detect hybrid DeltaNet and GQA from GGUF architecture metadata" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 1, .little);
+    const key = "general.architecture";
+    try w.writeInt(u64, key.len, .little);
+    try w.writeAll(key);
+    try w.writeInt(u32, @backingInt(gguf.ValueType.string), .little);
+    const value = "qwen35";
+    try w.writeInt(u64, value.len, .little);
+    try w.writeAll(value);
+
+    const header = try std.testing.allocator.create(gguf.Header);
+    defer std.testing.allocator.destroy(header);
+    try gguf.parseInto(w.buffered(), header);
+    try std.testing.expectEqual(Arch.deltanet_gqa, detectArch(header));
 }

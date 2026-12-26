@@ -2,6 +2,7 @@ const std = @import("std");
 const spindle = @import("spindle");
 const gguf = spindle.format.gguf;
 const model_spec = spindle.models.spec;
+const text_model = spindle.models.deltanet_gqa;
 const vk_loader = spindle.vk.loader;
 const vk_spv = spindle.vk.spv;
 const vk_rt = spindle.vk.runtime;
@@ -449,13 +450,13 @@ pub fn main(init: std.process.Init) !void {
         try out.print("loading {s} ...\n", .{model_path});
         try out.flush();
         const t0 = std.Io.Timestamp.now(io, .awake);
-        var lm = try spindle.models.deltanet_gqa.Model.load(gpa, io, model_path, null);
+        var lm = try text_model.Model.load(gpa, io, model_path, null, chat_config);
         defer lm.deinit();
         const t1 = std.Io.Timestamp.now(io, .awake);
         try out.print("loaded on {s} in {d} ms\n", .{ lm.ctx.deviceName(), t0.durationTo(t1).toMilliseconds() });
         try out.flush();
 
-        const res = try lm.editTranscript(spindle.models.deltanet_gqa.DEFAULT_SYSTEM_PROMPT, raw_text, .{});
+        const res = try editTranscript(&lm, DEFAULT_SYSTEM_PROMPT, raw_text);
         defer gpa.free(res.text);
         const tps: f64 = if (res.decode_ms > 0) @as(f64, @floatFromInt(res.generated_tokens)) * 1000.0 / @as(f64, @floatFromInt(res.decode_ms)) else 0.0;
         try out.print("prompt={d} tok ({d} ms) | gen={d} tok ({d} ms, {d:.1} tok/s)\n", .{
@@ -465,11 +466,54 @@ pub fn main(init: std.process.Init) !void {
             res.decode_ms,
             tps,
         });
-        try out.print("output: {s}\n", .{res.text});
+        try out.print("output: {s}\n", .{std.mem.trim(u8, res.text, " \t\r\n")});
         return;
     }
 
     try out.print("unknown command: {s}\n", .{cmd});
+}
+
+const DEFAULT_SYSTEM_PROMPT =
+    "You are a dictation text editor. Remove filler words (um, uh, like, you know), fix grammar, " ++
+    "punctuation, and capitalization. Preserve exact names, technical terms, and meaning. " ++
+    "Output ONLY the cleaned text with no preamble or explanation.";
+
+// This chat vocabulary reserves the entire suffix beginning with end_of_text.
+const end_of_text = 248044;
+const im_start = 248045;
+const im_end = 248046;
+const think_start = 248068;
+const think_end = 248069;
+const chat_config: spindle.text.bpe.Config = .{
+    .first_special_id = end_of_text,
+    .special_ids = &.{ im_start, im_end, think_start, think_end },
+};
+
+fn editTranscript(model: *text_model.Model, system_prompt: []const u8, raw_text: []const u8) !text_model.GenerateResult {
+    const gpa = model.gpa;
+    var prompt: std.ArrayList(u32) = .empty;
+    defer prompt.deinit(gpa);
+
+    // Only the template appends control IDs. Role names and message bodies are plain text.
+    const tok = &model.tok;
+    try prompt.append(gpa, im_start);
+    try tok.encodeInto(gpa, "system\n", &prompt);
+    try tok.encodeInto(gpa, system_prompt, &prompt);
+    try prompt.append(gpa, im_end);
+    try tok.encodeInto(gpa, "\n", &prompt);
+    try prompt.append(gpa, im_start);
+    try tok.encodeInto(gpa, "user\n", &prompt);
+    try tok.encodeInto(gpa, raw_text, &prompt);
+    try prompt.append(gpa, im_end);
+    try tok.encodeInto(gpa, "\n", &prompt);
+    try prompt.append(gpa, im_start);
+    try tok.encodeInto(gpa, "assistant\n", &prompt);
+    try prompt.append(gpa, think_start);
+    try tok.encodeInto(gpa, "\n\n", &prompt);
+    try prompt.append(gpa, think_end);
+    try tok.encodeInto(gpa, "\n\n", &prompt);
+
+    return model.generate(prompt.items, .{ .stop_token_ids = &.{ im_end, end_of_text } });
 }
 
 fn loadWavPcm16Mono16k(gpa: std.mem.Allocator, data: []const u8) ![]f32 {

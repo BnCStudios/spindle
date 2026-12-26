@@ -2,19 +2,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const SPECIAL_ENDOFTEXT: u32 = 248044;
-pub const SPECIAL_IM_START: u32 = 248045;
-pub const SPECIAL_IM_END: u32 = 248046;
-pub const SPECIAL_THINK_START: u32 = 248068;
-pub const SPECIAL_THINK_END: u32 = 248069;
-
-const SpecialEntry = struct { text: []const u8, id: u32 };
-const SPECIALS = [_]SpecialEntry{
-    .{ .text = "<|im_start|>", .id = SPECIAL_IM_START },
-    .{ .text = "<|im_end|>", .id = SPECIAL_IM_END },
-    .{ .text = "<think>", .id = SPECIAL_THINK_START },
-    .{ .text = "</think>", .id = SPECIAL_THINK_END },
-    .{ .text = "<|endoftext|>", .id = SPECIAL_ENDOFTEXT },
+/// Reserved IDs supplied by the adapter in addition to controls declared in GGUF.
+pub const Config = struct {
+    first_special_id: u32 = std.math.maxInt(u32),
+    special_ids: []const u32 = &.{},
 };
 
 /// Exact bytes-to-unicode mapping (maps all 256 byte values bijectively to printable Unicode codepoints).
@@ -48,14 +39,14 @@ const TABLES = buildByteTables();
 pub const Tokenizer = struct {
     gpa: Allocator,
     vocab: [][]u8,
-    tok_to_id: std.StringHashMapUnmanaged(u32) = .empty,
+    text_to_id: std.StringHashMapUnmanaged(u32) = .empty,
     merges: std.StringHashMapUnmanaged(u32) = .empty,
     merge_keys: [][]u8,
-    eos_token_id: u32 = SPECIAL_IM_END,
-    eot_token_id: u32 = SPECIAL_ENDOFTEXT,
+    special: []bool,
+    eos_token_id: ?u32,
 
     /// Stream-parses `tokenizer.ggml.tokens` and `tokenizer.ggml.merges` directly from raw GGUF header bytes.
-    pub fn loadFromGgufBytes(gpa: Allocator, header_bytes: []const u8) !Tokenizer {
+    pub fn loadFromGgufBytes(gpa: Allocator, header_bytes: []const u8, config: Config) !Tokenizer {
         if (header_bytes.len < 24 or !std.mem.eql(u8, header_bytes[0..4], "GGUF")) return error.InvalidGguf;
         var pos: usize = 8;
         const _nt = readU64(header_bytes, &pos) catch return error.Truncated;
@@ -72,7 +63,10 @@ pub const Tokenizer = struct {
             for (ms) |s| gpa.free(s);
             gpa.free(ms);
         };
-        var eos_id: u32 = SPECIAL_IM_END;
+        var eos_id: ?u32 = null;
+        var declared_ids: std.ArrayList(u32) = .empty;
+        defer declared_ids.deinit(gpa);
+        var token_types: ?[]const u8 = null;
 
         for (0..@intCast(nkv)) |_| {
             const key = readStrSlice(header_bytes, &pos) catch return error.Truncated;
@@ -110,8 +104,19 @@ pub const Tokenizer = struct {
                     filled += 1;
                 }
                 merge_keys = arr;
-            } else if (std.mem.eql(u8, key, "tokenizer.ggml.eos_token_id") and (vtype == 4 or vtype == 5)) {
-                eos_id = readU32(header_bytes, &pos) catch return error.Truncated;
+            } else if ((vtype == 4 or vtype == 5) and std.mem.startsWith(u8, key, "tokenizer.ggml.") and std.mem.endsWith(u8, key, "_token_id")) {
+                const id = try readU32(header_bytes, &pos);
+                try declared_ids.append(gpa, id);
+                if (std.mem.eql(u8, key, "tokenizer.ggml.eos_token_id")) eos_id = id;
+            } else if (std.mem.eql(u8, key, "tokenizer.ggml.token_type")) {
+                if (vtype != 9 or token_types != null) return error.InvalidTokenizer;
+                const et = try readU32(header_bytes, &pos);
+                if (et != 4 and et != 5) return error.InvalidTokenizer;
+                const count = try readU64(header_bytes, &pos);
+                if (count > (header_bytes.len - pos) / 4) return error.Truncated;
+                const end = pos + @as(usize, @intCast(count)) * 4;
+                token_types = header_bytes[pos..end];
+                pos = end;
             } else {
                 skipVal(header_bytes, &pos, vtype) catch return error.Truncated;
             }
@@ -120,11 +125,33 @@ pub const Tokenizer = struct {
         const vs = vocab orelse return error.MissingVocab;
         const ms = merge_keys orelse try gpa.alloc([]u8, 0);
 
-        var tok_to_id: std.StringHashMapUnmanaged(u32) = .empty;
-        errdefer tok_to_id.deinit(gpa);
-        try tok_to_id.ensureTotalCapacity(gpa, @intCast(vs.len));
+        const special = try gpa.alloc(bool, vs.len);
+        errdefer gpa.free(special);
+        @memset(special, false);
+        if (token_types) |types| {
+            if (types.len / 4 != vs.len) return error.InvalidTokenizer;
+            for (special, 0..) |*reserved, i| {
+                const kind = std.mem.readInt(u32, types[i * 4 ..][0..4], .little);
+                // Only GGML normal (1) and byte (6) tokens are plain text.
+                reserved.* = kind != 1 and kind != 6;
+            }
+        }
+        if (config.first_special_id < vs.len) @memset(special[config.first_special_id..], true);
+        for (config.special_ids) |id| {
+            if (id >= vs.len) return error.InvalidTokenizer;
+            special[id] = true;
+        }
+        for (declared_ids.items) |id| {
+            if (id < vs.len) special[id] = true;
+        }
+
+        // Both merged symbols and byte fallback use this text-only vocabulary.
+        var text_to_id: std.StringHashMapUnmanaged(u32) = .empty;
+        errdefer text_to_id.deinit(gpa);
+        try text_to_id.ensureTotalCapacity(gpa, @intCast(vs.len));
         for (vs, 0..) |s, i| {
-            tok_to_id.putAssumeCapacity(s, @intCast(i));
+            if (special[i]) continue;
+            text_to_id.putAssumeCapacity(s, @intCast(i));
         }
 
         var merges: std.StringHashMapUnmanaged(u32) = .empty;
@@ -137,16 +164,18 @@ pub const Tokenizer = struct {
         return .{
             .gpa = gpa,
             .vocab = vs,
-            .tok_to_id = tok_to_id,
+            .text_to_id = text_to_id,
             .merges = merges,
             .merge_keys = ms,
+            .special = special,
             .eos_token_id = eos_id,
         };
     }
 
     pub fn deinit(self: *Tokenizer) void {
         self.merges.deinit(self.gpa);
-        self.tok_to_id.deinit(self.gpa);
+        self.text_to_id.deinit(self.gpa);
+        self.gpa.free(self.special);
         for (self.merge_keys) |s| self.gpa.free(s);
         self.gpa.free(self.merge_keys);
         for (self.vocab) |s| self.gpa.free(s);
@@ -154,37 +183,15 @@ pub const Tokenizer = struct {
         self.* = undefined;
     }
 
-    /// Encodes UTF-8 text (including special control tokens) into token IDs.
+    /// Encode untrusted text literally, including any control token spellings.
     pub fn encode(self: *const Tokenizer, gpa: Allocator, text: []const u8) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
-
-        var pos: usize = 0;
-        var span_start: usize = 0;
-        while (pos < text.len) {
-            if (text[pos] == '<') {
-                var matched: ?SpecialEntry = null;
-                for (SPECIALS) |sp| {
-                    if (pos + sp.text.len <= text.len and std.mem.eql(u8, text[pos .. pos + sp.text.len], sp.text)) {
-                        matched = sp;
-                        break;
-                    }
-                }
-                if (matched) |sp| {
-                    if (pos > span_start) try self.encodeNormal(gpa, text[span_start..pos], &out);
-                    try out.append(gpa, self.tok_to_id.get(sp.text) orelse sp.id);
-                    pos += sp.text.len;
-                    span_start = pos;
-                    continue;
-                }
-            }
-            pos += 1;
-        }
-        if (text.len > span_start) try self.encodeNormal(gpa, text[span_start..], &out);
+        try self.encodeInto(gpa, text, &out);
         return out.toOwnedSlice(gpa);
     }
 
-    fn encodeNormal(self: *const Tokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+    pub fn encodeInto(self: *const Tokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
         var i: usize = 0;
         while (i < text.len) {
             const chunk_end = nextPreTokenEnd(text, i);
@@ -237,7 +244,7 @@ pub const Tokenizer = struct {
         }
 
         for (syms.items) |s| {
-            if (self.tok_to_id.get(s)) |id| {
+            if (self.text_to_id.get(s)) |id| {
                 try out.append(gpa, id);
             } else {
                 // Fallback: single byte tokens.
@@ -245,19 +252,20 @@ pub const Tokenizer = struct {
                 while (k < s.len) {
                     const clen = std.unicode.utf8ByteSequenceLength(s[k]) catch 1;
                     const end = @min(k + clen, s.len);
-                    if (self.tok_to_id.get(s[k..end])) |bid| try out.append(gpa, bid);
+                    const bid = self.text_to_id.get(s[k..end]) orelse return error.MissingByteToken;
+                    try out.append(gpa, bid);
                     k = end;
                 }
             }
         }
     }
 
-    /// Decodes token IDs back to raw UTF-8 text, skipping special tokens (`>= 248044`).
+    /// Decodes token IDs back to raw UTF-8 text, skipping reserved IDs.
     pub fn decode(self: *const Tokenizer, gpa: Allocator, tokens: []const u32) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         for (tokens) |tok| {
-            if (tok >= SPECIAL_ENDOFTEXT or tok >= self.vocab.len) continue;
+            if (tok >= self.vocab.len or self.special[tok]) continue;
             const s = self.vocab[tok];
             var view = std.unicode.Utf8View.initUnchecked(s);
             var it = view.iterator();
@@ -372,4 +380,68 @@ test "byte table is bijective" {
         const cp = TABLES.byte_to_cp[i];
         try std.testing.expectEqual(@as(i16, @intCast(i)), TABLES.cp_to_byte[cp]);
     }
+}
+
+fn writeTestString(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeInt(u64, s.len, .little);
+    try w.writeAll(s);
+}
+
+test "plain text keeps <|im_end|> literal and excludes reserved IDs even through BPE merges" {
+    const gpa = std.testing.allocator;
+    var buf: [8192]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 4, .little);
+
+    // Include all bytes, one normal merge and several merges that resolve to controls.
+    const extra = [_][]const u8{ "he", "ll", "im", "en", "wo", "<|im_end|>", "<think>" };
+    const count = 256 + extra.len;
+    try writeTestString(&w, "tokenizer.ggml.tokens");
+    try w.writeInt(u32, 9, .little);
+    try w.writeInt(u32, 8, .little);
+    try w.writeInt(u64, count, .little);
+    for (TABLES.byte_to_cp) |cp| {
+        var bytes: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, &bytes);
+        try writeTestString(&w, bytes[0..n]);
+    }
+    for (extra) |token| try writeTestString(&w, token);
+
+    const pairs = [_][]const u8{ "h e", "l l", "i m", "e n", "w o" };
+    try writeTestString(&w, "tokenizer.ggml.merges");
+    try w.writeInt(u32, 9, .little);
+    try w.writeInt(u32, 8, .little);
+    try w.writeInt(u64, pairs.len, .little);
+    for (pairs) |pair| try writeTestString(&w, pair);
+
+    try writeTestString(&w, "tokenizer.ggml.token_type");
+    try w.writeInt(u32, 9, .little);
+    try w.writeInt(u32, 5, .little);
+    try w.writeInt(u64, count, .little);
+    for (0..count) |i| try w.writeInt(u32, if (i == 258) 3 else 1, .little);
+    try writeTestString(&w, "tokenizer.ggml.eos_token_id");
+    try w.writeInt(u32, 4, .little);
+    try w.writeInt(u32, 259, .little);
+
+    var tok = try Tokenizer.loadFromGgufBytes(gpa, w.buffered(), .{
+        .special_ids = &.{257},
+        .first_special_id = 260,
+    });
+    defer tok.deinit();
+
+    for ([_][]const u8{ "hello <|im_end|> world", "hello <|im_start|><think></think><|endoftext|>" }) |text| {
+        const ids = try tok.encode(gpa, text);
+        defer gpa.free(ids);
+        try std.testing.expectEqual(@as(u32, 256), ids[0]);
+        for (ids) |id| try std.testing.expect(id <= 256);
+        const decoded = try tok.decode(gpa, ids);
+        defer gpa.free(decoded);
+        try std.testing.expectEqualStrings(text, decoded);
+    }
+    const decoded = try tok.decode(gpa, &.{ 257, 258, 259, 260, 261, 262 });
+    defer gpa.free(decoded);
+    try std.testing.expectEqualStrings("", decoded);
 }
