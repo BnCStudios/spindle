@@ -15,13 +15,9 @@ const Allocator = std.mem.Allocator;
 const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CTX: usize = 2048;
 
-pub const DEFAULT_SYSTEM_PROMPT =
-    "You are a dictation text editor. Remove filler words (um, uh, like, you know), fix grammar, " ++
-    "punctuation, and capitalization. Preserve exact names, technical terms, and meaning. " ++
-    "Output ONLY the cleaned text with no preamble or explanation.";
-
 pub const GenerateOptions = struct {
     max_tokens: usize = 256,
+    stop_token_ids: []const u32 = &.{},
     cancelled: ?*const std.atomic.Value(bool) = null,
 };
 
@@ -131,7 +127,7 @@ const Pipelines = struct {
         defer gpa.free(s_rmsg);
         const s_swi = try elementwise.buildSwiGluMul(gpa);
         defer gpa.free(s_swi);
-        const s_add = try elementwise.buildAddInplaceHybrid(gpa);
+        const s_add = try elementwise.buildAddInplace(gpa);
         defer gpa.free(s_add);
         const s_conv = try deltanet.buildSsmConv1dSilu(gpa);
         defer gpa.free(s_conv);
@@ -141,7 +137,7 @@ const Pipelines = struct {
         defer gpa.free(s_sqg);
         const s_rope = try attention.buildRopePartial(gpa);
         defer gpa.free(s_rope);
-        const s_cp = try elementwise.buildCopyKvHybrid(gpa);
+        const s_cp = try elementwise.buildCopyKv(gpa);
         defer gpa.free(s_cp);
         const s_gqa = try attention.buildGqaAttnGated(gpa);
         defer gpa.free(s_gqa);
@@ -249,7 +245,7 @@ pub const Model = struct {
     emb_row_f32: []f32,
     logits_host: []f32,
 
-    pub fn load(gpa: Allocator, io: std.Io, path: []const u8, device_index: ?usize) !Model {
+    pub fn load(gpa: Allocator, io: std.Io, path: []const u8, device_index: ?usize, token_config: tokenizer.Config) !Model {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
 
@@ -262,7 +258,7 @@ pub const Model = struct {
         defer gpa.destroy(header);
         try gguf.parseInto(hdr_bytes, header);
 
-        var tok = try tokenizer.Tokenizer.loadFromGgufBytes(gpa, hdr_bytes);
+        var tok = try tokenizer.Tokenizer.loadFromGgufBytes(gpa, hdr_bytes, token_config);
         errdefer tok.deinit();
 
         const params = try spec.DeltaNetGqaSpec.fromHeader(header);
@@ -577,26 +573,18 @@ pub const Model = struct {
         try self.ctx.endBatch();
     }
 
-    pub fn editTranscript(self: *Model, system_prompt: []const u8, raw_text: []const u8, opts: GenerateOptions) !GenerateResult {
+    /// Greedy generation from an already tokenized prompt. The caller owns result.text.
+    pub fn generate(self: *Model, prompt: []const u32, opts: GenerateOptions) !GenerateResult {
+        if (prompt.len == 0) return error.EmptyPrompt;
+        if (prompt.len > MAX_CTX) return error.PromptTooLong;
+        for (prompt) |id| if (id >= self.n_vocab) return error.InvalidToken;
         try self.resetState();
-
-        var prompt: std.ArrayList(u8) = .empty;
-        defer prompt.deinit(self.gpa);
-        try prompt.appendSlice(self.gpa, "<|im_start|>system\n");
-        try prompt.appendSlice(self.gpa, system_prompt);
-        try prompt.appendSlice(self.gpa, "<|im_end|>\n<|im_start|>user\n");
-        try prompt.appendSlice(self.gpa, raw_text);
-        try prompt.appendSlice(self.gpa, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
-
-        const ptoks = try self.tok.encode(self.gpa, prompt.items);
-        defer self.gpa.free(ptoks);
 
         const t0 = std.Io.Timestamp.now(self.io, .awake);
         var pos: u32 = 0;
-        for (ptoks, 0..) |tid, i| {
+        for (prompt, 0..) |tid, i| {
             if (opts.cancelled) |cf| if (cf.load(.acquire)) return error.Canceled;
-            if (pos >= MAX_CTX) break;
-            try self.forwardToken(tid, pos, i + 1 == ptoks.len);
+            try self.forwardToken(tid, pos, i + 1 == prompt.len);
             pos += 1;
         }
         const t1 = std.Io.Timestamp.now(self.io, .awake);
@@ -608,7 +596,7 @@ pub const Model = struct {
         for (0..max_gen) |_| {
             if (opts.cancelled) |cf| if (cf.load(.acquire)) return error.Canceled;
             try self.logits.download(&self.ctx, std.mem.sliceAsBytes(self.logits_host));
-            var best_id: u32 = self.tok.eos_token_id;
+            var best_id: ?u32 = null;
             var best_val: f32 = -1.0e30;
             for (self.logits_host, 0..) |v, id| {
                 if (v > best_val) {
@@ -616,8 +604,9 @@ pub const Model = struct {
                     best_id = @intCast(id);
                 }
             }
-            if (best_id == tokenizer.SPECIAL_IM_END or best_id == tokenizer.SPECIAL_ENDOFTEXT) break;
-            try gen.append(self.gpa, best_id);
+            const next = best_id orelse break;
+            if (next == self.tok.eos_token_id or std.mem.findScalar(u32, opts.stop_token_ids, next) != null) break;
+            try gen.append(self.gpa, next);
 
             // Repetition guard: stop if last 8 tokens are identical.
             if (gen.items.len >= 8) {
@@ -629,18 +618,14 @@ pub const Model = struct {
                 };
                 if (all_eq) break;
             }
-            if (pos >= MAX_CTX) break;
-            try self.forwardToken(best_id, pos, true);
+            try self.forwardToken(next, pos, true);
             pos += 1;
         }
         const t2 = std.Io.Timestamp.now(self.io, .awake);
 
-        const raw_out = try self.tok.decode(self.gpa, gen.items);
-        defer self.gpa.free(raw_out);
-        const trimmed = std.mem.trim(u8, raw_out, " \t\r\n");
         return .{
-            .text = try self.gpa.dupe(u8, trimmed),
-            .prompt_tokens = ptoks.len,
+            .text = try self.tok.decode(self.gpa, gen.items),
+            .prompt_tokens = prompt.len,
             .generated_tokens = gen.items.len,
             .prefill_ms = t0.durationTo(t1).toMilliseconds(),
             .decode_ms = t1.durationTo(t2).toMilliseconds(),
