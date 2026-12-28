@@ -14,6 +14,11 @@ if [ -n "$dirty" ]; then
     printf '%s\n' "$dirty" >&2
     fail "tracked files have uncommitted changes"
 fi
+untracked=$(git ls-files --others --exclude-standard)
+if [ -n "$untracked" ]; then
+    printf '%s\n' "$untracked" >&2
+    fail "untracked files are present; commit, ignore or remove them"
+fi
 
 # 2. Every non-delete update must push HEAD. Tags are peeled to their commit.
 head=$(git rev-parse HEAD)

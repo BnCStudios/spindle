@@ -38,9 +38,50 @@ if [ "$zig_files" -eq 1 ]; then
     "$ZIG" fmt --check "$staged" || fail "run zig fmt on the files above and stage the result"
 fi
 
-# 4. Rationalization comments in added lines.
-added=$(git diff --cached --no-ext-diff --no-color --no-renames --diff-filter=d -U0 -- . ':(exclude).githooks/*' |
-    awk '/^diff --git /{hunk=0} /^@@/{hunk=1; next} hunk && /^\+/{print substr($0, 2)}')
+# 4. Rationalization in added comments. Code, strings and prose files are not scanned.
+# Usage: added_comments <marker> <pathspec>...
+added_comments() {
+    local marker=$1
+    shift
+    git diff --cached --no-ext-diff --no-color --no-renames --diff-filter=d -U0 -- "$@" |
+        LC_ALL=C awk -v marker="$marker" '
+            # Index of the quote that closes the one at start, or 0 if it is unclosed.
+            function closing(s, start, quote,    i, c) {
+                for (i = start + 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\\" && (quote == "\"" || marker == "//")) i++
+                    else if (c == quote) return i
+                }
+                return 0
+            }
+            function comment(s,    i, c, end) {
+                for (i = 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\"" || c == "\047") {
+                        end = closing(s, i, c)
+                        if (end) i = end
+                    } else if (marker == "//" && substr(s, i, 2) == "\\\\") {
+                        return "" # Zig multiline string literal.
+                    } else if (substr(s, i, length(marker)) == marker &&
+                        (marker != "#" || i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) {
+                        return substr(s, i)
+                    }
+                }
+                return ""
+            }
+            /^diff --git / { hunk = 0 }
+            /^@@/ { hunk = 1; next }
+            hunk && /^\+/ && index($0, marker) {
+                text = comment(substr($0, 2))
+                if (text != "") print text
+            }'
+}
+hash_files=('*.sh' '*.py' '*.yml' '*.yaml' '*.toml' '*.gitignore' '*.gitattributes')
+added=$(
+    added_comments '#' "${hash_files[@]}"
+    added_comments '//' . ':(exclude).githooks/*' ':(exclude)*.md' ':(exclude)*.txt' \
+        "${hash_files[@]/#/:(exclude)}"
+)
 pattern='(^|[^[:alnum:]_])(hack|workaround|release later|temporary (fix|hack|workaround))([^[:alnum:]_]|$)'
 if grep -niE -- "$pattern" <<<"$added" >&2; then
     fail "fix the cause instead of documenting around it"

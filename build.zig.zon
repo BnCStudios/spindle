@@ -10,5 +10,8 @@
         "src",
         "README.md",
         "LICENSE",
+        "SECURITY.md",
+        ".gitattributes",
+        ".githooks",
     },
 }
