@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+    printf 'pre-commit: %s\n' "$*" >&2
+    exit 1
+}
+
+cd "$(git rev-parse --show-toplevel)"
+
+# 1. Whitespace errors and conflict markers.
+git diff --cached --check || fail "fix the whitespace errors above"
+
+# 2. Secrets and local build caches. Deletions are allowed.
+blocked=0
+zig_files=0
+while IFS= read -r -d '' path; do
+    case "/$path" in
+        */.env | */.env.* | *.pem | *.key | *.p12 | *.pfx | \
+            */.zig-cache/* | */zig-out/* | */zig-pkg/* | */target/*)
+            printf 'pre-commit: blocked path: %s\n' "$path" >&2
+            blocked=1
+            ;;
+    esac
+    case "$path" in
+        *.zig | *.zon) zig_files=1 ;;
+    esac
+done < <(git diff --cached --name-only --no-renames --diff-filter=d -z)
+[ "$blocked" -eq 0 ] || fail "unstage secrets and build output"
+
+# 3. Format check on the staged content, not the working tree.
+if [ "$zig_files" -eq 1 ]; then
+    ZIG=$(command -v zig) || fail "zig is not on PATH"
+    staged=$(mktemp -d)
+    trap 'rm -rf "$staged"' EXIT
+    git diff --cached --name-only --no-renames --diff-filter=d -z -- '*.zig' '*.zon' |
+        git checkout-index -z --stdin --prefix="$staged/"
+    "$ZIG" fmt --check "$staged" || fail "run zig fmt on the files above and stage the result"
+fi
+
+# 4. Rationalization in added comments. Code, strings and prose files are not scanned.
+# Usage: added_comments <marker> <pathspec>...
+added_comments() {
+    local marker=$1
+    shift
+    git diff --cached --no-ext-diff --no-color --no-renames --diff-filter=d -U0 -- "$@" |
+        LC_ALL=C awk -v marker="$marker" '
+            # Index of the quote that closes the one at start, or 0 if it is unclosed.
+            function closing(s, start, quote,    i, c) {
+                for (i = start + 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\\" && (quote == "\"" || marker == "//")) i++
+                    else if (c == quote) return i
+                }
+                return 0
+            }
+            function comment(s,    i, c, end) {
+                for (i = 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\"" || c == "\047") {
+                        end = closing(s, i, c)
+                        if (end) i = end
+                    } else if (marker == "//" && substr(s, i, 2) == "\\\\") {
+                        return "" # Zig multiline string literal.
+                    } else if (substr(s, i, length(marker)) == marker &&
+                        (marker != "#" || i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) {
+                        return substr(s, i)
+                    }
+                }
+                return ""
+            }
+            /^diff --git / { hunk = 0 }
+            /^@@/ { hunk = 1; next }
+            hunk && /^\+/ && index($0, marker) {
+                text = comment(substr($0, 2))
+                if (text != "") print text
+            }'
+}
+hash_files=('*.sh' '*.py' '*.yml' '*.yaml' '*.toml' '*.gitignore' '*.gitattributes')
+added=$(
+    added_comments '#' "${hash_files[@]}"
+    added_comments '//' . ':(exclude).githooks/*' ':(exclude)*.md' ':(exclude)*.txt' \
+        "${hash_files[@]/#/:(exclude)}"
+)
+pattern='(^|[^[:alnum:]_])(hack|workaround|release later|temporary (fix|hack|workaround))([^[:alnum:]_]|$)'
+if grep -niE -- "$pattern" <<<"$added" >&2; then
+    fail "fix the cause instead of documenting around it"
+fi
