@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+    printf 'pre-push: %s\n' "$*" >&2
+    exit 1
+}
+
+cd "$(git rev-parse --show-toplevel)"
+
+# 1. The audit reads the working tree, so it must match the commit.
+dirty=$(git status --porcelain --untracked-files=no)
+if [ -n "$dirty" ]; then
+    printf '%s\n' "$dirty" >&2
+    fail "tracked files have uncommitted changes"
+fi
+
+# 2. Every non-delete update must push HEAD. Tags are peeled to their commit.
+head=$(git rev-parse HEAD)
+while read -r local_ref local_oid _ _; do
+    [ -n "$local_oid" ] || continue
+    case "$local_oid" in
+        *[!0]*) ;;
+        *) continue ;;
+    esac
+    commit=$(git rev-parse --verify --quiet "$local_oid^{commit}") ||
+        fail "$local_ref does not point to a commit"
+    [ "$commit" = "$head" ] || fail "$local_ref is $commit but HEAD is $head"
+done
+
+# 3. Full audit.
+ZIG=$(command -v zig) || fail "zig is not on PATH"
+"$ZIG" build audit -j2 --summary all </dev/null
