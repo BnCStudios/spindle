@@ -8,7 +8,10 @@
         "build.zig",
         "build.zig.zon",
         "src",
-        "docs",
         "README.md",
+        "LICENSE",
+        "SECURITY.md",
+        ".gitattributes",
+        ".githooks",
     },
 }

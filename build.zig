@@ -43,4 +43,49 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Compile-check without installing binaries");
     check_step.dependOn(&tests.step);
     check_step.dependOn(&exe.step);
+
+    const fmt_step = b.step("fmt", "Check source formatting");
+    fmt_step.dependOn(&b.addFmt(.{
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src") },
+        .check = true,
+    }).step);
+
+    // The audit tool runs during the build, so it always targets the host.
+    const audit_exe = b.addExecutable(.{
+        .name = "spindle-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/audit.zig"),
+            .target = b.graph.host,
+            .imports = &.{
+                .{ .name = "spindle", .module = b.createModule(.{
+                    .root_source_file = b.path("src/root.zig"),
+                    .target = b.graph.host,
+                }) },
+            },
+        }),
+    });
+
+    const map_step = b.step("audit-map", "Print public modules, build steps and entrypoints");
+    const boundaries_step = b.step("audit-boundaries", "Check required and forbidden repository paths");
+    const audit_step = b.step("audit", "Run fmt, audit-boundaries, test and check");
+
+    const run_boundaries = b.addRunArtifact(audit_exe);
+    run_boundaries.addArg("boundaries");
+    run_boundaries.setCwd(b.path("."));
+    run_boundaries.has_side_effects = true;
+    boundaries_step.dependOn(&run_boundaries.step);
+
+    audit_step.dependOn(fmt_step);
+    audit_step.dependOn(boundaries_step);
+    audit_step.dependOn(test_step);
+    audit_step.dependOn(check_step);
+
+    // Every top-level step must be declared above this point to appear in the map.
+    const run_map = b.addRunArtifact(audit_exe);
+    run_map.addArg("map");
+    for (b.top_level_steps.values()) |top_level| {
+        run_map.addArgs(&.{ top_level.step.name, top_level.description });
+    }
+    run_map.has_side_effects = true;
+    map_step.dependOn(&run_map.step);
 }

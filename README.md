@@ -39,4 +39,14 @@ Get-ChildItem shaders -Filter *.spv | ForEach-Object {
 }
 ```
 
-See [Architecture and reference baselines](docs/ARCHITECTURE.md) for model specifications, hardware measurements and the roadmap.
+## Contributing
+
+`zig build audit` runs the format check, repository boundary checks, unit tests and compile check. CI runs it on Linux, macOS and Windows. `zig build audit-map` prints the public modules, build steps and entrypoints.
+
+Enable the same checks as local Git hooks with
+
+```
+git config core.hooksPath .githooks
+```
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md). Spindle is available under the [MIT License](LICENSE).
