@@ -923,8 +923,8 @@ pub const Model = struct {
             const oo = mm.Options{ .ty = b.experts_out.ty, .mode = .expert_out, .cols = 256, .k = kx, .rows_per_wg = 64, .group = oi.group };
             const pin = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oi.ty, .mode = oi.mode, .group = .lists } } else .{ .packed_ = oi });
             const pout = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists } } else .{ .packed_ = oo });
-            const gi = if (tiled) tm.groups(.expert_in, HID, 1, 1)[0] else mm.groups(oi, HID, 1, 1)[0];
-            const go = if (tiled) tm.groups(.expert_out, EMBD, 1, 1)[0] else mm.groups(oo, EMBD, 1, 1)[0];
+            const gi = if (tiled) tm.rowGroups(.expert_in, HID) else mm.groups(oi, HID, 1, 1)[0];
+            const go = if (tiled) tm.rowGroups(.expert_out, EMBD) else mm.groups(oo, EMBD, 1, 1)[0];
             const bi = [_]Span{ b.experts_in.data, b.experts_in.head, w.x, w.expert_hidden, w.groups, w.list };
             const bo = [_]Span{ b.experts_out.data, b.experts_out.head, w.expert_hidden, w.expert, w.groups, w.list };
             const push_in = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID, .aux = s.n };

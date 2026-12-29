@@ -39,9 +39,14 @@ fn span(mode: mm.Mode) u32 {
     };
 }
 
-/// Workgroups of a product without lists.
+/// Workgroups of a product without lists. Those that multiply other tokens with the same rows start next to each other.
 pub fn groups(mode: mm.Mode, rows: u32, n_tok: u32, z: u32) [3]u32 {
-    return .{ std.math.divCeil(u32, rows, span(mode)) catch unreachable, std.math.divCeil(u32, n_tok, TOKENS) catch unreachable, z };
+    return .{ std.math.divCeil(u32, n_tok, TOKENS) catch unreachable, rowGroups(mode, rows), z };
+}
+
+/// Workgroups for the rows of a matrix.
+pub fn rowGroups(mode: mm.Mode, rows: u32) u32 {
+    return std.math.divCeil(u32, rows, span(mode)) catch unreachable;
 }
 
 /// Result of the `stream_down` mode from the four products, 260 values each. One workgroup per token.
@@ -89,6 +94,7 @@ pub const source =
     \\#endif
     \\  const uint r = sg_lid;
     \\#if LISTS
+    \\  const uint wr = wid.x;
     \\  const uint g = grp[8 + wid.y];
     \\  const uint count = g >> 24;
     \\  const uint t0 = (g & 255) * aux + ((g >> 8) & 0xffff) * 64;
@@ -99,12 +105,13 @@ pub const source =
     \\  const uint from = list[t0 + min(r, count - 1)];
     \\#endif
     \\#else
-    \\  const uint t0 = wid.y * 64;
+    \\  const uint wr = wid.y;
+    \\  const uint t0 = wid.x * 64;
     \\  const uint count = min(64, n_tok - t0);
     \\  const uint first = row0 + wid.z * z_rows;
     \\  const uint from = t0 + min(r, count - 1);
     \\#endif
-    \\  const uint row = first + (r / SPAN) * rows + min(wid.x * SPAN + r % SPAN, rows - 1);
+    \\  const uint row = first + (r / SPAN) * rows + min(wr * SPAN + r % SPAN, rows - 1);
     \\  const uint xb = from * x_stride + x_off + wid.z * z_x;
     \\  const uint tiles = (count + 15) / 16;
     \\#rep i 4
@@ -236,7 +243,7 @@ pub const source =
     \\    barrier();
     \\  }
     \\  const uint i = r % SPAN;
-    \\  const uint d = wid.x * SPAN + i;
+    \\  const uint d = wr * SPAN + i;
     // Little shared memory lets several workgroups share a core, so results leave one tile of tokens at a time.
     \\#rep j 4
     \\  if ($j < tiles) {
