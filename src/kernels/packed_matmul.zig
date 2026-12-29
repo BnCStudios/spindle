@@ -39,7 +39,7 @@ pub const Group = enum(u8) {
 
 /// Push constants of every mode.
 pub const Push = extern struct {
-    n_tok: u32 = 1,
+    n_tok: u32,
     rows: u32,
     /// First row, in rows.
     row0: u32 = 0,

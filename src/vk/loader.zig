@@ -104,6 +104,13 @@ const VkPhysicalDeviceSubgroupProperties = extern struct {
 };
 
 /// Invocations per compute subgroup unless a pipeline asks for another size.
+/// Nanoseconds per timestamp tick.
+pub fn timestampPeriod(get: GetProperties2, phys: VkPhysicalDevice) f32 {
+    var props = VkPhysicalDeviceProperties2{ .pNext = null };
+    get(phys, &props);
+    return std.mem.bytesToValue(f32, std.mem.asBytes(&props.properties.limits)[428..432]);
+}
+
 pub fn subgroupSize(get: GetProperties2, phys: VkPhysicalDevice) u32 {
     var sub = VkPhysicalDeviceSubgroupProperties{};
     var props = VkPhysicalDeviceProperties2{ .pNext = &sub };

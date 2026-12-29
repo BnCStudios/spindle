@@ -10,7 +10,12 @@ pub const format = struct {
 };
 pub const text = struct {
     pub const bpe = @import("text/bpe.zig");
+    pub const sampler = @import("text/sampler.zig");
     pub const unicode_class = @import("text/unicode_class.zig");
+};
+pub const server = struct {
+    pub const chat = @import("server/chat.zig");
+    pub const http = @import("server/server.zig");
 };
 pub const audio = struct {
     pub const log_mel = @import("audio/log_mel.zig");
@@ -40,6 +45,7 @@ pub const models = struct {
     pub const spec = @import("models/spec.zig");
     pub const encdec_asr = @import("models/encdec_asr.zig");
     pub const deltanet_gqa = @import("models/deltanet_gqa.zig");
+    pub const deltanet_moe = @import("models/deltanet_moe.zig");
 };
 
 test {
@@ -51,7 +57,10 @@ test {
     _ = format.quant_pack;
     _ = format.shards;
     _ = text.bpe;
+    _ = text.sampler;
     _ = text.unicode_class;
+    _ = server.chat;
+    _ = server.http;
     _ = audio.log_mel;
     _ = vk.loader;
     _ = vk.runtime;
@@ -73,4 +82,5 @@ test {
     _ = models.spec;
     _ = models.encdec_asr;
     _ = models.deltanet_gqa;
+    _ = models.deltanet_moe;
 }

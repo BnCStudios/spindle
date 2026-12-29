@@ -452,6 +452,8 @@ pub const Context = struct {
     device_name_buf: [256]u8 = @splat(0),
     device_name_len: usize = 0,
     subgroup_size: u32,
+    /// Nanoseconds per timestamp tick.
+    timestamp_period: f32,
     uuid: [16]u8,
     recording: bool = false,
     pending: bool = false,
@@ -658,6 +660,7 @@ pub const Context = struct {
             .phys = phys,
             .uuid = loader.physicalUuid(get2, phys),
             .subgroup_size = loader.subgroupSize(get2, phys),
+            .timestamp_period = loader.timestampPeriod(get2, phys),
             .mem_props = mem_props,
             .queue_family = qfi,
             .device = device,

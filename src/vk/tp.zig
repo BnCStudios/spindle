@@ -17,7 +17,8 @@ const Allocator = std.mem.Allocator;
 pub const Pipeline = rt.Pipeline;
 pub const HOST_ALIGN = 65536;
 const HOST_POINTER_BIT: u32 = 0x80; // VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
-const BLOCK_BYTES: u64 = 1 << 30;
+/// Windows also charges device memory to the system commit limit, so little of a block may go unused.
+const BLOCK_BYTES: u64 = 128 << 20;
 const USAGE: u32 = rt.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | rt.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | rt.VK_BUFFER_USAGE_TRANSFER_DST_BIT | 0x100; // + INDIRECT
 
 const ExternalBufferInfo = extern struct { sType: u32 = 1000072000, pNext: ?*const anyopaque = null, handleTypes: u32 = HOST_POINTER_BIT };
@@ -145,7 +146,10 @@ pub const Gpu = struct {
         c.vkGetBufferMemoryRequirements(c.device, buf, &req);
         var mem: rt.VkDeviceMemory = 0;
         const mt = try c.findMemoryType(req.memoryTypeBits, rt.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (c.vkAllocateMemory(c.device, &.{ .allocationSize = req.size, .memoryTypeIndex = mt }, null, &mem) != rt.VK_SUCCESS) return error.OutOfDeviceMemory;
+        if (c.vkAllocateMemory(c.device, &.{ .allocationSize = req.size, .memoryTypeIndex = mt }, null, &mem) != rt.VK_SUCCESS) {
+            std.debug.print("{s}: {d} MiB in use, cannot allocate {d} MiB more\n", .{ c.deviceName(), self.vram_used >> 20, size >> 20 });
+            return error.OutOfDeviceMemory;
+        }
         errdefer c.vkFreeMemory(c.device, mem, null);
         if (c.vkBindBufferMemory(c.device, buf, mem, 0) != rt.VK_SUCCESS) return error.VulkanFailed;
         try self.blocks.append(self.gpa, .{ .buf = buf, .mem = mem, .size = size, .used = need });
@@ -189,7 +193,7 @@ pub const Gpu = struct {
         };
     }
 
-    pub const STAGE_BYTES = 64 << 20;
+    pub const STAGE_BYTES = 32 << 20;
 
     fn staging(self: *Gpu) !*@typeInfo(@FieldType(Gpu, "stage")).optional.child {
         if (self.stage == null) {
@@ -232,6 +236,17 @@ pub const Gpu = struct {
             @memcpy(bytes[off..][0..n], s.host.bytes[0..n]);
             off += n;
         }
+    }
+
+    /// Blocking device-side copy.
+    pub fn copyNow(self: *Gpu, src: Span, dst: Span) !void {
+        const s = try self.staging();
+        try s.cmd.begin();
+        s.cmd.barrier();
+        s.cmd.copy(src, dst);
+        s.cmd.barrier();
+        try s.cmd.end();
+        try s.cmd.run();
     }
 
     /// Zeroes a span on the device.
@@ -379,13 +394,20 @@ pub const Cmd = struct {
     pub fn submit(self: *Cmd) !void {
         const c = &self.gpu.ctx;
         if (c.vkResetFences(c.device, 1, &self.fence) != rt.VK_SUCCESS) return error.VulkanFailed;
-        if (c.vkQueueSubmit(c.queue, 1, &.{ .pCommandBuffers = &self.buf }, self.fence) != rt.VK_SUCCESS) return error.VulkanFailed;
+        const rc = c.vkQueueSubmit(c.queue, 1, &.{ .pCommandBuffers = &self.buf }, self.fence);
+        if (rc != rt.VK_SUCCESS) {
+            std.debug.print("{s}: submit failed with {d}\n", .{ c.deviceName(), rc });
+            return if (rc == -4) error.DeviceLost else error.VulkanFailed;
+        }
     }
 
     pub fn wait(self: *Cmd) !void {
         const c = &self.gpu.ctx;
         const rc = c.vkWaitForFences(c.device, 1, &self.fence, 1, 20 * std.time.ns_per_s);
-        if (rc != rt.VK_SUCCESS) return if (rc == -4) error.DeviceLost else error.VulkanFailed;
+        if (rc != rt.VK_SUCCESS) {
+            std.debug.print("{s}: wait failed with {d}\n", .{ c.deviceName(), rc });
+            return if (rc == -4) error.DeviceLost else error.VulkanFailed;
+        }
     }
 
     /// Makes shader writes visible to transfers, ends recording, submits and waits.

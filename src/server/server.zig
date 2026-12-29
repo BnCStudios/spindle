@@ -1,0 +1,660 @@
+//! OpenAI-compatible HTTP server for one loaded model.
+//!
+//! Each connection has its own thread. Requests are generated one at a time in arrival order; `/health` and
+//! `/v1/models` answer immediately. Prompt prefixes shared with earlier requests are reused through state checkpoints.
+const std = @import("std");
+const engine = @import("../models/deltanet_moe.zig");
+const sampler = @import("../text/sampler.zig");
+const chat = @import("chat.zig");
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Io = std.Io;
+
+pub const Options = struct {
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 18089,
+    alias: []const u8 = "local",
+    /// Reasoning tokens after which the answer is forced to begin.
+    reasoning_budget: usize = std.math.maxInt(usize),
+    /// Generation stops after this long, so that an abandoned request cannot block the queue.
+    max_seconds: u32 = 600,
+};
+
+const MAX_BODY = 32 << 20;
+const MAX_CONNECTIONS = 128;
+const MAX_QUEUE = 64;
+/// A shorter shared prefix is cheaper to evaluate again than to split off.
+const MIN_MARK_GAP = 64;
+
+const Server = struct {
+    gpa: Allocator,
+    io: Io,
+    model: *engine.Model,
+    o: Options,
+    controls: chat.Controls,
+    connections: std.atomic.Value(u32) = .init(0),
+    counter: std.atomic.Value(u64) = .init(1),
+    lock: Io.Mutex = .init,
+    turn: Io.Condition = .init,
+    tickets: u64 = 0,
+    serving: u64 = 0,
+    log: *Io.Writer,
+
+    /// Waits for this request's turn with the model.
+    fn acquire(s: *Server) !void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.tickets - s.serving >= MAX_QUEUE) return error.Busy;
+        const mine = s.tickets;
+        s.tickets += 1;
+        while (s.serving != mine) s.turn.waitUncancelable(s.io, &s.lock);
+    }
+    fn release(s: *Server) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.serving += 1;
+        s.turn.broadcast(s.io);
+    }
+};
+
+pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Writer) !void {
+    var s = Server{ .gpa = gpa, .io = io, .model = model, .o = o, .controls = try .find(&model.tok), .log = log };
+    const address = try Io.net.IpAddress.parseIp4(o.host, o.port);
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    try log.print("listening on http://{s}:{d} as {s}\n", .{ o.host, o.port, o.alias });
+    try log.flush();
+    while (true) {
+        const stream = listener.accept(io) catch |e| {
+            std.debug.print("accept: {s}\n", .{@errorName(e)});
+            Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
+            continue;
+        };
+        if (s.connections.fetchAdd(1, .acq_rel) >= MAX_CONNECTIONS) {
+            _ = s.connections.fetchSub(1, .acq_rel);
+            stream.close(io);
+            continue;
+        }
+        const t = std.Thread.spawn(.{ .stack_size = 4 << 20 }, connection, .{ &s, stream }) catch {
+            _ = s.connections.fetchSub(1, .acq_rel);
+            stream.close(io);
+            continue;
+        };
+        t.detach();
+    }
+}
+
+fn connection(s: *Server, stream: Io.net.Stream) void {
+    defer {
+        stream.close(s.io);
+        _ = s.connections.fetchSub(1, .acq_rel);
+    }
+    var in_buf: [32 << 10]u8 = undefined;
+    var out_buf: [16 << 10]u8 = undefined;
+    var reader = stream.reader(s.io, &in_buf);
+    var writer = stream.writer(s.io, &out_buf);
+    var http: std.http.Server = .init(&reader.interface, &writer.interface);
+    while (http.reader.state == .ready) {
+        var req = http.receiveHead() catch return;
+        route(s, &req) catch |e| {
+            if (e != error.WriteFailed) std.debug.print("connection: {s}\n", .{@errorName(e)});
+            return;
+        };
+    }
+}
+
+const json_type = [_]std.http.Header{.{ .name = "content-type", .value = "application/json" }};
+
+fn reply(req: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
+    try req.respond(body, .{ .status = status, .extra_headers = &json_type });
+}
+
+fn replyError(arena: Allocator, req: *std.http.Server.Request, status: std.http.Status, message: []const u8) !void {
+    try reply(req, status, try errorBody(arena, status, message));
+}
+
+fn errorBody(arena: Allocator, status: std.http.Status, message: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(arena, .{ .@"error" = .{
+        .message = message,
+        .type = if (status.class() == .client_error) @as([]const u8, "invalid_request_error") else "server_error",
+        .code = @backingInt(status),
+    } }, .{});
+}
+
+fn route(s: *Server, req: *std.http.Server.Request) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const target = req.head.target;
+    const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    const get = req.head.method == .GET or req.head.method == .HEAD;
+    if (std.mem.eql(u8, path, "/health")) {
+        if (!get) return replyError(arena, req, .method_not_allowed, "use GET");
+        return reply(req, .ok, "{\"status\":\"ok\"}");
+    }
+    if (std.mem.eql(u8, path, "/v1/models")) {
+        if (!get) return replyError(arena, req, .method_not_allowed, "use GET");
+        return reply(req, .ok, try std.json.Stringify.valueAlloc(arena, .{ .object = "list", .data = .{.{
+            .id = s.o.alias,
+            .object = "model",
+            .created = now(s.io),
+            .owned_by = "spindle",
+            .meta = .{ .n_ctx = s.model.opts.context, .n_vocab = s.model.n_vocab },
+        }} }, .{}));
+    }
+    const is_chat = std.mem.eql(u8, path, "/v1/chat/completions");
+    if (!is_chat and !std.mem.eql(u8, path, "/v1/completions")) return replyError(arena, req, .not_found, "unknown endpoint");
+    if (req.head.method != .POST) return replyError(arena, req, .method_not_allowed, "use POST");
+    if ((req.head.content_length orelse 0) > MAX_BODY) return replyError(arena, req, .payload_too_large, "request body too large");
+
+    var body_buf: [4096]u8 = undefined;
+    const body = (try req.readerExpectContinue(&body_buf)).allocRemaining(arena, .limited(MAX_BODY)) catch |e| switch (e) {
+        error.StreamTooLong => return replyError(arena, req, .payload_too_large, "request body too large"),
+        else => return e,
+    };
+    var problem = chat.Problem{};
+    const job = parse(s, arena, body, is_chat, &problem) catch |e| switch (e) {
+        error.InvalidRequest => return replyError(arena, req, .bad_request, problem.text),
+        else => return replyError(arena, req, .internal_server_error, @errorName(e)),
+    };
+    if (job.ids.len >= s.model.opts.context) return replyError(arena, req, .bad_request, try std.fmt.allocPrint(arena, "the prompt has {d} tokens, which exceeds the context size of {d}", .{ job.ids.len, s.model.opts.context }));
+
+    s.acquire() catch return replyError(arena, req, .service_unavailable, "too many queued requests");
+    defer s.release();
+    var g = Generation{ .s = s, .arena = arena, .job = &job, .req = req, .id = s.counter.fetchAdd(1, .monotonic), .created = now(s.io) };
+    if (job.stream) try g.open();
+    g.generate() catch |e| {
+        if (e == error.WriteFailed) return e; // the client is gone
+        std.debug.print("generation failed: {s}\n", .{@errorName(e)});
+        if (g.model().dirty) g.model().reset() catch std.process.exit(1);
+        const text = try std.fmt.allocPrint(arena, "generation failed: {s}", .{@errorName(e)});
+        if (!job.stream) return replyError(arena, req, .internal_server_error, text);
+        try g.event(try errorBody(arena, .internal_server_error, text));
+        return g.body.end();
+    };
+    try g.finish();
+}
+
+fn now(io: Io) i64 {
+    return Io.Timestamp.now(io, .real).toSeconds();
+}
+
+const Job = struct {
+    chat: bool,
+    ids: []const u32,
+    marks: [2]usize = .{ 0, 0 },
+    thinking: bool = false,
+    max_tokens: usize,
+    sampling: sampler.Options,
+    presence: f32,
+    frequency: f32,
+    stop: []const []const u8,
+    stream: bool,
+    include_usage: bool,
+    tools: []const Value = &.{},
+    n_probs: usize,
+};
+
+const Fields = struct {
+    o: std.json.ObjectMap,
+    problem: *chat.Problem,
+
+    fn get(f: Fields, name: []const u8) ?Value {
+        const v = f.o.get(name) orelse return null;
+        return if (v == .null) null else v;
+    }
+    fn number(f: Fields, name: []const u8, fallback: f64, lo: f64, hi: f64) !f64 {
+        const v = f.get(name) orelse return fallback;
+        const x: f64 = switch (v) {
+            .integer => |i| @floatFromInt(i),
+            .float => |x| x,
+            else => return f.bad(name),
+        };
+        if (!(x >= lo and x <= hi)) return f.bad(name);
+        return x;
+    }
+    fn boolean(f: Fields, name: []const u8, fallback: bool) !bool {
+        const v = f.get(name) orelse return fallback;
+        return if (v == .bool) v.bool else f.bad(name);
+    }
+    fn bad(f: Fields, name: []const u8) error{InvalidRequest} {
+        f.problem.text = name;
+        inline for (.{ "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_completion_tokens", "n_probs", "presence_penalty", "frequency_penalty", "seed", "stream", "enable_thinking", "preserve_thinking", "include_usage", "n" }) |known| {
+            if (std.mem.eql(u8, name, known)) f.problem.text = "invalid value for " ++ known;
+        }
+        return error.InvalidRequest;
+    }
+    fn fail(f: Fields, text: []const u8) error{InvalidRequest} {
+        f.problem.text = text;
+        return error.InvalidRequest;
+    }
+};
+
+fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem: *chat.Problem) !Job {
+    const root = std.json.parseFromSliceLeaky(Value, arena, body, .{}) catch {
+        problem.text = "the request body is not valid JSON";
+        return error.InvalidRequest;
+    };
+    if (root != .object) {
+        problem.text = "the request body must be a JSON object";
+        return error.InvalidRequest;
+    }
+    const f = Fields{ .o = root.object, .problem = problem };
+    const unlimited: f64 = 1e9;
+    if (try f.number("n", 1, 1, 128) != 1) return f.fail("only n = 1 is supported");
+    if (f.get("response_format")) |r| {
+        const ty = if (r == .object) r.object.get("type") orelse .null else r;
+        if (ty != .string or !std.mem.eql(u8, ty.string, "text")) return f.fail("only the text response_format is supported");
+    }
+    var job = Job{
+        .chat = is_chat,
+        .ids = undefined,
+        .max_tokens = @trunc(try f.number(if (f.get("max_completion_tokens") != null) "max_completion_tokens" else "max_tokens", if (is_chat) unlimited else 16, -1, unlimited)),
+        .sampling = .{
+            .temperature = @floatCast(try f.number("temperature", 1, 0, 100)),
+            .top_k = @trunc(try f.number("top_k", 20, 0, unlimited)),
+            .top_p = @floatCast(try f.number("top_p", 0.95, 0, 1)),
+            .min_p = @floatCast(try f.number("min_p", 0.05, 0, 1)),
+        },
+        .presence = @floatCast(try f.number("presence_penalty", 0, -2, 2)),
+        .frequency = @floatCast(try f.number("frequency_penalty", 0, -2, 2)),
+        .stop = &.{},
+        .stream = try f.boolean("stream", false),
+        .include_usage = false,
+        .n_probs = @trunc(try f.number("n_probs", 0, 0, 64)),
+    };
+    if (f.get("seed")) |v| {
+        if (v != .integer) return f.bad("seed");
+        if (v.integer >= 0) job.sampling.seed = @intCast(v.integer);
+    }
+    if (f.get("stream_options")) |v| if (v == .object) {
+        job.include_usage = try (Fields{ .o = v.object, .problem = problem }).boolean("include_usage", false);
+    };
+    if (f.get("stop")) |v| switch (v) {
+        .string => |x| job.stop = try arena.dupe([]const u8, &.{x}),
+        .array => |a| {
+            const list = try arena.alloc([]const u8, a.items.len);
+            for (list, a.items) |*o, x| o.* = if (x == .string) x.string else return f.fail("stop must be a string or a list of strings");
+            job.stop = list;
+        },
+        else => return f.fail("stop must be a string or a list of strings"),
+    };
+    for (job.stop) |x| if (x.len == 0) return f.fail("stop strings must not be empty");
+
+    const tok = &s.model.tok;
+    if (!is_chat) {
+        var ids: std.ArrayList(u32) = .empty;
+        switch (f.get("prompt") orelse return f.fail("prompt is required")) {
+            .string => |x| try tok.encodeWithControls(arena, x, &ids),
+            .array => |a| for (a.items) |x| {
+                if (x != .integer or x.integer < 0 or x.integer >= s.model.n_vocab) return f.fail("prompt must be a string or a list of token IDs");
+                try ids.append(arena, @intCast(x.integer));
+            },
+            else => return f.fail("prompt must be a string or a list of token IDs"),
+        }
+        if (ids.items.len == 0) return f.fail("prompt is empty");
+        job.ids = ids.items;
+        return job;
+    }
+
+    const messages = f.get("messages") orelse return f.fail("messages is required");
+    if (messages != .array or messages.array.items.len == 0) return f.fail("messages must be a non-empty list");
+    // Numbers inside tool schemas keep their spelling.
+    var tools: []const Value = &.{};
+    if (f.get("tools")) |t| {
+        if (t != .array) return f.fail("tools must be a list");
+        const exact = try std.json.parseFromSliceLeaky(Value, arena, body, .{ .parse_numbers = false });
+        tools = exact.object.get("tools").?.array.items;
+    }
+    if (f.get("tool_choice")) |c| {
+        const kind = if (c == .string) c.string else "";
+        if (std.mem.eql(u8, kind, "none")) tools = &.{} else if (!std.mem.eql(u8, kind, "auto")) return f.fail("only the tool_choice values auto and none are supported");
+    }
+    job.tools = tools;
+
+    var template = f;
+    if (f.get("chat_template_kwargs")) |k| {
+        if (k != .object) return f.fail("chat_template_kwargs must be an object");
+        template.o = k.object;
+    }
+    const wanted = template.get("reasoning_effort") orelse f.get("reasoning_effort");
+    var effort: ?chat.Effort = null;
+    if (wanted) |e| {
+        if (e != .string) return f.fail("reasoning_effort must be a string");
+        const names = [_]struct { []const u8, chat.Effort }{ .{ "off", .off }, .{ "none", .off }, .{ "minimal", .low }, .{ "low", .low }, .{ "medium", .high }, .{ "high", .high }, .{ "xhigh", .xhigh }, .{ "max", .xhigh } };
+        for (names) |n| {
+            if (std.mem.eql(u8, n[0], e.string)) effort = n[1];
+        }
+        if (effort == null) return f.fail("unknown reasoning_effort");
+    }
+    if (template.get("enable_thinking") orelse f.get("enable_thinking")) |t| {
+        if (t != .bool) return f.bad("enable_thinking");
+        if (!t.bool) effort = .off else if (effort == .off) return f.fail("enable_thinking conflicts with reasoning_effort");
+    }
+    const level = effort orelse .high;
+    const r = try chat.render(arena, tok, s.controls, messages.array.items, tools, level, try template.boolean("preserve_thinking", true), problem);
+    job.ids = r.ids;
+    job.marks = r.marks;
+    job.thinking = level != .off;
+    return job;
+}
+
+const Probability = struct { id: u32, logprob: f32 };
+const TokenProbabilities = struct { id: u32, logprob: f32, top_logprobs: []const Probability };
+const Usage = struct { prompt_tokens: usize, completion_tokens: usize, total_tokens: usize, prompt_tokens_details: struct { cached_tokens: usize } };
+const Timings = struct { cache_n: usize, prompt_n: usize, prompt_ms: f64, prompt_per_second: f64, predicted_n: usize, predicted_ms: f64, predicted_per_second: f64 };
+const CallOut = struct { index: usize, id: []const u8, type: []const u8 = "function", function: chat.Call };
+
+const Generation = struct {
+    s: *Server,
+    arena: Allocator,
+    job: *const Job,
+    req: *std.http.Server.Request,
+    id: u64,
+    created: i64,
+    body: std.http.BodyWriter = undefined,
+    body_buf: [4096]u8 = undefined,
+
+    thinking: bool = false,
+    in_call: bool = false,
+    /// Decoded bytes not yet released: an unfinished character or a possible stop string.
+    pending: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+    content: std.ArrayList(u8) = .empty,
+    call: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(CallOut) = .empty,
+    probs: std.ArrayList(TokenProbabilities) = .empty,
+    finish_reason: []const u8 = "length",
+    cached: usize = 0,
+    produced: usize = 0,
+    prompt_ms: f64 = 0,
+    predicted_ms: f64 = 0,
+
+    fn model(g: *Generation) *engine.Model {
+        return g.s.model;
+    }
+
+    fn open(g: *Generation) !void {
+        g.body = try g.req.respondStreaming(&g.body_buf, .{ .respond_options = .{ .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/event-stream" },
+            .{ .name = "cache-control", .value = "no-cache" },
+        } } });
+        if (g.job.chat) try g.chunk(.{ .role = @as([]const u8, "assistant"), .content = "" }, null);
+        try g.body.flush();
+    }
+
+    fn event(g: *Generation, data: []const u8) !void {
+        try g.body.writer.print("data: {s}\n\n", .{data});
+        try g.body.flush();
+    }
+
+    fn name(g: *Generation) ![]const u8 {
+        return std.fmt.allocPrint(g.arena, "{s}-{x}-{d}", .{ if (g.job.chat) "chatcmpl" else "cmpl", @as(u64, @bitCast(g.created)), g.id });
+    }
+
+    fn chunk(g: *Generation, delta: anytype, reason: ?[]const u8) !void {
+        try g.event(try std.json.Stringify.valueAlloc(g.arena, .{
+            .id = try g.name(),
+            .object = "chat.completion.chunk",
+            .created = g.created,
+            .model = g.s.o.alias,
+            .choices = .{.{ .index = 0, .delta = delta, .finish_reason = reason }},
+        }, .{}));
+    }
+
+    fn emit(g: *Generation, text: []const u8) !void {
+        if (text.len == 0) return;
+        try (if (g.thinking) &g.reasoning else &g.content).appendSlice(g.arena, text);
+        if (!g.job.stream) return;
+        if (!g.job.chat) return g.event(try std.json.Stringify.valueAlloc(g.arena, .{
+            .id = try g.name(),
+            .object = "text_completion",
+            .created = g.created,
+            .model = g.s.o.alias,
+            .choices = .{.{ .index = 0, .text = text, .finish_reason = null }},
+        }, .{}));
+        if (g.thinking) try g.chunk(.{ .reasoning_content = text }, null) else try g.chunk(.{ .content = text }, null);
+    }
+
+    /// Releases decoded text up to the first stop string. Returns true if one was found.
+    fn release(g: *Generation, last: bool) !bool {
+        var text = g.pending.items;
+        if (!g.thinking) for (g.job.stop) |stop| if (std.mem.indexOf(u8, text, stop)) |at| {
+            text = text[0..at];
+            var first = text;
+            for (g.job.stop) |other| if (std.mem.indexOf(u8, first, other)) |b| {
+                first = first[0..b];
+            };
+            const safe = try validUtf8(g.arena, first);
+            g.pending.clearRetainingCapacity();
+            try g.emit(safe);
+            return true;
+        };
+        var n = text.len;
+        if (!last) {
+            n = completeUtf8(text);
+            if (!g.thinking) for (g.job.stop) |stop| {
+                var k = @min(stop.len - 1, text.len);
+                while (k > 0) : (k -= 1) if (std.mem.endsWith(u8, text, stop[0..k])) {
+                    n = @min(n, text.len - k);
+                    break;
+                };
+            };
+        }
+        const safe = try validUtf8(g.arena, text[0..n]);
+        const rest = text.len - n;
+        std.mem.copyForwards(u8, text[0..rest], text[n..]);
+        g.pending.shrinkRetainingCapacity(rest);
+        try g.emit(safe);
+        return false;
+    }
+
+    /// Returns true when generation should stop.
+    fn accept(g: *Generation, id: u32) !bool {
+        const c = g.s.controls;
+        const tok = &g.model().tok;
+        if (id == c.end or id == c.text_end or id == c.start or id == tok.eos_token_id) return true;
+        if (g.job.chat) {
+            if (id == c.think or id == c.think_end) {
+                _ = try g.release(true);
+                g.thinking = id == c.think;
+                return false;
+            }
+            if (id == c.call and g.job.tools.len > 0 and !g.thinking) {
+                if (try g.release(true)) return true;
+                g.in_call = true;
+                g.call.clearRetainingCapacity();
+                return false;
+            }
+            if (g.in_call) {
+                if (id != c.call_end) {
+                    try tok.appendBytes(g.arena, id, &g.call);
+                    return false;
+                }
+                g.in_call = false;
+                try g.finishCall(true);
+                return false;
+            }
+        }
+        const start = g.pending.items.len;
+        try tok.appendBytes(g.arena, id, &g.pending);
+        if (g.pending.items.len == start) {
+            if (id == c.call or id == c.call_end) try g.pending.appendSlice(g.arena, tok.vocab[id]);
+        }
+        // The newlines between the reasoning and the answer belong to neither.
+        if (g.job.thinking and !g.thinking and g.content.items.len == 0) {
+            const lead = g.pending.items.len - std.mem.trimStart(u8, g.pending.items, "\r\n").len;
+            g.pending.replaceRangeAssumeCapacity(0, lead, "");
+        }
+        return g.release(false);
+    }
+
+    fn finishCall(g: *Generation, closed: bool) !void {
+        const text = try validUtf8(g.arena, g.call.items);
+        const parsed = if (closed) try chat.parseCall(g.arena, text, g.job.tools) else null;
+        const call = parsed orelse {
+            // Not a usable call: show what the model wrote.
+            try g.emit(try std.fmt.allocPrint(g.arena, "<tool_call>{s}{s}", .{ text, if (closed) "</tool_call>" else "" }));
+            return;
+        };
+        const out = CallOut{ .index = g.calls.items.len, .id = try std.fmt.allocPrint(g.arena, "call_{x}_{d}_{d}", .{ @as(u64, @bitCast(g.created)), g.id, g.calls.items.len }), .function = .{ .name = try g.arena.dupe(u8, call.name), .arguments = call.arguments } };
+        try g.calls.append(g.arena, out);
+        if (g.job.stream) try g.chunk(.{ .tool_calls = .{out} }, null);
+    }
+
+    fn generate(g: *Generation) !void {
+        const m = g.model();
+        const io = g.s.io;
+        const job = g.job;
+        const t0 = Io.Timestamp.now(io, .awake);
+        g.cached = try m.rewind(job.ids);
+        for (job.marks) |mark| if (mark > m.position() + MIN_MARK_GAP and mark + MIN_MARK_GAP < job.ids.len) {
+            try m.eval(job.ids[m.position()..mark], false);
+            try m.save();
+        };
+        try m.eval(job.ids[m.position()..], true);
+        try m.save();
+        const t1 = Io.Timestamp.now(io, .awake);
+        g.prompt_ms = millis(t0, t1);
+        defer g.predicted_ms = millis(t1, Io.Timestamp.now(io, .awake));
+
+        g.thinking = job.thinking;
+        var pick = sampler.Sampler.init(job.sampling, @truncate(@as(u96, @bitCast(Io.Timestamp.now(io, .real).nanoseconds))));
+        var counts: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
+        var reasoned: usize = 0;
+        const room = m.opts.context - job.ids.len;
+        const limit = if (job.max_tokens == 0) 0 else @min(job.max_tokens, room);
+        while (g.produced < limit) {
+            const logits = m.logits();
+            if (job.presence != 0 or job.frequency != 0) for (counts.keys(), counts.values()) |id, n| {
+                logits[id] -= job.presence + job.frequency * @as(f32, @floatFromInt(n));
+            };
+            var id = try pick.next(logits);
+            if (g.thinking and reasoned >= g.s.o.reasoning_budget) id = g.s.controls.think_end;
+            if (g.thinking) reasoned += 1;
+            g.produced += 1;
+            if (job.n_probs > 0) try g.addProbabilities(logits, id);
+            if (job.presence != 0 or job.frequency != 0) (try counts.getOrPutValue(g.arena, id, 0)).value_ptr.* += 1;
+            if (try g.accept(id)) {
+                g.finish_reason = "stop";
+                break;
+            }
+            if (g.produced == limit) break;
+            if (t0.durationTo(Io.Timestamp.now(io, .awake)).toSeconds() >= g.s.o.max_seconds) break;
+            try m.eval(&.{id}, true);
+        }
+        _ = try g.release(true);
+        if (g.in_call) try g.finishCall(false);
+        if (g.calls.items.len > 0) g.finish_reason = "tool_calls";
+    }
+
+    fn addProbabilities(g: *Generation, logits: []const f32, id: u32) !void {
+        var buf: [64]sampler.Candidate = undefined;
+        const c = sampler.top(logits, buf[0..g.job.n_probs]);
+        const list = try g.arena.alloc(Probability, c.len);
+        const own = sampler.logProb(logits, id);
+        for (list, c) |*o, x| o.* = .{ .id = x.id, .logprob = own + x.logit - logits[id] };
+        try g.probs.append(g.arena, .{ .id = id, .logprob = own, .top_logprobs = list });
+    }
+
+    fn finish(g: *Generation) !void {
+        const n = g.job.ids.len;
+        const usage = Usage{ .prompt_tokens = n, .completion_tokens = g.produced, .total_tokens = n + g.produced, .prompt_tokens_details = .{ .cached_tokens = g.cached } };
+        // The first token comes from the prompt's own logits.
+        const timings = Timings{
+            .cache_n = g.cached,
+            .prompt_n = n - g.cached,
+            .prompt_ms = g.prompt_ms,
+            .prompt_per_second = rate(n - g.cached, g.prompt_ms),
+            .predicted_n = g.produced,
+            .predicted_ms = g.predicted_ms,
+            .predicted_per_second = rate(g.produced, g.predicted_ms),
+        };
+        g.s.log.print("request {d}: prompt {d} ({d} cached) {d:.0} ms {d:.1} tok/s, generated {d} {d:.0} ms {d:.1} tok/s, {s}\n", .{ g.id, n, g.cached, g.prompt_ms, timings.prompt_per_second, g.produced, g.predicted_ms, timings.predicted_per_second, g.finish_reason }) catch {};
+        g.s.log.flush() catch {};
+        const id = try g.name();
+        if (g.job.stream) {
+            if (g.job.chat) try g.chunk(struct {}{}, g.finish_reason) else try g.event(try std.json.Stringify.valueAlloc(g.arena, .{
+                .id = id,
+                .object = "text_completion",
+                .created = g.created,
+                .model = g.s.o.alias,
+                .choices = .{.{ .index = 0, .text = "", .finish_reason = g.finish_reason }},
+            }, .{}));
+            if (g.job.include_usage) try g.event(try std.json.Stringify.valueAlloc(g.arena, .{
+                .id = id,
+                .object = if (g.job.chat) @as([]const u8, "chat.completion.chunk") else "text_completion",
+                .created = g.created,
+                .model = g.s.o.alias,
+                .choices = [0]u8{},
+                .usage = usage,
+                .timings = timings,
+            }, .{}));
+            try g.event("[DONE]");
+            return g.body.end();
+        }
+        const o = std.json.Stringify.Options{ .emit_null_optional_fields = false };
+        const text = if (g.job.chat) try std.json.Stringify.valueAlloc(g.arena, .{
+            .id = id,
+            .object = "chat.completion",
+            .created = g.created,
+            .model = g.s.o.alias,
+            .choices = .{.{
+                .index = 0,
+                .message = .{
+                    .role = "assistant",
+                    .content = g.content.items,
+                    .reasoning_content = if (g.reasoning.items.len > 0) @as(?[]const u8, g.reasoning.items) else null,
+                    .tool_calls = if (g.calls.items.len > 0) @as(?[]const CallOut, g.calls.items) else null,
+                },
+                .finish_reason = g.finish_reason,
+            }},
+            .usage = usage,
+            .timings = timings,
+        }, o) else try std.json.Stringify.valueAlloc(g.arena, .{
+            .id = id,
+            .object = "text_completion",
+            .created = g.created,
+            .model = g.s.o.alias,
+            .choices = .{.{ .index = 0, .text = g.content.items, .finish_reason = g.finish_reason }},
+            .completion_probabilities = if (g.probs.items.len > 0) @as(?[]const TokenProbabilities, g.probs.items) else null,
+            .usage = usage,
+            .timings = timings,
+        }, o);
+        try reply(g.req, .ok, text);
+    }
+};
+
+fn millis(a: Io.Timestamp, b: Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(a.durationTo(b).nanoseconds)) / 1e6;
+}
+
+fn rate(n: usize, ms: f64) f64 {
+    return if (ms > 0) @as(f64, @floatFromInt(n)) * 1000 / ms else 0;
+}
+
+/// Length without an unfinished trailing character.
+fn completeUtf8(s: []const u8) usize {
+    var i = s.len;
+    while (i > 0 and s.len - i < 4) {
+        i -= 1;
+        if (s[i] & 0xc0 == 0x80) continue;
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch return s.len;
+        return if (i + n > s.len) i else s.len;
+    }
+    return s.len;
+}
+
+/// Copies `s`, replacing invalid bytes, so that it can be sent as JSON.
+fn validUtf8(arena: Allocator, s: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(s)) return arena.dupe(u8, s);
+    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(s)});
+}
+
+test "partial characters are held back" {
+    try std.testing.expectEqual(3, completeUtf8("abc"));
+    try std.testing.expectEqual(1, completeUtf8("a\xe2\x82"));
+    try std.testing.expectEqual(4, completeUtf8("a\xe2\x82\xac"));
+    try std.testing.expectEqual(0, completeUtf8("\xf0\x9f\x99"));
+    try std.testing.expectEqual(1, completeUtf8("\xff"));
+}

@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--checkpoints N] |\n  bench <path.gguf> [--pp 512,4096] [-n 128] [--reps 3] [--ctx N] [--gpus A,B] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] |\n  transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
         return;
     }
 
@@ -168,6 +168,10 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "bench") or std.mem.eql(u8, cmd, "run")) return @import("bench.zig").main(gpa, io, out, cmd[0] == 'b', args[2..]);
+
+    if (std.mem.eql(u8, cmd, "serve")) return serve(gpa, io, out, args[2..]);
+
     if (std.mem.eql(u8, cmd, "transcribe")) {
         if (args.len < 4) {
             try out.print("usage: spindle transcribe <model.bin> <audio.wav>\n", .{});
@@ -240,6 +244,44 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.print("unknown command: {s}\n", .{cmd});
+}
+
+fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const []const u8) !void {
+    var model = spindle.models.deltanet_moe.Options{};
+    var o = spindle.server.http.Options{};
+    var path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (!std.mem.startsWith(u8, a, "-")) {
+            if (path != null) return error.InvalidArguments;
+            path = a;
+            continue;
+        }
+        i += 1;
+        if (i >= args.len) return error.InvalidArguments;
+        const v = args[i];
+        if (std.mem.eql(u8, a, "--host")) {
+            o.host = v;
+        } else if (std.mem.eql(u8, a, "--port")) {
+            o.port = try std.fmt.parseInt(u16, v, 10);
+        } else if (std.mem.eql(u8, a, "--alias")) {
+            o.alias = v;
+        } else if (std.mem.eql(u8, a, "--reasoning-budget")) {
+            o.reasoning_budget = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--max-seconds")) {
+            o.max_seconds = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--ctx")) {
+            model.context = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--checkpoints")) {
+            model.checkpoints = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--gpus")) {
+            model.gpus = try @import("bench.zig").parseGpus(v);
+        } else return error.InvalidArguments;
+    }
+    const m = try spindle.models.deltanet_moe.Model.load(gpa, io, path orelse return error.InvalidArguments, model, out);
+    defer m.deinit();
+    try spindle.server.http.run(gpa, io, m, o, out);
 }
 
 const DEFAULT_SYSTEM_PROMPT =
