@@ -39,6 +39,24 @@ pub fn run(gpa: Allocator, io: std.Io, out: *std.Io.Writer, index: ?usize) !void
     try out.print("PASS {d} shaders in {d} ms\n", .{ spindle.shaders.all.len, elapsed });
 }
 
+/// Correctness and latency of the host-memory all-reduce between two adapters.
+pub fn allReduce(gpa: Allocator, io: std.Io, out: *std.Io.Writer, ids: [2]usize) !void {
+    const tp = spindle.vk.tp;
+    var gpus: [2]tp.Gpu = undefined;
+    gpus[0] = try tp.Gpu.init(gpa, ids[0]);
+    defer gpus[0].deinit();
+    gpus[1] = try tp.Gpu.init(gpa, ids[1]);
+    defer gpus[1].deinit();
+    for ([_]u32{ 2048, 16384, 131072 }) |n| {
+        for ([_]u32{ 1, 80 }) |chain| {
+            const r = try tp.benchAllReduce(gpa, io, &gpus, n, chain, if (chain == 1) 200 else 20);
+            try out.print("all-reduce {d} floats, {d} per submit: {d:.1} us each, max_err={d:.6}\n", .{ n, chain, r.us, r.max_err });
+            try out.flush();
+            if (r.max_err > 1e-4) return error.Mismatch;
+        }
+    }
+}
+
 fn staging(ctx: *rt.Context) !void {
     // Force staging even when the device-local heap is also host coherent.
     const n = 68 * 1024 * 1024;

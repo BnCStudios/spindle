@@ -1,4 +1,9 @@
 const std = @import("std");
+const gguf = @import("gguf.zig");
+pub const iq3s_grid = @import("quant_tables.zig").iq3s_grid;
+
+/// Shared IQ4_NL / IQ4_XS codebook.
+pub const iq4nl_values = [16]i8{ -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 
 pub const Q8_0Block = extern struct {
     d: f16,
@@ -72,7 +77,13 @@ pub const IQ4_XSBlock = extern struct {
     qs: [128]u8,
 };
 
+pub const IQ4_NLBlock = extern struct {
+    d: f16,
+    qs: [16]u8,
+};
+
 comptime {
+    std.debug.assert(@sizeOf(IQ4_NLBlock) == 18);
     std.debug.assert(@sizeOf(Q8_0Block) == 34);
     std.debug.assert(@sizeOf(Q2_KBlock) == 84);
     std.debug.assert(@sizeOf(Q4_KBlock) == 144);
@@ -272,4 +283,102 @@ test "Q6_K golden dot uses both 128-element halves and signed scale extremes" {
     try std.testing.expectEqual(@as(f32, 64 * 255 * 0.125), dotQ6_KScalar(&b, &x));
     b.d = 0;
     try std.testing.expectEqual(@as(f32, 0), dotQ6_KScalar(&b, &x));
+}
+
+fn blockAt(comptime T: type, bytes: []const u8, i: usize) T {
+    return std.mem.bytesToValue(T, bytes[i * @sizeOf(T) ..][0..@sizeOf(T)]);
+}
+
+/// Scalar reference dequantization of one row (or any whole number of blocks) of raw GGUF data.
+pub fn dequantRow(ty: gguf.GgmlType, src: []const u8, out: []f32) error{UnsupportedQuant}!void {
+    switch (ty) {
+        .f32 => for (out, 0..) |*o, i| {
+            o.* = blockAt(f32, src, i);
+        },
+        .f16 => for (out, 0..) |*o, i| {
+            o.* = blockAt(f16, src, i);
+        },
+        .bf16 => for (out, 0..) |*o, i| {
+            o.* = @bitCast(@as(u32, blockAt(u16, src, i)) << 16);
+        },
+        .q8_0 => for (0..out.len / 32) |i| {
+            const b = blockAt(Q8_0Block, src, i);
+            for (0..32) |j| out[i * 32 + j] = @as(f32, b.d) * @as(f32, @floatFromInt(b.qs[j]));
+        },
+        .q4_k => for (0..out.len / 256) |i| {
+            const b = blockAt(Q4_KBlock, src, i);
+            for (0..8) |j| {
+                const sm = decodeQ4KScaleMin(j, &b.scales);
+                const d = @as(f32, b.d) * @as(f32, @floatFromInt(sm.sc));
+                const m = @as(f32, b.dmin) * @as(f32, @floatFromInt(sm.m));
+                for (0..32) |l| {
+                    const q = b.qs[(j / 2) * 32 + l];
+                    out[i * 256 + j * 32 + l] = d * @as(f32, @floatFromInt(if (j % 2 == 0) q & 15 else q >> 4)) - m;
+                }
+            }
+        },
+        .q6_k => for (0..out.len / 256) |i| {
+            const b = blockAt(Q6_KBlock, src, i);
+            dequantQ6_KBlock(&b, out[i * 256 ..][0..256]);
+        },
+        .iq3_s => for (0..out.len / 256) |i| {
+            const b = blockAt(IQ3_SBlock, src, i);
+            for (0..64) |g| {
+                const ib = g / 8;
+                const nib = (b.scales[ib / 2] >> @intCast(4 * (ib % 2))) & 15;
+                const db = @as(f32, b.d) * @as(f32, @floatFromInt(1 + 2 * @as(u32, nib)));
+                const hi: u32 = (b.qh[ib] >> @intCast(g % 8)) & 1;
+                const e = iq3s_grid[b.qs[g] | (hi << 8)];
+                for (0..4) |j| {
+                    const mag: f32 = @floatFromInt((e >> @intCast(8 * j)) & 255);
+                    const neg = (b.signs[g / 2] >> @intCast(4 * (g % 2) + j)) & 1 != 0;
+                    out[i * 256 + g * 4 + j] = if (neg) -db * mag else db * mag;
+                }
+            }
+        },
+        .iq4_xs => for (0..out.len / 256) |i| {
+            const b = blockAt(IQ4_XSBlock, src, i);
+            for (0..8) |ib| {
+                const ls = ((b.scales_l[ib / 2] >> @intCast(4 * (ib % 2))) & 15) | (((b.scales_h >> @intCast(2 * ib)) & 3) << 4);
+                const dl = @as(f32, b.d) * (@as(f32, @floatFromInt(ls)) - 32.0);
+                for (0..16) |j| {
+                    const q = b.qs[ib * 16 + j];
+                    out[i * 256 + ib * 32 + j] = dl * @as(f32, @floatFromInt(iq4nl_values[q & 15]));
+                    out[i * 256 + ib * 32 + j + 16] = dl * @as(f32, @floatFromInt(iq4nl_values[q >> 4]));
+                }
+            }
+        },
+        .iq4_nl => for (0..out.len / 32) |i| {
+            const b = blockAt(IQ4_NLBlock, src, i);
+            for (0..16) |j| {
+                out[i * 32 + j] = @as(f32, b.d) * @as(f32, @floatFromInt(iq4nl_values[b.qs[j] & 15]));
+                out[i * 32 + j + 16] = @as(f32, b.d) * @as(f32, @floatFromInt(iq4nl_values[b.qs[j] >> 4]));
+            }
+        },
+        else => return error.UnsupportedQuant,
+    }
+}
+
+test "dequantRow agrees with the per-block dot references" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    var x: [256]f32 = undefined;
+    for (&x) |*v| v.* = r.float(f32) - 0.5;
+    var w: [256]f32 = undefined;
+    var q4: Q4_KBlock = undefined;
+    r.bytes(std.mem.asBytes(&q4));
+    q4.d = 0.01;
+    q4.dmin = 0.02;
+    try dequantRow(.q4_k, std.mem.asBytes(&q4), &w);
+    var s: f32 = 0;
+    for (w, x) |a, b| s += a * b;
+    try std.testing.expectApproxEqAbs(dotQ4_KScalar(&q4, &x), s, 1e-4);
+
+    // IQ3_S: codebook entry 0 is all ones, scale nibble 0 => +/- d.
+    var q3 = std.mem.zeroes(IQ3_SBlock);
+    q3.d = 0.5;
+    q3.signs[0] = 0b10;
+    try dequantRow(.iq3_s, std.mem.asBytes(&q3), &w);
+    try std.testing.expectEqual(@as(f32, 0.5), w[0]);
+    try std.testing.expectEqual(@as(f32, -0.5), w[1]);
 }

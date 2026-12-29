@@ -1,0 +1,497 @@
+//! Multi-GPU (`TP=2`) Vulkan runtime.
+//!
+//! `Gpu` adds pooled VRAM spans, host memory shared between devices, and `sl` pipelines to a `Context`.
+//! `Cmd` is a command buffer recorded once and resubmitted for every token.
+//!
+//! All-reduce: both devices import the same host pages (`VK_EXT_external_memory_host`). At a reduction each GPU writes
+//! its partial into its own slot, sets a `VkEvent` and waits on another one. A CPU thread (`AllReduce.relay`) polls the
+//! first and sets the peer's second. On AMD both operations are plain memory accesses, so a whole forward pass stays a
+//! single submit per GPU. Spinning inside a shader does not work there: the poll keeps hitting a stale cached line, even
+//! with `VK_AMD_device_coherent_memory`. Slots alternate between two copies: a slot is reused two reductions later, by
+//! which time the peer has finished reading it.
+const std = @import("std");
+const rt = @import("runtime.zig");
+const sl = @import("sl.zig");
+const Allocator = std.mem.Allocator;
+
+pub const HOST_ALIGN = 65536;
+const HOST_POINTER_BIT: u32 = 0x80; // VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+const BLOCK_BYTES: u64 = 1 << 30;
+const USAGE: u32 = rt.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | rt.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | rt.VK_BUFFER_USAGE_TRANSFER_DST_BIT | 0x100; // + INDIRECT
+
+const ExternalBufferInfo = extern struct { sType: u32 = 1000072000, pNext: ?*const anyopaque = null, handleTypes: u32 = HOST_POINTER_BIT };
+const ImportHostInfo = extern struct { sType: u32 = 1000178000, pNext: ?*const anyopaque = null, handleType: u32 = HOST_POINTER_BIT, ptr: *anyopaque };
+const HostPointerProps = extern struct { sType: u32 = 1000178001, pNext: ?*anyopaque = null, memoryTypeBits: u32 = 0 };
+const EventInfo = extern struct { sType: u32 = 10, pNext: ?*const anyopaque = null, flags: u32 = 0 };
+const VkEvent = u64;
+const QueryPoolInfo = extern struct { sType: u32 = 11, pNext: ?*const anyopaque = null, flags: u32 = 0, queryType: u32 = 2, queryCount: u32, pipelineStatistics: u32 = 0 };
+
+/// A byte range of a Vulkan buffer.
+pub const Span = struct {
+    buf: rt.VkBuffer = 0,
+    off: u64 = 0,
+    len: u64 = 0,
+
+    pub fn sub(s: Span, off: u64, len: u64) Span {
+        std.debug.assert(off + len <= s.len);
+        return .{ .buf = s.buf, .off = s.off + off, .len = len };
+    }
+};
+
+/// Host pages visible to the CPU and to every GPU that imported them.
+pub const HostMem = struct {
+    bytes: []align(HOST_ALIGN) u8,
+
+    pub fn alloc(n: usize) Allocator.Error!HostMem {
+        const m = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(HOST_ALIGN), std.mem.alignForward(usize, n, HOST_ALIGN));
+        @memset(m, 0);
+        return .{ .bytes = m };
+    }
+    pub fn free(self: *HostMem) void {
+        std.heap.page_allocator.free(self.bytes);
+        self.* = undefined;
+    }
+    pub fn slice(self: HostMem, comptime T: type, off: usize, n: usize) []T {
+        return @alignCast(std.mem.bytesAsSlice(T, self.bytes[off..][0 .. n * @sizeOf(T)]));
+    }
+};
+
+pub const Gpu = struct {
+    gpa: Allocator,
+    ctx: rt.Context,
+    blocks: std.ArrayList(struct { buf: rt.VkBuffer, mem: rt.VkDeviceMemory, size: u64, used: u64 }) = .empty,
+    imports: std.ArrayList(struct { buf: rt.VkBuffer, mem: rt.VkDeviceMemory }) = .empty,
+    pipes: std.ArrayList(rt.Pipeline) = .empty,
+    vram_used: u64 = 0,
+    vkGetMemoryHostPointerProperties: *const fn (rt.VkDevice, u32, *const anyopaque, *HostPointerProps) callconv(.c) i32,
+    vkCmdDispatchIndirect: *const fn (rt.VkCommandBuffer, rt.VkBuffer, u64) callconv(.c) void,
+    vkCreateEvent: *const fn (rt.VkDevice, *const EventInfo, ?*const anyopaque, *VkEvent) callconv(.c) i32,
+    vkDestroyEvent: *const fn (rt.VkDevice, VkEvent, ?*const anyopaque) callconv(.c) void,
+    vkGetEventStatus: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
+    vkSetEvent: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
+    vkResetEvent: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
+    vkCmdSetEvent: *const fn (rt.VkCommandBuffer, VkEvent, u32) callconv(.c) void,
+    vkCmdWaitEvents: *const fn (rt.VkCommandBuffer, u32, [*]const VkEvent, u32, u32, u32, ?*const rt.VkMemoryBarrier, u32, ?*const anyopaque, u32, ?*const anyopaque) callconv(.c) void,
+    vkCreateQueryPool: *const fn (rt.VkDevice, *const QueryPoolInfo, ?*const anyopaque, *u64) callconv(.c) i32,
+    vkDestroyQueryPool: *const fn (rt.VkDevice, u64, ?*const anyopaque) callconv(.c) void,
+    vkCmdResetQueryPool: *const fn (rt.VkCommandBuffer, u64, u32, u32) callconv(.c) void,
+    vkCmdWriteTimestamp: *const fn (rt.VkCommandBuffer, u32, u64, u32) callconv(.c) void,
+    vkGetQueryPoolResults: *const fn (rt.VkDevice, u64, u32, u32, usize, *anyopaque, u64, u32) callconv(.c) i32,
+
+    pub fn init(gpa: Allocator, index: usize) !Gpu {
+        var ctx = try rt.Context.initOpts(gpa, .{ .device_index = index, .import_host_memory = true });
+        errdefer ctx.deinit();
+        return .{
+            .gpa = gpa,
+            .ctx = ctx,
+            .vkGetMemoryHostPointerProperties = try ctx.deviceProc(@FieldType(Gpu, "vkGetMemoryHostPointerProperties"), "vkGetMemoryHostPointerPropertiesEXT"),
+            .vkCmdDispatchIndirect = try ctx.deviceProc(@FieldType(Gpu, "vkCmdDispatchIndirect"), "vkCmdDispatchIndirect"),
+            .vkCreateEvent = try ctx.deviceProc(@FieldType(Gpu, "vkCreateEvent"), "vkCreateEvent"),
+            .vkDestroyEvent = try ctx.deviceProc(@FieldType(Gpu, "vkDestroyEvent"), "vkDestroyEvent"),
+            .vkGetEventStatus = try ctx.deviceProc(@FieldType(Gpu, "vkGetEventStatus"), "vkGetEventStatus"),
+            .vkSetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkSetEvent"), "vkSetEvent"),
+            .vkResetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkResetEvent"), "vkResetEvent"),
+            .vkCmdSetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkCmdSetEvent"), "vkCmdSetEvent"),
+            .vkCmdWaitEvents = try ctx.deviceProc(@FieldType(Gpu, "vkCmdWaitEvents"), "vkCmdWaitEvents"),
+            .vkCreateQueryPool = try ctx.deviceProc(@FieldType(Gpu, "vkCreateQueryPool"), "vkCreateQueryPool"),
+            .vkDestroyQueryPool = try ctx.deviceProc(@FieldType(Gpu, "vkDestroyQueryPool"), "vkDestroyQueryPool"),
+            .vkCmdResetQueryPool = try ctx.deviceProc(@FieldType(Gpu, "vkCmdResetQueryPool"), "vkCmdResetQueryPool"),
+            .vkCmdWriteTimestamp = try ctx.deviceProc(@FieldType(Gpu, "vkCmdWriteTimestamp"), "vkCmdWriteTimestamp"),
+            .vkGetQueryPoolResults = try ctx.deviceProc(@FieldType(Gpu, "vkGetQueryPoolResults"), "vkGetQueryPoolResults"),
+        };
+    }
+
+    /// Frees every span, import and pipeline. All `Cmd`s must be gone.
+    pub fn deinit(self: *Gpu) void {
+        _ = self.ctx.vkQueueWaitIdle(self.ctx.queue);
+        for (self.pipes.items) |*p| p.deinit(&self.ctx);
+        self.pipes.deinit(self.gpa);
+        for (self.blocks.items) |b| {
+            self.ctx.vkDestroyBuffer(self.ctx.device, b.buf, null);
+            self.ctx.vkFreeMemory(self.ctx.device, b.mem, null);
+        }
+        self.blocks.deinit(self.gpa);
+        for (self.imports.items) |b| {
+            self.ctx.vkDestroyBuffer(self.ctx.device, b.buf, null);
+            self.ctx.vkFreeMemory(self.ctx.device, b.mem, null);
+        }
+        self.imports.deinit(self.gpa);
+        self.ctx.deinit();
+        self.* = undefined;
+    }
+
+    /// Sub-allocates device-local memory (256-byte aligned, never freed individually).
+    pub fn alloc(self: *Gpu, bytes: u64) !Span {
+        const need = std.mem.alignForward(u64, @max(bytes, 16), 256);
+        for (self.blocks.items) |*b| if (b.size - b.used >= need) {
+            defer b.used += need;
+            return .{ .buf = b.buf, .off = b.used, .len = need };
+        };
+        const c = &self.ctx;
+        const size = @max(BLOCK_BYTES, need);
+        var buf: rt.VkBuffer = 0;
+        if (c.vkCreateBuffer(c.device, &.{ .size = size, .usage = USAGE }, null, &buf) != rt.VK_SUCCESS) return error.VulkanFailed;
+        errdefer c.vkDestroyBuffer(c.device, buf, null);
+        var req: rt.VkMemoryRequirements = undefined;
+        c.vkGetBufferMemoryRequirements(c.device, buf, &req);
+        var mem: rt.VkDeviceMemory = 0;
+        const mt = try c.findMemoryType(req.memoryTypeBits, rt.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (c.vkAllocateMemory(c.device, &.{ .allocationSize = req.size, .memoryTypeIndex = mt }, null, &mem) != rt.VK_SUCCESS) return error.OutOfDeviceMemory;
+        errdefer c.vkFreeMemory(c.device, mem, null);
+        if (c.vkBindBufferMemory(c.device, buf, mem, 0) != rt.VK_SUCCESS) return error.VulkanFailed;
+        try self.blocks.append(self.gpa, .{ .buf = buf, .mem = mem, .size = size, .used = need });
+        self.vram_used += size;
+        return .{ .buf = buf, .off = 0, .len = need };
+    }
+
+    /// Makes host pages accessible to this GPU as a storage buffer.
+    pub fn import(self: *Gpu, host: HostMem) !Span {
+        const c = &self.ctx;
+        const ext = ExternalBufferInfo{};
+        var buf: rt.VkBuffer = 0;
+        if (c.vkCreateBuffer(c.device, &.{ .pNext = &ext, .size = host.bytes.len, .usage = USAGE }, null, &buf) != rt.VK_SUCCESS) return error.VulkanFailed;
+        errdefer c.vkDestroyBuffer(c.device, buf, null);
+        var req: rt.VkMemoryRequirements = undefined;
+        c.vkGetBufferMemoryRequirements(c.device, buf, &req);
+        var props = HostPointerProps{};
+        if (self.vkGetMemoryHostPointerProperties(c.device, HOST_POINTER_BIT, host.bytes.ptr, &props) != rt.VK_SUCCESS) return error.HostImportFailed;
+        const mt = try c.findMemoryType(req.memoryTypeBits & props.memoryTypeBits, rt.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | rt.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        const imp = ImportHostInfo{ .ptr = host.bytes.ptr };
+        var mem: rt.VkDeviceMemory = 0;
+        if (c.vkAllocateMemory(c.device, &.{ .pNext = &imp, .allocationSize = host.bytes.len, .memoryTypeIndex = mt }, null, &mem) != rt.VK_SUCCESS) return error.HostImportFailed;
+        errdefer c.vkFreeMemory(c.device, mem, null);
+        if (c.vkBindBufferMemory(c.device, buf, mem, 0) != rt.VK_SUCCESS) return error.VulkanFailed;
+        try self.imports.append(self.gpa, .{ .buf = buf, .mem = mem });
+        return .{ .buf = buf, .off = 0, .len = host.bytes.len };
+    }
+
+    /// Undoes `import`; required before the host pages are freed. No submission may be using them.
+    pub fn release(self: *Gpu, s: Span) void {
+        for (self.imports.items, 0..) |b, i| if (b.buf == s.buf) {
+            self.ctx.vkDestroyBuffer(self.ctx.device, b.buf, null);
+            self.ctx.vkFreeMemory(self.ctx.device, b.mem, null);
+            _ = self.imports.swapRemove(i);
+            return;
+        };
+    }
+
+    pub fn pipeline(self: *Gpu, name: []const u8, src: []const u8, defs: []const sl.Def) !rt.Pipeline {
+        var sh = try sl.compile(self.gpa, name, src, defs);
+        defer sh.deinit(self.gpa);
+        const p = self.ctx.createPipeline(sh.words, sh.bindings, sh.push_bytes) catch |e| {
+            std.debug.print("pipeline '{s}' rejected by {s}: {s}\n", .{ name, self.ctx.deviceName(), @errorName(e) });
+            return e;
+        };
+        try self.pipes.append(self.gpa, p);
+        return p;
+    }
+};
+
+pub const Cmd = struct {
+    gpu: *Gpu,
+    pool: rt.VkCommandPool = 0,
+    buf: rt.VkCommandBuffer = null,
+    desc: rt.VkDescriptorPool = 0,
+    fence: rt.VkFence = 0,
+    queries: u64 = 0,
+    n_query: u32 = 0,
+    labels: std.ArrayList([]const u8) = .empty,
+    profile: bool = false,
+    n_dispatch: u32 = 0,
+
+    pub const Options = struct { max_sets: u32 = 2048, profile: bool = false };
+
+    pub fn init(gpu: *Gpu, o: Options) !Cmd {
+        const c = &gpu.ctx;
+        var self: Cmd = .{ .gpu = gpu, .profile = o.profile };
+        errdefer self.deinit();
+        if (c.vkCreateCommandPool(c.device, &.{ .queueFamilyIndex = c.queue_family }, null, &self.pool) != rt.VK_SUCCESS) return error.VulkanFailed;
+        if (c.vkAllocateCommandBuffers(c.device, &.{ .commandPool = self.pool }, &self.buf) != rt.VK_SUCCESS) return error.VulkanFailed;
+        const ps = rt.VkDescriptorPoolSize{ .descriptorCount = o.max_sets * 8 };
+        if (c.vkCreateDescriptorPool(c.device, &.{ .maxSets = o.max_sets, .pPoolSizes = &ps }, null, &self.desc) != rt.VK_SUCCESS) return error.VulkanFailed;
+        if (c.vkCreateFence(c.device, &.{}, null, &self.fence) != rt.VK_SUCCESS) return error.VulkanFailed;
+        if (o.profile and gpu.vkCreateQueryPool(c.device, &.{ .queryCount = 8192 }, null, &self.queries) != rt.VK_SUCCESS) return error.VulkanFailed;
+        return self;
+    }
+
+    pub fn deinit(self: *Cmd) void {
+        const c = &self.gpu.ctx;
+        if (self.queries != 0) self.gpu.vkDestroyQueryPool(c.device, self.queries, null);
+        if (self.fence != 0) c.vkDestroyFence(c.device, self.fence, null);
+        if (self.desc != 0) c.vkDestroyDescriptorPool(c.device, self.desc, null);
+        if (self.pool != 0) c.vkDestroyCommandPool(c.device, self.pool, null);
+        self.labels.deinit(self.gpu.gpa);
+        self.* = undefined;
+    }
+
+    pub fn begin(self: *Cmd) !void {
+        const c = &self.gpu.ctx;
+        if (c.vkResetDescriptorPool(c.device, self.desc, 0) != rt.VK_SUCCESS) return error.VulkanFailed;
+        if (c.vkBeginCommandBuffer(self.buf, &.{ .flags = 0 }) != rt.VK_SUCCESS) return error.VulkanFailed;
+        self.n_dispatch = 0;
+        self.n_query = 0;
+        self.labels.clearRetainingCapacity();
+        if (self.profile) {
+            self.gpu.vkCmdResetQueryPool(self.buf, self.queries, 0, 8192);
+            try self.mark("begin");
+        }
+    }
+
+    pub fn end(self: *Cmd) !void {
+        if (self.gpu.ctx.vkEndCommandBuffer(self.buf) != rt.VK_SUCCESS) return error.VulkanFailed;
+    }
+
+    /// Profiling only: attributes the GPU time since the previous mark to `label`.
+    pub fn mark(self: *Cmd, label: []const u8) !void {
+        if (!self.profile or self.n_query >= 8192) return;
+        self.gpu.vkCmdWriteTimestamp(self.buf, 0x2000, self.queries, self.n_query); // BOTTOM_OF_PIPE
+        self.n_query += 1;
+        try self.labels.append(self.gpu.gpa, label);
+    }
+
+    /// Raw timestamps, one per mark.
+    pub fn timestamps(self: *Cmd, out: []u64) ![]u64 {
+        const n = self.n_query;
+        if (self.gpu.vkGetQueryPoolResults(self.gpu.ctx.device, self.queries, 0, n, n * 8, out.ptr, 8, 3) != rt.VK_SUCCESS) return error.VulkanFailed;
+        return out[0..n];
+    }
+
+    fn bind(self: *Cmd, pipe: *const rt.Pipeline, spans: []const Span, push: []const u8) !void {
+        const c = &self.gpu.ctx;
+        if (spans.len != pipe.num_bindings or push.len != pipe.push_bytes) return error.BindingMismatch;
+        var ds: rt.VkDescriptorSet = 0;
+        if (c.vkAllocateDescriptorSets(c.device, &.{ .descriptorPool = self.desc, .pSetLayouts = &pipe.dsl }, &ds) != rt.VK_SUCCESS) return error.OutOfDescriptors;
+        var infos: [rt.MAX_BINDINGS]rt.VkDescriptorBufferInfo = undefined;
+        var writes: [rt.MAX_BINDINGS]rt.VkWriteDescriptorSet = undefined;
+        for (spans, 0..) |s, i| {
+            infos[i] = .{ .buffer = s.buf, .offset = s.off, .range = s.len };
+            writes[i] = .{ .dstSet = ds, .dstBinding = @intCast(i), .pBufferInfo = &infos[i] };
+        }
+        c.vkUpdateDescriptorSets(c.device, @intCast(spans.len), &writes, 0, null);
+        c.vkCmdBindPipeline(self.buf, rt.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.handle);
+        c.vkCmdBindDescriptorSets(self.buf, rt.VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &ds, 0, null);
+        if (push.len > 0) c.vkCmdPushConstants(self.buf, pipe.layout, rt.VK_SHADER_STAGE_COMPUTE_BIT, 0, @intCast(push.len), push.ptr);
+        self.n_dispatch += 1;
+    }
+
+    pub fn dispatch(self: *Cmd, pipe: *const rt.Pipeline, spans: []const Span, push: []const u8, g: [3]u32) !void {
+        try self.bind(pipe, spans, push);
+        self.gpu.ctx.vkCmdDispatch(self.buf, g[0], g[1], g[2]);
+    }
+
+    /// Group counts come from three `u32` at the start of `args`.
+    pub fn dispatchIndirect(self: *Cmd, pipe: *const rt.Pipeline, spans: []const Span, push: []const u8, args: Span) !void {
+        try self.bind(pipe, spans, push);
+        self.gpu.vkCmdDispatchIndirect(self.buf, args.buf, args.off);
+    }
+
+    pub fn copy(self: *Cmd, src: Span, dst: Span) void {
+        const region = rt.VkBufferCopy{ .srcOffset = src.off, .dstOffset = dst.off, .size = @min(src.len, dst.len) };
+        self.gpu.ctx.vkCmdCopyBuffer(self.buf, src.buf, dst.buf, 1, &region);
+    }
+
+    /// Full compute/transfer/indirect/host dependency between everything before and after.
+    pub fn barrier(self: *Cmd) void {
+        const b = rt.VkMemoryBarrier{
+            .srcAccessMask = rt.VK_ACCESS_SHADER_WRITE_BIT | rt.VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = rt.VK_ACCESS_SHADER_READ_BIT | rt.VK_ACCESS_SHADER_WRITE_BIT | rt.VK_ACCESS_TRANSFER_READ_BIT | rt.VK_ACCESS_TRANSFER_WRITE_BIT | 0x1 | 0x2000,
+        };
+        const stages = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | rt.VK_PIPELINE_STAGE_TRANSFER_BIT;
+        self.gpu.ctx.vkCmdPipelineBarrier(self.buf, stages, stages | 0x2 | 0x4000, 0, 1, &b, 0, null, 0, null);
+    }
+
+    /// Shader-to-shader dependency only (the common case inside a layer).
+    pub fn sync(self: *Cmd) void {
+        const b = rt.VkMemoryBarrier{ .srcAccessMask = rt.VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = rt.VK_ACCESS_SHADER_READ_BIT | rt.VK_ACCESS_SHADER_WRITE_BIT };
+        const st = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        self.gpu.ctx.vkCmdPipelineBarrier(self.buf, st, st, 0, 1, &b, 0, null, 0, null);
+    }
+
+    pub fn submit(self: *Cmd) !void {
+        const c = &self.gpu.ctx;
+        if (c.vkResetFences(c.device, 1, &self.fence) != rt.VK_SUCCESS) return error.VulkanFailed;
+        if (c.vkQueueSubmit(c.queue, 1, &.{ .pCommandBuffers = &self.buf }, self.fence) != rt.VK_SUCCESS) return error.VulkanFailed;
+    }
+
+    pub fn wait(self: *Cmd) !void {
+        const c = &self.gpu.ctx;
+        const rc = c.vkWaitForFences(c.device, 1, &self.fence, 1, 20 * std.time.ns_per_s);
+        if (rc != rt.VK_SUCCESS) return if (rc == -4) error.DeviceLost else error.VulkanFailed;
+    }
+
+    pub fn run(self: *Cmd) !void {
+        try self.submit();
+        try self.wait();
+    }
+};
+
+/// Shared-host all-reduce state for two GPUs.
+pub const AllReduce = struct {
+    gpa: Allocator,
+    gpus: *[2]Gpu,
+    host: HostMem,
+    spans: [2]Span,
+    put: [2]rt.Pipeline,
+    max_floats: usize,
+    /// Per GPU and reduction: set by the GPU when its partial is in host memory / set by the CPU when the peer's is.
+    ready: [2][]VkEvent,
+    go: [2][]VkEvent,
+
+    pub const TIMEOUT_MS = 10_000;
+    const EVENT_SET: i32 = 3;
+    const HOST_STAGE: u32 = 0x4000;
+    const HOST_READ: u32 = 0x2000;
+    const HOST_WRITE: u32 = 0x4000;
+
+    const src_put =
+        \\local 64;
+        \\push { uint n4; };
+        \\buffer(0) readonly vec4 a[];
+        \\buffer(1) vec4 h[];
+        \\void main() { const uint i = gid.x; if (i < n4) { h[i] = a[i]; } }
+    ;
+
+    /// `max_ops` is the largest number of reductions in one submission.
+    pub fn init(gpa: Allocator, gpus: *[2]Gpu, max_floats: usize, max_ops: usize) !AllReduce {
+        const slot = std.mem.alignForward(usize, max_floats * 4, 4096);
+        var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put = undefined, .max_floats = slot / 4, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
+        errdefer self.deinit();
+        for (gpus, 0..) |*g, i| {
+            self.spans[i] = try g.import(self.host);
+            self.put[i] = try g.pipeline("ar_put", src_put, &.{});
+            for ([_]*[]VkEvent{ &self.ready[i], &self.go[i] }) |list| {
+                list.* = try gpa.alloc(VkEvent, max_ops);
+                @memset(list.*, 0);
+                for (list.*) |*e| if (g.vkCreateEvent(g.ctx.device, &.{}, null, e) != rt.VK_SUCCESS) return error.VulkanFailed;
+            }
+        }
+        return self;
+    }
+
+    /// No submission may be in flight.
+    pub fn deinit(self: *AllReduce) void {
+        for (self.gpus, self.spans) |*g, s| g.release(s);
+        for (self.gpus, 0..) |*g, i| for ([_][]VkEvent{ self.ready[i], self.go[i] }) |list| {
+            for (list) |e| if (e != 0) g.vkDestroyEvent(g.ctx.device, e, null);
+            self.gpa.free(list);
+        };
+        self.host.free();
+        self.* = undefined;
+    }
+
+    /// Records reduction `idx` (0, 1, 2, … within a submission). The returned span holds the peer's partial and is
+    /// readable by shaders. `partial` must already be visible to shaders.
+    pub fn exchange(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, partial: Span, n: u32) !Span {
+        const g = &self.gpus[me];
+        const size = @as(u64, n) * 4;
+        const bank = (idx & 1) * self.max_floats * 4;
+        const mine = self.spans[me].sub(me * 2 * self.max_floats * 4 + bank, size);
+        const theirs = self.spans[me].sub((1 - me) * 2 * self.max_floats * 4 + bank, size);
+        try cmd.dispatch(&self.put[me], &.{ partial, mine }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
+        const flush = rt.VkMemoryBarrier{ .srcAccessMask = rt.VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = HOST_READ };
+        const cs = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        g.ctx.vkCmdPipelineBarrier(cmd.buf, cs, HOST_STAGE, 0, 1, &flush, 0, null, 0, null);
+        g.vkCmdSetEvent(cmd.buf, self.ready[me][idx], 0x10000); // ALL_COMMANDS
+        const inval = rt.VkMemoryBarrier{ .srcAccessMask = HOST_WRITE, .dstAccessMask = rt.VK_ACCESS_SHADER_READ_BIT };
+        g.vkCmdWaitEvents(cmd.buf, 1, @ptrCast(&self.go[me][idx]), HOST_STAGE, cs, 1, &inval, 0, null, 0, null);
+        return theirs;
+    }
+
+    /// Must run before submitting command buffers with `ops` reductions.
+    pub fn arm(self: *AllReduce, ops: usize) !void {
+        for (self.gpus, 0..) |*g, i| for (0..ops) |k| {
+            if (g.vkResetEvent(g.ctx.device, self.ready[i][k]) != rt.VK_SUCCESS) return error.VulkanFailed;
+            if (g.vkResetEvent(g.ctx.device, self.go[i][k]) != rt.VK_SUCCESS) return error.VulkanFailed;
+        };
+    }
+
+    /// Forwards `ops` reductions between the GPUs. Blocks (spinning) until both have published all of them. On timeout
+    /// the waiting GPUs are released so their submissions still finish, with undefined results.
+    pub fn relay(self: *AllReduce, io: std.Io, ops: usize) !void {
+        var next = [2]usize{ 0, 0 };
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var spins: u32 = 0;
+        while (next[0] < ops or next[1] < ops) {
+            for (self.gpus, 0..) |*g, i| {
+                const k = next[i];
+                if (k < ops and g.vkGetEventStatus(g.ctx.device, self.ready[i][k]) == EVENT_SET) {
+                    const peer = &self.gpus[1 - i];
+                    if (peer.vkSetEvent(peer.ctx.device, self.go[1 - i][k]) != rt.VK_SUCCESS) return error.VulkanFailed;
+                    next[i] += 1;
+                    spins = 0;
+                }
+            }
+            spins +%= 1;
+            if (spins & 0xffff == 0 and t0.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds() > TIMEOUT_MS) {
+                for (self.gpus, 0..) |*g, i| for (self.go[i][0..ops]) |e| {
+                    _ = g.vkSetEvent(g.ctx.device, e);
+                };
+                return error.AllReduceTimeout;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+const src_add =
+    \\local 64;
+    \\push { uint n4; };
+    \\buffer(0) vec4 a[];
+    \\buffer(1) readonly vec4 peer[];
+    \\void main() { const uint i = gid.x; if (i < n4) { a[i] = a[i] + peer[i]; } }
+;
+
+/// Measures correctness and latency of chained all-reduces. Returns microseconds per reduction.
+pub fn benchAllReduce(gpa: Allocator, io: std.Io, gpus: *[2]Gpu, n: u32, chain: u32, reps: u32) !struct { us: f64, max_err: f32 } {
+    var ar = try AllReduce.init(gpa, gpus, n, chain);
+    defer ar.deinit();
+    var hosts: [2]HostMem = undefined;
+    var cmds: [2]Cmd = undefined;
+    var imported: [2]Span = undefined;
+    for (gpus, 0..) |*g, i| {
+        hosts[i] = try HostMem.alloc(n * 8);
+        const hspan = try g.import(hosts[i]);
+        imported[i] = hspan;
+        const vec = try g.alloc(n * 4);
+        const add = try g.pipeline("ar_add", src_add, &.{});
+        cmds[i] = try Cmd.init(g, .{ .max_sets = 4 * chain + 8 });
+        const c = &cmds[i];
+        try c.begin();
+        c.copy(hspan.sub(0, n * 4), vec);
+        c.barrier();
+        for (0..chain) |k| {
+            const peer = try ar.exchange(c, i, @intCast(k), vec.sub(0, n * 4), n);
+            try c.dispatch(&add, &.{ vec, peer }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
+            c.sync();
+        }
+        c.barrier();
+        c.copy(vec, hspan.sub(n * 4, n * 4));
+        c.barrier();
+        try c.end();
+        for (hosts[i].slice(f32, 0, n), 0..) |*v, j| v.* = @as(f32, @floatFromInt(j % 97)) * (if (i == 0) @as(f32, 0.25) else 0.5);
+    }
+    defer for (gpus, &cmds, &hosts, imported) |*g, *c, *h, s| {
+        c.deinit();
+        g.release(s);
+        h.free();
+    };
+    var total_ns: i128 = 0;
+    for (0..reps + 1) |r| {
+        try ar.arm(chain);
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        try cmds[0].submit();
+        try cmds[1].submit();
+        const res = ar.relay(io, chain);
+        try cmds[0].wait();
+        try cmds[1].wait();
+        try res;
+        if (r > 0) total_ns += t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+    }
+    var max_err: f32 = 0;
+    const gain = std.math.pow(f32, 2, @floatFromInt(chain - 1));
+    for (0..n) |j| {
+        const want = @as(f32, @floatFromInt(j % 97)) * 0.75;
+        for (0..2) |i| max_err = @max(max_err, @abs(hosts[i].slice(f32, n * 4, n)[j] / gain - want));
+    }
+    return .{ .us = @as(f64, @floatFromInt(total_ns)) / 1000.0 / @as(f64, @floatFromInt(reps * chain)), .max_err = max_err };
+}

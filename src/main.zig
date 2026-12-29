@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | dump-spv <dir> | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> | transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
         return;
     }
 
@@ -65,6 +65,11 @@ pub fn main(init: std.process.Init) !void {
         else
             return error.InvalidArguments;
         return gpu_test.run(gpa, io, out, index);
+    }
+
+    if (std.mem.eql(u8, cmd, "tp-test")) {
+        const ids = [2]usize{ if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 0, if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 1 };
+        return gpu_test.allReduce(gpa, io, out, ids);
     }
 
     if (std.mem.eql(u8, cmd, "inspect")) {

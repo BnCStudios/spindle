@@ -87,7 +87,7 @@ const VkDeviceCreateInfo = extern struct {
     pEnabledFeatures: ?*const anyopaque = null,
 };
 
-const VkBufferCreateInfo = extern struct {
+pub const VkBufferCreateInfo = extern struct {
     sType: u32 = 12,
     pNext: ?*const anyopaque = null,
     flags: u32 = 0,
@@ -98,13 +98,13 @@ const VkBufferCreateInfo = extern struct {
     pQueueFamilyIndices: ?*const u32 = null,
 };
 
-const VkMemoryRequirements = extern struct {
+pub const VkMemoryRequirements = extern struct {
     size: u64,
     alignment: u64,
     memoryTypeBits: u32,
 };
 
-const VkMemoryAllocateInfo = extern struct {
+pub const VkMemoryAllocateInfo = extern struct {
     sType: u32 = 5,
     pNext: ?*const anyopaque = null,
     allocationSize: u64,
@@ -171,12 +171,12 @@ const VkComputePipelineCreateInfo = extern struct {
     basePipelineIndex: i32 = -1,
 };
 
-const VkDescriptorPoolSize = extern struct {
+pub const VkDescriptorPoolSize = extern struct {
     type: u32 = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     descriptorCount: u32,
 };
 
-const VkDescriptorPoolCreateInfo = extern struct {
+pub const VkDescriptorPoolCreateInfo = extern struct {
     sType: u32 = 33,
     pNext: ?*const anyopaque = null,
     flags: u32 = 0,
@@ -185,7 +185,7 @@ const VkDescriptorPoolCreateInfo = extern struct {
     pPoolSizes: *const VkDescriptorPoolSize,
 };
 
-const VkDescriptorSetAllocateInfo = extern struct {
+pub const VkDescriptorSetAllocateInfo = extern struct {
     sType: u32 = 34,
     pNext: ?*const anyopaque = null,
     descriptorPool: VkDescriptorPool,
@@ -193,13 +193,13 @@ const VkDescriptorSetAllocateInfo = extern struct {
     pSetLayouts: *const VkDescriptorSetLayout,
 };
 
-const VkDescriptorBufferInfo = extern struct {
+pub const VkDescriptorBufferInfo = extern struct {
     buffer: VkBuffer,
     offset: u64 = 0,
     range: u64 = VK_WHOLE_SIZE,
 };
 
-const VkWriteDescriptorSet = extern struct {
+pub const VkWriteDescriptorSet = extern struct {
     sType: u32 = 35,
     pNext: ?*const anyopaque = null,
     dstSet: VkDescriptorSet,
@@ -212,14 +212,14 @@ const VkWriteDescriptorSet = extern struct {
     pTexelBufferView: ?*const anyopaque = null,
 };
 
-const VkCommandPoolCreateInfo = extern struct {
+pub const VkCommandPoolCreateInfo = extern struct {
     sType: u32 = 39,
     pNext: ?*const anyopaque = null,
     flags: u32 = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     queueFamilyIndex: u32,
 };
 
-const VkCommandBufferAllocateInfo = extern struct {
+pub const VkCommandBufferAllocateInfo = extern struct {
     sType: u32 = 40,
     pNext: ?*const anyopaque = null,
     commandPool: VkCommandPool,
@@ -227,20 +227,20 @@ const VkCommandBufferAllocateInfo = extern struct {
     commandBufferCount: u32 = 1,
 };
 
-const VkCommandBufferBeginInfo = extern struct {
+pub const VkCommandBufferBeginInfo = extern struct {
     sType: u32 = 42,
     pNext: ?*const anyopaque = null,
     flags: u32 = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     pInheritanceInfo: ?*const anyopaque = null,
 };
 
-const VkFenceCreateInfo = extern struct {
+pub const VkFenceCreateInfo = extern struct {
     sType: u32 = 8,
     pNext: ?*const anyopaque = null,
     flags: u32 = 0,
 };
 
-const VkSubmitInfo = extern struct {
+pub const VkSubmitInfo = extern struct {
     sType: u32 = 4,
     pNext: ?*const anyopaque = null,
     waitSemaphoreCount: u32 = 0,
@@ -252,14 +252,14 @@ const VkSubmitInfo = extern struct {
     pSignalSemaphores: ?*const u64 = null,
 };
 
-const VkMemoryBarrier = extern struct {
+pub const VkMemoryBarrier = extern struct {
     sType: u32 = 46,
     pNext: ?*const anyopaque = null,
     srcAccessMask: u32,
     dstAccessMask: u32,
 };
 
-const VkBufferCopy = extern struct {
+pub const VkBufferCopy = extern struct {
     srcOffset: u64 = 0,
     dstOffset: u64 = 0,
     size: u64,
@@ -459,6 +459,7 @@ pub const Context = struct {
     queue_family: u32,
     device: VkDevice,
     queue: VkQueue,
+    get_proc: PfnGetDeviceProcAddr,
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     desc_pool: VkDescriptorPool,
@@ -513,6 +514,7 @@ pub const Context = struct {
     vkQueueSubmit: PfnQueueSubmit,
     vkQueueWaitIdle: PfnQueueWaitIdle,
 
+
     /// Also accepts a legacy numeric device index. Prefer initDevice for indexed selection.
     pub fn init(gpa: Allocator, preferred_name: anytype) Error!Context {
         switch (@typeInfo(@TypeOf(preferred_name))) {
@@ -520,18 +522,30 @@ pub const Context = struct {
             .optional => |opt| if (opt.child == usize) return initDevice(gpa, preferred_name),
             else => {},
         }
-        return selectDevice(gpa, null, preferred_name);
+        return selectDevice(gpa, .{}, preferred_name);
     }
 
     pub fn initDevice(gpa: Allocator, device_index: ?usize) Error!Context {
-        return selectDevice(gpa, device_index, null);
+        return initOpts(gpa, .{ .device_index = device_index });
     }
 
     pub fn deviceUuid(self: *const Context) [16]u8 {
         return self.uuid;
     }
 
-    fn selectDevice(gpa: Allocator, device_index: ?usize, preferred_name: ?[]const u8) Error!Context {
+    pub const Options = struct {
+        device_index: ?usize = null,
+        /// Enables `VK_EXT_external_memory_host` so one host allocation can be shared by several devices.
+        import_host_memory: bool = false,
+    };
+
+    pub fn initOpts(gpa: Allocator, opts: Options) Error!Context {
+        return selectDevice(gpa, opts, null);
+    }
+
+    fn selectDevice(gpa: Allocator, opts: Options, preferred_name: ?[]const u8) Error!Context {
+        const device_index = opts.device_index;
+
         var lib = try NativeLib.open();
         errdefer lib.close();
 
@@ -613,7 +627,12 @@ pub const Context = struct {
 
         const prio: f32 = 1.0;
         const qci = VkDeviceQueueCreateInfo{ .queueFamilyIndex = qfi, .pQueuePriorities = &prio };
-        const dci = VkDeviceCreateInfo{ .pQueueCreateInfos = &qci };
+        const exts = [_][*:0]const u8{"VK_EXT_external_memory_host"};
+        const dci = VkDeviceCreateInfo{
+            .pQueueCreateInfos = &qci,
+            .enabledExtensionCount = if (opts.import_host_memory) exts.len else 0,
+            .ppEnabledExtensionNames = if (opts.import_host_memory) @ptrCast(&exts) else null,
+        };
         var device: VkDevice = null;
         try check(vkCreateDevice(phys, &dci, null, &device));
         if (device == null) return error.VulkanFailed;
@@ -642,6 +661,7 @@ pub const Context = struct {
             .queue_family = qfi,
             .device = device,
             .queue = queue,
+            .get_proc = vkGetDeviceProcAddr,
             .cmd_pool = 0,
             .cmd_buf = null,
             .desc_pool = 0,
@@ -710,6 +730,12 @@ pub const Context = struct {
         return ctx;
     }
 
+    /// Loads an additional device-level entry point.
+    pub fn deviceProc(self: *const Context, comptime T: type, comptime name: [:0]const u8) Error!T {
+        const raw = self.get_proc(self.device, name.ptr) orelse return error.SymbolMissing;
+        return @ptrCast(@alignCast(raw));
+    }
+
     pub fn deviceName(self: *const Context) []const u8 {
         return self.device_name_buf[0..self.device_name_len];
     }
@@ -726,7 +752,7 @@ pub const Context = struct {
         self.* = undefined;
     }
 
-    fn findMemoryType(self: *const Context, type_bits: u32, req_flags: u32) Error!u32 {
+    pub fn findMemoryType(self: *const Context, type_bits: u32, req_flags: u32) Error!u32 {
         for (0..@min(self.mem_props.memoryTypeCount, 32)) |i| {
             const bit = @as(u32, 1) << @intCast(i);
             if ((type_bits & bit) != 0 and (self.mem_props.memoryTypes[i].propertyFlags & req_flags) == req_flags) {
