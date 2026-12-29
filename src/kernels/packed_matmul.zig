@@ -139,6 +139,7 @@ pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
     });
     d.add("GROUPED", @intFromBool(o.mode == .expert_in or o.mode == .expert_out));
     d.add("GRP", @backingInt(o.group));
+    d.add("SWAP", @intFromBool(swapped(o)));
     d.add("TY", typeCode(o.ty));
     d.add("LUT", @intFromBool(o.ty == .iq4_xs or o.ty == .iq4_nl));
 }
@@ -168,6 +169,13 @@ pub const source =
     \\float silu1(float v) { return v / (1.0 + exp(-v)); }
     \\float sigm(float v) { return 1.0 / (1.0 + exp(-v)); }
     \\void main() {
+    \\#if SWAP
+    \\  const uint wt = wid.x;
+    \\  const uint wr = wid.y;
+    \\#else
+    \\  const uint wr = wid.x;
+    \\  const uint wt = wid.y;
+    \\#endif
     \\#if LUT
     // Bytes of the shared 16-entry codebook, biased by 127.
     \\  if (lidx < 16) {
@@ -205,15 +213,15 @@ pub const source =
     \\#endif
     \\#if GRP == 2
     \\  const uint e = 0;
-    \\  const uint nv = min(K, n_tok - wid.y * K);
+    \\  const uint nv = min(K, n_tok - wt * K);
     \\#rep k K
-    \\  const uint slot$k = wid.y * K + min($k, nv - 1);
+    \\  const uint slot$k = wt * K + min($k, nv - 1);
     \\#end
     \\#endif
     \\  base = e * (rows * M);
     \\#endif
     \\#if GROUPED == 0
-    \\  const uint nv = min(K, n_tok - wid.y * K);
+    \\  const uint nv = min(K, n_tok - wt * K);
     \\#endif
     \\#rep k K
     \\#if MODE == 1
@@ -227,13 +235,13 @@ pub const source =
     \\  const uint xb$k = (slot$k * x_stride + x_off) / 4 + sub0 * 8;
     \\#endif
     \\#if MODE == 0
-    \\  const uint xb$k = (min(wid.y * K + $k, n_tok - 1) * x_stride + x_off + wid.z * z_x) / 4 + sub0 * 8;
+    \\  const uint xb$k = (min(wt * K + $k, n_tok - 1) * x_stride + x_off + wid.z * z_x) / 4 + sub0 * 8;
     \\#endif
     \\#if MODE == 4
-    \\  const uint xb$k = (min(wid.y * K + $k, n_tok - 1) * x_stride + x_off + sg_id * z_x) / 4 + sub0 * 8;
+    \\  const uint xb$k = (min(wt * K + $k, n_tok - 1) * x_stride + x_off + sg_id * z_x) / 4 + sub0 * 8;
     \\#endif
     \\#if MODE == 3
-    \\  const uint xb$k = (min(wid.y * K + $k, n_tok - 1) * x_stride + x_off) / 4 + sub0 * 8;
+    \\  const uint xb$k = (min(wt * K + $k, n_tok - 1) * x_stride + x_off) / 4 + sub0 * 8;
     \\#endif
     // Missing tokens are not loaded.
     \\#rep b NB
@@ -260,7 +268,7 @@ pub const source =
     \\#end
     \\#end
     \\  for (uint i = 0; i < RPW; i += RP) {
-    \\    const uint r = wid.x * RPW + i + rsub;
+    \\    const uint r = wr * RPW + i + rsub;
     \\#rep m M
     // The last workgroup may have more places than there are rows left. Their results are dropped.
     \\    const uint row$m = base + min(r, rows - 1) + $m * rows;
@@ -406,7 +414,7 @@ pub const source =
     \\      acc[(sg_id * RPW + i + rsub) * K + $k] = o$k_0;
     \\#endif
     \\#if MODE == 0
-    \\      if (wid.y * K + $k < n_tok) { y[(wid.y * K + $k) * y_stride + y_off + wid.z * z_y + r] = o$k_0; }
+    \\      if (wt * K + $k < n_tok) { y[(wt * K + $k) * y_stride + y_off + wid.z * z_y + r] = o$k_0; }
     \\#endif
     \\#if MODE == 1
     \\      if ($k < nv) { y[slot$k * y_stride + y_off + r] = silu1(o$k_0) * o$k_1; }
@@ -415,7 +423,7 @@ pub const source =
     \\      if ($k < nv) { y[slot$k * y_stride + y_off + r] = o$k_0; }
     \\#endif
     \\#if MODE == 3
-    \\      const uint tk$k = wid.y * K + $k;
+    \\      const uint tk$k = wt * K + $k;
     \\      if (tk$k < n_tok) {
     \\        float mx$k = 0.0;
     \\        #rep m 4
@@ -430,8 +438,8 @@ pub const source =
     \\#if MODE == 4
     \\  barrier();
     \\  for (uint j = lidx; j < RPW * K; j += LOCAL) {
-    \\    const uint r = wid.x * RPW + j / K;
-    \\    const uint t = wid.y * K + j % K;
+    \\    const uint r = wr * RPW + j / K;
+    \\    const uint t = wt * K + j % K;
     \\    if (r < rows && t < n_tok) {
     \\      const float m = 0.25 * (acc[j] + acc[RPW * K + j] + acc[2 * RPW * K + j] + acc[3 * RPW * K + j]);
     \\      y[t * y_stride + y_off + r] = r < 256 ? silu1(m) : m;
@@ -443,7 +451,17 @@ pub const source =
 
 /// Workgroups for `rows` and `n_tok` tokens of a product without expert lists.
 pub fn groups(o: Options, rows: u32, n_tok: u32, z: u32) [3]u32 {
-    return .{ std.math.divCeil(u32, rows, o.rows_per_wg) catch unreachable, std.math.divCeil(u32, n_tok, o.k) catch unreachable, z };
+    const r = std.math.divCeil(u32, rows, o.rows_per_wg) catch unreachable;
+    const t = std.math.divCeil(u32, n_tok, o.k) catch unreachable;
+    return if (swapped(o)) .{ t, r, z } else .{ r, t, z };
+}
+
+/// Workgroups that multiply other tokens with the same rows start next to each other.
+fn swapped(o: Options) bool {
+    return switch (o.mode) {
+        .expert_in, .expert_out => o.group == .dense,
+        else => true,
+    };
 }
 
 test "every packed product compiles for both subgroup widths" {
