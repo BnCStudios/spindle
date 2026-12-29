@@ -14,7 +14,7 @@ pub const Options = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 18089,
     alias: []const u8 = "local",
-    /// Reasoning tokens after which the answer is forced to begin.
+    /// Reasoning tokens after which the answer is forced to begin. A request can lower it with `reasoning_budget`.
     reasoning_budget: usize = std.math.maxInt(usize),
     /// Generation stops after this long, so that an abandoned request cannot block the queue.
     max_seconds: u32 = 600,
@@ -187,6 +187,7 @@ const Job = struct {
     ids: []const u32,
     marks: [2]usize = .{ 0, 0 },
     thinking: bool = false,
+    reasoning_budget: usize,
     max_tokens: usize,
     sampling: sampler.Options,
     presence: f32,
@@ -220,9 +221,15 @@ const Fields = struct {
         const v = f.get(name) orelse return fallback;
         return if (v == .bool) v.bool else f.bad(name);
     }
+    /// A whole number of at least 0.
+    fn count(f: Fields, name: []const u8) !?usize {
+        const v = f.get(name) orelse return null;
+        if (v != .integer or v.integer < 0) return f.bad(name);
+        return @intCast(v.integer);
+    }
     fn bad(f: Fields, name: []const u8) error{InvalidRequest} {
         f.problem.text = name;
-        inline for (.{ "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_completion_tokens", "n_probs", "presence_penalty", "frequency_penalty", "seed", "stream", "enable_thinking", "preserve_thinking", "include_usage", "n" }) |known| {
+        inline for (.{ "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_completion_tokens", "n_probs", "presence_penalty", "frequency_penalty", "seed", "stream", "enable_thinking", "reasoning_budget", "preserve_thinking", "include_usage", "n" }) |known| {
             if (std.mem.eql(u8, name, known)) f.problem.text = "invalid value for " ++ known;
         }
         return error.InvalidRequest;
@@ -265,6 +272,7 @@ fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem:
         .stream = try f.boolean("stream", false),
         .include_usage = false,
         .n_probs = @trunc(try f.number("n_probs", 0, 0, 64)),
+        .reasoning_budget = s.o.reasoning_budget,
     };
     if (f.get("seed")) |v| {
         if (v != .integer) return f.bad("seed");
@@ -334,6 +342,7 @@ fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem:
         if (t != .bool) return f.bad("enable_thinking");
         if (!t.bool) effort = .off else if (effort == .off) return f.fail("enable_thinking conflicts with reasoning_effort");
     }
+    if (try template.count("reasoning_budget") orelse try f.count("reasoning_budget")) |n| job.reasoning_budget = @min(n, s.o.reasoning_budget);
     const level = effort orelse .high;
     const r = try chat.render(arena, tok, s.controls, messages.array.items, tools, level, try template.boolean("preserve_thinking", true), problem);
     job.ids = r.ids;
@@ -539,7 +548,7 @@ const Generation = struct {
                 logits[id] -= job.presence + job.frequency * @as(f32, @floatFromInt(n));
             };
             var id = try pick.next(logits);
-            if (g.thinking and reasoned >= g.s.o.reasoning_budget) id = g.s.controls.think_end;
+            if (g.thinking and reasoned >= job.reasoning_budget) id = g.s.controls.think_end;
             if (g.thinking) reasoned += 1;
             g.produced += 1;
             if (job.n_probs > 0) try g.addProbabilities(logits, id);
@@ -688,6 +697,18 @@ test "the usage chunk has an empty list of choices" {
     const text = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .choices = NO_CHOICES }, .{});
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("{\"choices\":[]}", text);
+}
+
+test "token counts must be whole numbers" {
+    const t = std.testing;
+    const parsed = try std.json.parseFromSlice(Value, t.allocator, "{\"a\":0,\"b\":-1,\"c\":1.5,\"d\":\"8\",\"e\":null,\"f\":768}", .{});
+    defer parsed.deinit();
+    var problem = chat.Problem{};
+    const f = Fields{ .o = parsed.value.object, .problem = &problem };
+    try t.expectEqual(0, try f.count("a"));
+    try t.expectEqual(768, try f.count("f"));
+    for ([_][]const u8{ "e", "missing" }) |name| try t.expectEqual(null, try f.count(name));
+    for ([_][]const u8{ "b", "c", "d" }) |name| try t.expectError(error.InvalidRequest, f.count(name));
 }
 
 test "partial characters are held back" {
