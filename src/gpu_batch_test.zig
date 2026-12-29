@@ -12,6 +12,7 @@ const moe = spindle.kernels.moe;
 const dn = spindle.kernels.deltanet_batch;
 const sa = spindle.kernels.sparse_attn;
 const ng = spindle.kernels.ngram_gate;
+const dh = spindle.kernels.draft_head;
 const Allocator = std.mem.Allocator;
 const bytesOf = std.mem.asBytes;
 const eps: f32 = 1e-6;
@@ -106,6 +107,12 @@ const T = struct {
         }
         return .{ .data = try t.put(u32, data), .head = try t.put(u32, head), .w = dense, .cols = cols };
     }
+    /// Uploads rows `at..at + s.n`, with other values in those that will be taken back.
+    fn slice(t: *T, x: []const f32, width: usize, at: usize, s: Step) !tp.Span {
+        const y = try t.alloc(f32, s.n * width);
+        for (y, x[at * width ..][0..y.len], 0..) |*o, v, i| o.* = if (i < s.keep * width) v else 0.7 - v;
+        return t.put(f32, y);
+    }
     fn done(t: *T, name: []const u8) !void {
         if (t.checks == 0) return error.NoComparison;
         try t.out.print("{s} PASS (checks={d}, max_abs={d:.8})\n", .{ name, t.checks, t.worst });
@@ -117,14 +124,13 @@ const T = struct {
     }
 };
 
+/// A batch of `n` tokens of which the first `keep` stay in the sequence.
+const Step = struct { n: u32, keep: u32 };
+
 pub fn makePipe(gpu: *tp.Gpu, name: []const u8, src: []const u8, shape: mm.Shape, flags: []const []const u8) !tp.Pipeline {
     var d = mm.Defs{};
     mm.shapeDefs(&d, shape);
-    for ([_][]const u8{ "INIT", "COMBINE", "PEER", "PLAIN", "NORM", "LISTS", "HALF" }) |f| {
-        d.add(f, for (flags) |x| {
-            if (std.mem.eql(u8, x, f)) break 1;
-        } else 0);
-    }
+    mm.flagDefs(&d, flags);
     return gpu.pipeline(name, src, d.items());
 }
 
@@ -180,6 +186,7 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     try recurrence(&t);
     try ngram(&t);
     try attention(&t);
+    try draftEnds(&t);
 }
 
 fn products(t: *T, ty: Type) !void {
@@ -396,6 +403,8 @@ fn recurrence(t: *T) !void {
     const pc = try t.pipe("conv", dn.conv, shape, &.{});
     const ps = try t.pipe("state", dn.state, shape, &.{});
     const pg = try t.pipe("gate", dn.gate, shape, &.{});
+    const pct = try t.pipe("conv", dn.conv, shape, &.{"TRACK"});
+    const pst = try t.pipe("state", dn.state, shape, &.{"TRACK"});
     const a = try t.randn(total * hk * 768);
     const w = try t.randn(hk * 512 * 4); // [channel][tap]
     const ba = try t.randn(total * hk * 4);
@@ -444,27 +453,34 @@ fn recurrence(t: *T) !void {
         wt[(ch / 4) * 16 + tap * 4 + ch % 4] = w[ch * 4 + tap];
     };
     const d_w = try t.put(f32, wt);
-    const hist = try t.zeros(3 * chans);
-    const st = try t.zeros(state.len);
+    const versions = 3;
+    const hist = try t.zeros(versions * 3 * chans);
+    const st = try t.zeros(versions * state.len);
     const d_ad = try t.put(f32, ad);
     const d_wn = try t.put(f32, wn);
     var at: usize = 0;
-    for ([_]u32{ 5, 1, 1, 2 }) |n| {
-        const d_a = try t.put(f32, a[at * hk * 768 ..][0 .. n * hk * 768]);
-        const d_ba = try t.put(f32, ba[at * hk * 4 ..][0 .. n * hk * 4]);
+    var version: u32 = 0;
+    for ([_]Step{ .{ .n = 4, .keep = 4 }, .{ .n = 1, .keep = 1 }, .{ .n = 3, .keep = 2 }, .{ .n = 2, .keep = 1 }, .{ .n = 1, .keep = 1 } }) |step| {
+        const n = step.n;
+        const track = n > 1 and at > 0;
+        const d_a = try t.slice(a, hk * 768, at, step);
+        const d_ba = try t.slice(ba, hk * 4, at, step);
+        const prm = try t.put(u32, &.{ @intCast(at), version, 0, 0 });
         const c = try t.zeros(n * chans);
         const o = try t.zeros(n * hk * 256);
         const y = try t.zeros(n * hk * 256);
         try t.cmd.begin();
-        try t.cmd.dispatch(&pc, &.{ d_a, d_w, hist, c }, bytesOf(&dn.ConvPush{ .n_tok = n }), .{ chans / 4 / sg, 1, 1 });
+        try t.cmd.dispatch(if (track) &pct else &pc, &.{ d_a, d_w, hist, c, prm }, bytesOf(&dn.ConvPush{ .n_tok = n, .stride = 3 * chans / 4 }), .{ chans / 4 / sg, 1, 1 });
         t.cmd.sync();
-        try t.cmd.dispatch(&ps, &.{ st, c, c, d_ba, d_ad, o }, bytesOf(&dn.StatePush{ .n_tok = n, .eps = eps }), .{ hk * 256 / sg, 1, 1 });
+        try t.cmd.dispatch(if (track) &pst else &ps, &.{ st, c, c, d_ba, d_ad, o, prm }, bytesOf(&dn.StatePush{ .n_tok = n, .eps = eps, .stride = @intCast(state.len / 4) }), .{ hk * 256 / sg, 1, 1 });
         t.cmd.sync();
         try t.cmd.dispatch(&pg, &.{ o, d_wn, d_a, y }, bytesOf(&dn.GatePush{ .eps = eps }), .{ hk * 2, n, 1 });
         try t.cmd.finishAndRun();
-        try t.check(y, want[at * hk * 256 ..][0 .. n * hk * 256], 1e-4, 1e-4);
-        at += n;
+        try t.check(y, want[at * hk * 256 ..][0 .. step.keep * hk * 256], 1e-4, 1e-4);
+        at += step.keep;
+        version = if (track) step.keep - 1 else 0;
     }
+    if (at != total) return error.BadTest;
     try t.check(st, state, 1e-4, 1e-4);
     try t.done("deltanet_batch");
 }
@@ -474,6 +490,7 @@ fn ngram(t: *T) !void {
     const sg = t.gpu.ctx.subgroup_size;
     const pg = try t.pipe("ngram_gate", ng.gate, .{ .subgroup = sg }, &.{});
     const pc = try t.pipe("ngram_conv", ng.conv, .{ .subgroup = sg }, &.{});
+    const pct = try t.pipe("ngram_conv", ng.conv, .{ .subgroup = sg }, &.{"TRACK"});
     const key = try t.randn(total * 8192);
     const val = try t.randn(total * 2048);
     const res = try t.randn(total * 8192);
@@ -506,21 +523,28 @@ fn ngram(t: *T) !void {
     };
     const d_w = try t.put(f32, wt);
     const d_nw = try t.put(f32, nw);
-    const hist = try t.zeros(ng.HISTORY * 8192);
+    const versions = 6;
+    const hist = try t.zeros(versions * ng.HISTORY * 8192);
     var at: usize = 0;
-    for ([_]u32{ 2, 10, 1 }) |n| {
-        const d_val = try t.put(f32, val[at * 2048 ..][0 .. n * 2048]);
-        const d_res = try t.put(f32, res[at * 8192 ..][0 .. n * 8192]);
+    var version: u32 = 0;
+    for ([_]Step{ .{ .n = 2, .keep = 2 }, .{ .n = 6, .keep = 5 }, .{ .n = 5, .keep = 5 }, .{ .n = 1, .keep = 1 } }) |step| {
+        const n = step.n;
+        const track = n != step.keep;
+        const d_val = try t.slice(val, 2048, at, step);
+        const d_res = try t.slice(res, 8192, at, step);
+        const prm = try t.put(u32, &.{ @intCast(at), version, 0, 0 });
         const g = try t.zeros(n * 4);
         const p = try t.zeros(n * 8192);
         try t.cmd.begin();
-        try t.cmd.dispatch(&pg, &.{ try t.put(f32, key[at * 8192 ..][0 .. n * 8192]), d_val, d_res, d_nw, g, p }, bytesOf(&ng.GatePush{ .eps = eps }), .{ n, 1, 1 });
+        try t.cmd.dispatch(&pg, &.{ try t.slice(key, 8192, at, step), d_val, d_res, d_nw, g, p }, bytesOf(&ng.GatePush{ .eps = eps }), .{ n, 1, 1 });
         t.cmd.sync();
-        try t.cmd.dispatch(&pc, &.{ d_res, d_val, g, p, d_w, hist }, bytesOf(&ng.ConvPush{ .n_tok = n }), .{ 32, 1, 1 });
+        try t.cmd.dispatch(if (track) &pct else &pc, &.{ d_res, d_val, g, p, d_w, hist, prm }, bytesOf(&ng.ConvPush{ .n_tok = n, .stride = ng.HISTORY * 2048 }), .{ 32, 1, 1 });
         try t.cmd.finishAndRun();
-        try t.check(d_res, want[at * 8192 ..][0 .. n * 8192], 1e-4, 1e-4);
-        at += n;
+        try t.check(d_res, want[at * 8192 ..][0 .. step.keep * 8192], 1e-4, 1e-4);
+        at += step.keep;
+        version = if (track) step.keep - 1 else 0;
     }
+    if (at != total) return error.BadTest;
     try t.done("ngram_gate");
 }
 
@@ -616,13 +640,14 @@ fn attention(t: *T) !void {
     const d_cs = try t.put(f32, cs);
     const kc = try t.zeros(total * 128);
     const vc = try t.zeros(total * 128);
-    const tail = try t.zeros(4 * 128);
+    const tail = try t.zeros(sa.TAIL * 128);
     const pk = try t.zeros((total / 4 + 1) * 128);
     var at: usize = 0;
-    for ([_]u32{ 1, 1, 7, 3, 12, 1, 1, 1, 1, 19 }) |n| {
+    for ([_]Step{ .{ .n = 1, .keep = 1 }, .{ .n = 1, .keep = 1 }, .{ .n = 7, .keep = 7 }, .{ .n = 3, .keep = 3 }, .{ .n = 12, .keep = 11 }, .{ .n = 8, .keep = 1 }, .{ .n = 8, .keep = 2 }, .{ .n = 8, .keep = 1 }, .{ .n = 1, .keep = 1 }, .{ .n = 19, .keep = 19 } }) |step| {
+        const n = step.n;
         const prm = try t.put(u32, &.{ @intCast(at), 0, 0, 0 });
-        const d_a = try t.put(f32, a[at * sa.PROJ ..][0 .. n * sa.PROJ]);
-        const d_r = try t.put(f32, r[at * sa.INDEX ..][0 .. n * sa.INDEX]);
+        const d_a = try t.slice(a, sa.PROJ, at, step);
+        const d_r = try t.slice(r, sa.INDEX, at, step);
         const q = try t.zeros(n * 2048);
         const iq = try t.zeros(n * 512);
         const sel = try t.zeros(n * topk);
@@ -638,9 +663,63 @@ fn attention(t: *T) !void {
         t.cmd.sync();
         try t.cmd.dispatch(&p_att, &.{ q, kc, vc, sel, prm, d_a, o }, &.{}, .{ 8, n, 1 });
         try t.cmd.finishAndRun();
-        try t.check(o, want[at * 2048 ..][0 .. n * 2048], 1e-3, 1e-3); // FP16 cache
-        at += n;
+        try t.check(o, want[at * 2048 ..][0 .. step.keep * 2048], 1e-3, 1e-3); // FP16 cache
+        at += step.keep;
     }
     if (at != total) return error.BadTest;
     try t.done("sparse_attn");
+}
+
+fn draftEnds(t: *T) !void {
+    const n = 3;
+    const row = 2;
+    const sg = t.gpu.ctx.subgroup_size;
+    const p_in = try t.pipe("draft_input", dh.input, .{ .subgroup = sg }, &.{});
+    const p_join = try t.pipe("draft_join", hyper.source, .{ .subgroup = sg }, &.{ "JOIN", "NORM" });
+    const p_pick = try t.pipe("draft_pick", dh.pick, .{ .subgroup = sg }, &.{});
+    const emb = try t.randn(n * 2048);
+    const hid = try t.randn((row + 1) * 8192);
+    const res = try t.randn(n * 8192);
+    const nw = try t.randn(2048 + 8192);
+    const gamma = try t.randn(8192);
+    const d_res = try t.put(f32, res);
+    const en = try t.zeros(n * 2048);
+    const hn = try t.zeros(n * 8192);
+    const prm = try t.put(u32, &.{ 0, 0, 0, row });
+    const xn = try t.zeros(n * 8192);
+    const nul = try t.zeros(n * 2048);
+    try t.cmd.begin();
+    try t.cmd.dispatch(&p_in, &.{ try t.put(f32, emb), try t.put(f32, hid), d_res, try t.put(f32, nw), prm, en, hn }, bytesOf(&dh.InputPush{ .eps = eps }), .{ n, 1, 1 });
+    t.cmd.sync();
+    try t.cmd.dispatch(&p_join, &.{ d_res, en, nul, nul, xn, try t.put(f32, gamma) }, bytesOf(&hyper.Push{ .n_tok = n, .eps = eps }), .{ n, 1, 1 });
+    try t.cmd.finishAndRun();
+    const we = try t.alloc(f32, n * 2048);
+    const wh = try t.alloc(f32, n * 8192);
+    const wx = try t.alloc(f32, n * 8192);
+    for (0..n) |i| {
+        rmsNorm(emb[i * 2048 ..][0..2048], nw[0..2048], we[i * 2048 ..][0..2048]);
+        rmsNorm(if (i == 0) hid[row * 8192 ..][0..8192] else res[(i - 1) * 8192 ..][0..8192], nw[2048..], wh[i * 8192 ..][0..8192]);
+        for (0..4) |s| {
+            var sum: [2048]f32 = undefined;
+            for (&sum, res[(i * 4 + s) * 2048 ..][0..2048], we[i * 2048 ..][0..2048]) |*o, a, b| o.* = a + b;
+            rmsNorm(&sum, gamma[s * 2048 ..][0..2048], wx[(i * 4 + s) * 2048 ..][0..2048]);
+        }
+    }
+    try t.check(en, we, 1e-5, 1e-5);
+    try t.check(hn, wh, 1e-5, 1e-5);
+    try t.check(xn, wx, 1e-4, 1e-4);
+
+    const rows = 1024;
+    const v = try t.randn(rows + 4);
+    v[rows] = 9; // outside
+    const o = try t.zeros(4);
+    try t.cmd.begin();
+    try t.cmd.dispatch(&p_pick, &.{ try t.put(f32, v), o }, bytesOf(&dh.PickPush{ .rows = rows }), .{ 1, 1, 1 });
+    try t.cmd.finishAndRun();
+    const got = try t.get(o, 3);
+    const best = std.mem.indexOfMax(f32, v[0..rows]);
+    var sum: f32 = 0;
+    for (v[0..rows]) |x| sum += @exp(x - v[best]);
+    if (got[0] != v[best] or @as(u32, @bitCast(got[1])) != best or @abs(got[2] - sum) > 1e-4 * sum) return error.Mismatch;
+    try t.done("draft_head");
 }

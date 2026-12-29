@@ -10,7 +10,8 @@ pub const TopKPush = extern struct { cap: u32 };
 pub const PlanPush = extern struct { in_groups: u32, out_groups: u32 };
 
 /// One workgroup per token. Weights are the softmax probabilities renormalised over the selection. With `LISTS`, slot
-/// `8t+rank` is also appended to its expert's list; the order inside a list does not affect any result.
+/// `8t+rank` is appended to its expert's list; the order inside a list does not affect any result. Without, slot
+/// `8t+rank` of `list` names the expert.
 pub const topk =
     \\local SG;
     \\push { uint cap; };
@@ -48,7 +49,7 @@ pub const topk =
     \\    const uint at$r = atomicAdd(count[x$r], 1);
     \\    list[x$r * cap + at$r] = t * 8 + $r;
     \\#else
-    \\    list[$r] = x$r;
+    \\    list[t * 8 + $r] = x$r;
     \\#endif
     \\#end
     \\  }

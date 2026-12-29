@@ -48,7 +48,7 @@ The compute runtime targets **Vulkan 1.2 with SPIR-V 1.5**. It loads `vulkan-1.d
 - [`src/format/`](src/format/) parses GGUF v3 headers, looks up tensors across shards (`shards.zig`), reads GGML speech model files and provides quantized block layouts and CPU reference kernels.
 - [`src/text/bpe.zig`](src/text/bpe.zig) loads byte-level BPE from GGUF. [`src/text/sampler.zig`](src/text/sampler.zig) picks tokens. [`src/audio/log_mel.zig`](src/audio/log_mel.zig) extracts log-Mel features from 16 kHz mono audio.
 - [`src/vk/`](src/vk/) probes devices, manages compute resources, emits SPIR-V, compiles the shader language in `sl.zig` and exchanges data between two GPUs (`tp.zig`).
-- [`src/kernels/`](src/kernels/) groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation. The packed batch kernels cover matrix products, expert routing, hyper-connections, n-gram gates and indexed attention.
+- [`src/kernels/`](src/kernels/) groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation. The packed batch kernels cover matrix products, expert routing, hyper-connections, n-gram gates, indexed attention and the draft block.
 - [`src/models/`](src/models/) contains architecture metadata and TP=2 planning in `spec.zig`, encoder-decoder ASR in `encdec_asr.zig`, hybrid text generation in `deltanet_gqa.zig` and the two-GPU mixture-of-experts runtime in `deltanet_moe.zig`.
 - [`src/server/`](src/server/) implements the OpenAI-compatible HTTP server. [`src/bench.zig`](src/bench.zig) implements `bench` and `run`.
 - [`src/root.zig`](src/root.zig) exports these namespaces. [`src/main.zig`](src/main.zig) implements the CLI.
@@ -86,6 +86,7 @@ Get-ChildItem shaders -Filter *.spv | ForEach-Object {
 
 - Endpoints: `/health`, `/v1/models`, `/v1/chat/completions` and `/v1/completions`, with streaming, tool calls, stop strings, sampling options and usage counts.
 - Requests run one at a time in arrival order. Shared prompt prefixes are reused, but only from the most recent conversation.
+- Decoding is speculative: a next-token draft block in the model file and repeated text supply guesses, which are checked several at a time. The output is the same as without. `--draft 0` and `--lookup 0` turn either off. `bench --file prompt.txt` compares speed and output with token-by-token decoding.
 - `response_format` other than text, forced `tool_choice` and `n > 1` return status 400.
 - Windows counts GPU memory against the commit limit. Loading fails with `OutOfDeviceMemory` if RAM plus pagefile cannot cover the GPU memory of both cards.
 

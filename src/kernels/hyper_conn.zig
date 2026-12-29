@@ -9,7 +9,8 @@ pub const LOW = 260;
 pub const Push = extern struct { n_tok: u32, t0: u32 = 0, eps: f32 = 0 };
 
 /// Defines: `SG`, `INIT` (streams start as copies of `mine`), `COMBINE`, `PEER` (add the other GPU's partial), `HALF` (the
-/// peer's partial is packed FP16; the own one is rounded the same way so that both GPUs compute equal sums), `NORM`.
+/// peer's partial is packed FP16; the own one is rounded the same way so that both GPUs compute equal sums), `JOIN` (adds
+/// `mine` to every stream), `NORM`.
 pub const source =
     \\local SG;
     \\push { uint n_tok, t0; float eps; };
@@ -60,6 +61,10 @@ pub const source =
     \\#endif
     \\#if COMBINE
     \\  const vec4 r$s_$i = res[b$s + $i * SG] + o$i * w$s;
+    \\  res[b$s + $i * SG] = r$s_$i;
+    \\#endif
+    \\#if JOIN
+    \\  const vec4 r$s_$i = res[b$s + $i * SG] + mine[t * 512 + at + $i * SG];
     \\  res[b$s + $i * SG] = r$s_$i;
     \\#endif
     \\#if PLAIN

@@ -9,6 +9,8 @@
 pub const BLOCK = 4;
 pub const PROJ = 4608; // 8 x (query 256 | gate 256), key 256, value 256
 pub const INDEX = 640; // 4 x query 128, key 128
+/// Positions whose raw index keys are kept. Taking back up to `TAIL - 3` tokens leaves an unfinished block intact.
+pub const TAIL = 16;
 
 pub const EpsPush = extern struct { eps: f32 };
 pub const PoolPush = extern struct { n_tok: u32, eps: f32 };
@@ -20,6 +22,7 @@ const rope =
 ;
 
 /// Workgroups (item, token): items 0..7 normalise and rotate a query head, item 8 writes the key and value cache rows.
+/// With `KEYS` there is only item 8.
 pub const prep = "local SG;\n" ++ rope ++
     \\
     \\push { float eps; };
@@ -32,8 +35,13 @@ pub const prep = "local SG;\n" ++ rope ++
     \\buffer(6) uvec2 vc[];
     \\void main() {
     \\  const uint pos = prm[0] + wid.y;
-    \\  const bool key = wid.x == 8;
-    \\  const uint src = wid.y * 1152 + wid.x * 128;
+    \\#if KEYS
+    \\  const uint item = 8;
+    \\#else
+    \\  const uint item = wid.x;
+    \\#endif
+    \\  const bool key = item == 8;
+    \\  const uint src = wid.y * 1152 + item * 128;
     \\  float e = 0.0;
     \\#rep i NVA
     \\  const uint j$i = sg_lid * NVA + $i;
@@ -54,7 +62,7 @@ pub const prep = "local SG;\n" ++ rope ++
     \\    const vec4 u$i = a[wid.y * 1152 + 1088 + j$i];
     \\    vc[pos * 64 + j$i] = uvec2(packHalf2x16(u$i.xy), packHalf2x16(u$i.zw));
     \\  } else {
-    \\    q[(wid.y * 8 + wid.x) * 64 + j$i] = r$i;
+    \\    q[(wid.y * 8 + item) * 64 + j$i] = r$i;
     \\  }
     \\#end
     \\}
@@ -82,7 +90,7 @@ pub const index_query = "local 32;\n" ++ rope ++
 ;
 
 /// One workgroup per block the batch may complete: mean of the raw keys, RMS norm, rotation to the first member.
-/// `tail[p % 4]` holds the raw keys of the last positions before the batch.
+/// `tail[p % TAIL]` holds the raw keys of the last positions before the batch.
 pub const index_pool = "local 32;\n" ++ rope ++
     \\
     \\push { uint n_tok; float eps; };
@@ -94,7 +102,7 @@ pub const index_pool = "local 32;\n" ++ rope ++
     \\buffer(5) vec4 pool[];
     \\vec4 raw(uint p, uint j) {
     \\  const uint p0 = prm[0];
-    \\  if (p < p0) { return tail[(p & 3) * 32 + j]; }
+    \\  if (p < p0) { return tail[(p & 15) * 32 + j]; }
     \\  return r[(p - p0) * 160 + 128 + j];
     \\}
     \\vec4 mean(uint b, uint j) { return 0.25 * (raw(b * 4, j) + raw(b * 4 + 1, j) + raw(b * 4 + 2, j) + raw(b * 4 + 3, j)); }
@@ -110,7 +118,7 @@ pub const index_pool = "local 32;\n" ++ rope ++
     \\}
 ;
 
-/// Saves the raw keys of the batch's last four tokens. Must run after `index_pool`.
+/// Saves the raw keys of the batch's last tokens. Must run after `index_pool`.
 pub const index_tail =
     \\local 32;
     \\push { uint n_tok; };
@@ -118,8 +126,8 @@ pub const index_tail =
     \\buffer(1) readonly uint prm[];
     \\buffer(2) vec4 tail[];
     \\void main() {
-    \\  for (uint i = n_tok > 4 ? n_tok - 4 : 0; i < n_tok; i++) {
-    \\    tail[((prm[0] + i) & 3) * 32 + lidx] = r[i * 160 + 128 + lidx];
+    \\  for (uint i = n_tok > 16 ? n_tok - 16 : 0; i < n_tok; i++) {
+    \\    tail[((prm[0] + i) & 15) * 32 + lidx] = r[i * 160 + 128 + lidx];
     \\  }
     \\}
 ;

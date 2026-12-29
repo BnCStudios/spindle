@@ -11,6 +11,11 @@
 //!
 //! Command buffers are recorded once per batch shape. Positions come from a small input buffer, so the decode buffer is
 //! resubmitted unchanged for every token.
+//!
+//! Speculative decoding: `advance` evaluates a token together with a few guessed successors, taken from an earlier
+//! occurrence of the same text or from the model's own next-token draft block. Predictions of the wrong guesses are
+//! dropped, so results equal those of token-by-token evaluation. Caches are indexed by position and recurrent state is
+//! kept after each token of such a batch, so taking tokens back only changes an index.
 const std = @import("std");
 const builtin = @import("builtin");
 const gguf = @import("../format/gguf.zig");
@@ -26,6 +31,7 @@ const moe = @import("../kernels/moe.zig");
 const dn = @import("../kernels/deltanet_batch.zig");
 const sa = @import("../kernels/sparse_attn.zig");
 const ng = @import("../kernels/ngram_gate.zig");
+const dh = @import("../kernels/draft_head.zig");
 const Allocator = std.mem.Allocator;
 const Type = gguf.GgmlType;
 const Span = tp.Span;
@@ -39,6 +45,13 @@ const LOW = 256;
 const HK = 8; // key heads per GPU
 const TOPK = 512; // attention blocks
 const HID = 256; // hidden units per GPU of every expert
+/// Largest batch evaluated token by token as far as state and predictions are concerned.
+pub const MAX_TRACK = 8;
+/// Row of `Work.hidden` for the draft block's own output.
+const DRAFT_ROW = MAX_TRACK;
+/// The draft block only proposes tokens below this ID: rarer ones are not worth the bandwidth of their output rows.
+const DRAFT_VOCAB = 65536;
+const PICK_STRIDE = 64;
 
 pub const Options = struct {
     /// Adapter indices, which must differ: each GPU waits inside its command buffer for the other's results.
@@ -49,6 +62,11 @@ pub const Options = struct {
     blocks: ?u32 = null,
     profile: bool = false,
     loaders: usize = 6,
+    /// Most tokens guessed at once by the draft block and from repeated text (0 disables either).
+    draft: u32 = 5,
+    lookup: u32 = MAX_TRACK - 1,
+    /// The draft block goes on guessing while its guesses are at least this likely to be right.
+    draft_confidence: f32 = 0.4,
 };
 
 const Matrix = struct { data: Span = .{}, head: Span = .{}, ty: Type = .f32 };
@@ -69,7 +87,17 @@ const Block = struct {
     shared_out: Matrix = undefined,
 };
 
+/// Next-token draft block. Its input joins the residual streams of one token with the embedding of the next.
+const Draft = struct { block: Block = .{}, norms: Span = .{}, embed: Matrix = .{}, hidden: Matrix = .{}, head: Hyper = undefined };
+
 const Fixed = struct {
+    draft_input: tp.Pipeline,
+    draft_join: tp.Pipeline,
+    draft_keys: tp.Pipeline,
+    draft_pick: tp.Pipeline,
+    conv_track: tp.Pipeline,
+    state_track: tp.Pipeline,
+    ngram_conv_track: tp.Pipeline,
     init_norm: tp.Pipeline,
     combine_norm: tp.Pipeline,
     combine: tp.Pipeline,
@@ -117,7 +145,7 @@ const Work = struct {
     list: Span,
     count: Span,
     groups: Span,
-    hidden: Span,
+    expert_hidden: Span,
     expert: Span,
     shared_hidden: Span,
     shared: Span,
@@ -126,6 +154,10 @@ const Work = struct {
     ngate: Span,
     npart: Span,
     vocab: Span,
+    /// Residual streams after the last block for the tokens of a tracked batch, then the draft block's own.
+    hidden: Span,
+    draft_embed: Span,
+    draft_hidden: Span,
 };
 
 const Rank = struct {
@@ -133,16 +165,29 @@ const Rank = struct {
     head: Hyper = undefined,
     output: Matrix = undefined,
     rope: Span = undefined,
+    draft: ?Draft = null,
+    /// `MAX_TRACK` versions of the recurrent state.
     recurrent: Span = undefined,
+    tails: Span = .{},
     work: Work = undefined,
     pipes: Fixed = undefined,
     products: std.ArrayList(struct { o: mm.Options, p: *tp.Pipeline }) = .empty,
     input: Span = undefined,
     logits: Span = undefined,
+    picks: Span = undefined,
     checkpoints: Span = .{},
 };
 
-const Shape = struct { n: u32, logits: bool };
+const Shape = struct {
+    n: u32,
+    /// Predictions after no token, the last one, or each one. The last case also keeps the state after each token.
+    logits: enum { none, last, each },
+    kind: enum { trunk, draft } = .trunk,
+
+    fn tracked(s: Shape) bool {
+        return s.logits == .each and s.n > 1;
+    }
+};
 const Recording = struct { cmd: [2]tp.Cmd, shape: ?Shape = null, ops: u32 = 0 };
 
 pub const Model = struct {
@@ -162,8 +207,14 @@ pub const Model = struct {
     embeddings: []u8,
     table_map: Io.File.MemoryMap,
     table: []const u8,
-    /// Decode, full prefill batch, and the most recent other shape.
-    recordings: [3]Recording,
+    /// Decode, full prefill batch, the most recent other shape, draft block, then tracked batches of 2 and more.
+    recordings: [4 + MAX_TRACK - 1]Recording,
+    host_picks: tp.HostMem,
+    /// Tokens of the last tracked batch and the row of the last one that belongs to the sequence.
+    ahead: struct { toks: [MAX_TRACK]u32 = undefined, n: usize = 0, row: usize = 0 } = .{},
+    /// Bytes of one version of the recurrent state.
+    version_bytes: u64 = 0,
+    stats: Stats = .{},
     /// Everything evaluated so far; its length is the next position.
     tokens: std.ArrayList(u32) = .empty,
     saved: []?Saved,
@@ -176,6 +227,8 @@ pub const Model = struct {
     trace_ops: ?u32 = null,
 
     const Saved = struct { len: usize, clock: u64 };
+    pub const Source = struct { guessed: u64 = 0, right: u64 = 0 };
+    pub const Stats = struct { batches: u64 = 0, draft: Source = .{}, lookup: Source = .{}, last: enum { none, draft, lookup } = .none };
 
     pub fn load(gpa: Allocator, io: Io, path: []const u8, opts: Options, log: ?*Io.Writer) !*Model {
         const t0 = Io.Timestamp.now(io, .awake);
@@ -190,6 +243,7 @@ pub const Model = struct {
         if (opts.context < MAX_BATCH or opts.context % sa.BLOCK != 0 or opts.context > sp.context_length) return error.InvalidContext;
 
         if (opts.gpus[0] == opts.gpus[1]) return error.NeedsTwoAdapters;
+        if (opts.draft >= MAX_TRACK or opts.lookup >= MAX_TRACK) return error.InvalidArguments;
 
         const self = try gpa.create(Model);
         errdefer gpa.destroy(self);
@@ -207,6 +261,7 @@ pub const Model = struct {
             .ranks = undefined,
             .input = undefined,
             .host_logits = undefined,
+            .host_picks = undefined,
             .embeddings = undefined,
             .table_map = undefined,
             .table = undefined,
@@ -215,6 +270,8 @@ pub const Model = struct {
         };
         errdefer self.arena.deinit();
         const arena = self.arena.allocator();
+        // The draft block continues the trunk, so it needs all of it.
+        if (sp.extra_blocks != 1 or opts.blocks != null) self.opts.draft = 0;
         self.saved = try arena.alloc(?Saved, opts.checkpoints);
         @memset(self.saved, null);
         self.tok = try .loadFromGgufBytes(gpa, files.meta, spec.DeltaNetMoeSpec.tokenizer);
@@ -235,12 +292,14 @@ pub const Model = struct {
         self.gpus[1] = try tp.Gpu.init(gpa, opts.gpus[1]);
         errdefer self.gpus[1].deinit();
         const n_blocks = @min(opts.blocks orelse sp.trunkBlocks(), sp.trunkBlocks());
-        self.ar = try tp.AllReduce.init(gpa, &self.gpus, MAX_BATCH * EMBD, 2 * n_blocks);
+        self.ar = try tp.AllReduce.init(gpa, &self.gpus, MAX_BATCH * EMBD, 2 * n_blocks + 2);
         errdefer self.ar.deinit();
         self.input = try tp.HostMem.alloc(INPUT_BYTES);
         errdefer self.input.free();
-        self.host_logits = try tp.HostMem.alloc(self.n_vocab * 4);
+        self.host_logits = try tp.HostMem.alloc(MAX_TRACK * self.n_vocab * 4);
         errdefer self.host_logits.free();
+        self.host_picks = try tp.HostMem.alloc(2 * PICK_STRIDE);
+        errdefer self.host_picks.free();
         self.embeddings = try gpa.alloc(u8, @intCast(emb_t.bytes));
         errdefer gpa.free(self.embeddings);
         self.table_map = try files.files[table_t.shard].createMemoryMap(io, .{ .len = @intCast(table_t.offset + table_t.bytes), .protection = .{ .read = true }, .populate = false });
@@ -251,6 +310,7 @@ pub const Model = struct {
         for (&self.ranks) |*r| {
             r.* = .{ .blocks = try arena.alloc(Block, n_blocks) };
             @memset(r.blocks, .{});
+            if (self.opts.draft > 0) r.draft = .{};
         }
         var loader = Loader{ .m = self, .files = &files, .arena = arena };
         defer loader.jobs.deinit(gpa);
@@ -284,11 +344,13 @@ pub const Model = struct {
         for (&self.gpus, &self.ranks) |*g, *r| {
             g.release(r.input);
             g.release(r.logits);
+            g.release(r.picks);
         }
         self.ar.deinit();
         for (&self.gpus) |*g| g.deinit();
         self.input.free();
         self.host_logits.free();
+        self.host_picks.free();
         gpa.free(self.embeddings);
         self.table_map.destroy(self.io);
         self.tokens.deinit(gpa);
@@ -297,7 +359,7 @@ pub const Model = struct {
         gpa.destroy(self);
     }
 
-    // Input layout: 256 bytes of parameters, token embeddings, n-gram embeddings.
+    // Input layout: 256 bytes of parameters (position, state version, unused, row of `Work.hidden`), token embeddings, n-gram embeddings.
     const EMB_AT = 256;
     const NGRAM_AT = EMB_AT + MAX_BATCH * EMBD * 4;
     const INPUT_BYTES = NGRAM_AT + MAX_BATCH * EMBD * 4;
@@ -310,6 +372,7 @@ pub const Model = struct {
         const cap = self.opts.context;
         r.input = try gpu.import(self.input);
         r.logits = try gpu.import(self.host_logits);
+        r.picks = try gpu.import(self.host_picks);
         const scratch = struct {
             gpu: *tp.Gpu,
             fn per(s: @This(), floats: u64) !Span {
@@ -339,7 +402,7 @@ pub const Model = struct {
             .list = try scratch.per(moe.EXPERTS),
             .count = try gpu.alloc(moe.EXPERTS * 4),
             .groups = try gpu.alloc((moe.PLAN_HEAD + MAX_BATCH * moe.USED + moe.EXPERTS) * 4),
-            .hidden = try scratch.per(moe.USED * HID),
+            .expert_hidden = try scratch.per(moe.USED * HID),
             .expert = try scratch.per(moe.USED * EMBD),
             .shared_hidden = try scratch.per(HID),
             .shared = try scratch.per(EMBD),
@@ -347,7 +410,10 @@ pub const Model = struct {
             .value = try scratch.per(EMBD),
             .ngate = try scratch.per(4),
             .npart = try scratch.per(STREAMS),
-            .vocab = try gpu.alloc(self.n_vocab / 2 * 4),
+            .vocab = try gpu.alloc(MAX_TRACK * self.n_vocab / 2 * 4),
+            .hidden = try gpu.alloc((DRAFT_ROW + 1) * STREAMS * 4),
+            .draft_embed = try scratch.per(if (r.draft != null) 2 * EMBD else 1),
+            .draft_hidden = try scratch.per(if (r.draft != null) STREAMS else 1),
         };
         try gpu.clear(r.work.count);
 
@@ -365,7 +431,7 @@ pub const Model = struct {
         r.rope = try gpu.alloc(cs.len * 4);
         try gpu.upload(r.rope, std.mem.sliceAsBytes(cs));
 
-        // Recurrent state lies in one span so that a checkpoint is a single copy.
+        // One version of the recurrent state after the other, each contiguous so that saving one is a single copy.
         var total: u64 = 0;
         for (0..2) |pass| {
             var at: u64 = 0;
@@ -377,44 +443,58 @@ pub const Model = struct {
                 }
             }.f;
             for (r.blocks) |*b| {
-                switch (b.mixer) {
-                    .recurrent => |*d| {
-                        d.state = take(r.recurrent, &at, HK * 2 * 128 * 128, pass == 1);
-                        d.hist = take(r.recurrent, &at, 3 * HK * 512, pass == 1);
-                    },
-                    .attention => |*a| a.tail = take(r.recurrent, &at, 4 * 128, pass == 1),
+                if (b.mixer == .recurrent) {
+                    const d = &b.mixer.recurrent;
+                    d.state = take(r.recurrent, &at, HK * 2 * 128 * 128, pass == 1);
+                    d.hist = take(r.recurrent, &at, 3 * HK * 512, pass == 1);
                 }
                 if (b.ngram) |*n| n.hist = take(r.recurrent, &at, ng.HISTORY * STREAMS, pass == 1);
             }
             total = at;
-            if (pass == 0) r.recurrent = try gpu.alloc(total);
+            if (pass == 0) r.recurrent = try gpu.alloc(MAX_TRACK * total);
         }
-        r.recurrent.len = total;
-        if (self.saved.len > 0) r.checkpoints = try gpu.alloc(total * self.saved.len);
-        for (r.blocks) |*b| if (b.mixer == .attention) {
-            b.mixer.attention.keys = try gpu.alloc(@as(u64, cap) * 512);
-            b.mixer.attention.values = try gpu.alloc(@as(u64, cap) * 512);
-            b.mixer.attention.pool = try gpu.alloc(@as(u64, cap) / sa.BLOCK * 512);
-        };
+        self.version_bytes = total;
+        // Kernels address the other versions relative to the first.
+        const reach = (MAX_TRACK - 1) * total;
+        for (r.blocks) |*b| {
+            if (b.mixer == .recurrent) {
+                b.mixer.recurrent.state.len += reach;
+                b.mixer.recurrent.hist.len += reach;
+            }
+            if (b.ngram) |*n| n.hist.len += reach;
+        }
+        const TAIL_BYTES = sa.TAIL * 128 * 4;
+        r.tails = try gpu.alloc((r.blocks.len + 1) * TAIL_BYTES);
+        for (0..r.blocks.len + 1) |i| {
+            const b = if (i < r.blocks.len) &r.blocks[i] else if (r.draft) |*d| &d.block else break;
+            if (b.mixer != .attention) continue;
+            const a = &b.mixer.attention;
+            a.tail = r.tails.sub(i * TAIL_BYTES, TAIL_BYTES);
+            a.keys = try gpu.alloc(@as(u64, cap) * 512);
+            a.values = try gpu.alloc(@as(u64, cap) * 512);
+            a.pool = try gpu.alloc(@as(u64, cap) / sa.BLOCK * 512);
+        }
+        if (self.saved.len > 0) r.checkpoints = try gpu.alloc(self.savedBytes(r) * self.saved.len);
 
         const s = mm.Shape{ .subgroup = sg, .topk = TOPK, .key_heads = HK };
         const one = struct {
             fn f(gp: *tp.Gpu, name: []const u8, src: []const u8, shape: mm.Shape, flags: []const []const u8) !tp.Pipeline {
                 var d = mm.Defs{};
                 mm.shapeDefs(&d, shape);
-                for ([_][]const u8{ "INIT", "COMBINE", "PEER", "PLAIN", "NORM", "LISTS", "HALF" }) |flag| {
-                    var on: u32 = 0;
-                    for (flags) |x| if (std.mem.eql(u8, x, flag)) {
-                        on = 1;
-                    };
-                    d.add(flag, on);
-                }
+                mm.flagDefs(&d, flags);
                 return gp.pipeline(name, src, d.items());
             }
         }.f;
         var grouped = s;
         grouped.k = BATCH_K_EXPERT;
         r.pipes = .{
+            .draft_input = try one(gpu, "draft_input", dh.input, s, &.{}),
+            .draft_join = try one(gpu, "draft_join", hyper.source, s, &.{ "JOIN", "NORM" }),
+            .draft_keys = try one(gpu, "draft_keys", sa.prep, s, &.{"KEYS"}),
+            .draft_pick = try one(gpu, "draft_pick", dh.pick, s, &.{}),
+            .conv_track = try one(gpu, "conv_track", dn.conv, s, &.{"TRACK"}),
+            .state_track = try one(gpu, "state_track", dn.state, s, &.{"TRACK"}),
+            .ngram_conv_track = try one(gpu, "ngram_conv_track", ng.conv, s, &.{"TRACK"}),
             .init_norm = try one(gpu, "init", hyper.source, s, &.{ "INIT", "NORM" }),
             .combine_norm = try one(gpu, "combine_norm", hyper.source, s, &.{ "COMBINE", "PEER", "NORM" }),
             .combine = try one(gpu, "combine", hyper.source, s, &.{ "COMBINE", "PEER" }),
@@ -448,6 +528,8 @@ pub const Model = struct {
         c: *tp.Cmd,
         w: *const Work,
         n: u32,
+        /// Keep the recurrent state after each token.
+        track: bool,
         op: u32 = 0,
         peer: Span = undefined,
 
@@ -474,16 +556,16 @@ pub const Model = struct {
             try s.c.mark(label);
         }
 
-        fn k(s: *const Recorder) u32 {
-            return if (s.n == 1) 1 else BATCH_K;
+        /// Vectors between two versions of the recurrent state.
+        fn stride(s: *const Recorder) u32 {
+            return @intCast(s.m.version_bytes / 16);
         }
 
         /// Low-rank gates of `h` from the normalised streams, then the gated mean of the streams in `work.x`.
         fn mixStreams(s: *Recorder, h: *const Hyper, rows: u32, n: u32) !void {
-            const kk: u32 = if (n == 1) 1 else BATCH_K;
-            try s.product(.{ .ty = undefined, .k = kk }, h.down, s.w.xn, s.w.part, .{ .n_tok = n, .rows = rows, .x_stride = STREAMS, .y_stride = 4 * hyper.LOW, .z_rows = rows, .z_x = EMBD, .z_y = hyper.LOW }, 4);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, h.down, s.w.xn, s.w.part, .{ .n_tok = n, .rows = rows, .x_stride = STREAMS, .y_stride = 4 * hyper.LOW, .z_rows = rows, .z_x = EMBD, .z_y = hyper.LOW }, 4);
             try s.sync("hc down");
-            const o = mm.Options{ .ty = h.up.ty, .mode = .mix_streams, .cols = 256, .k = kk, .rows_per_wg = 64 };
+            const o = mm.Options{ .ty = h.up.ty, .mode = .mix_streams, .cols = 256, .k = BATCH_K, .rows_per_wg = 64 };
             const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = 4 * hyper.LOW, .aux = hyper.LOW / 4 };
             try s.c.dispatch(try s.pipeline(o), &.{ h.up.data, h.up.head, s.w.part, s.w.x, s.w.xn }, bytesOf(&push), mm.groups(o, EMBD, n, 1));
             try s.sync("hc up");
@@ -498,7 +580,7 @@ pub const Model = struct {
 
         /// Batches are bound by the PCIe transfer, single tokens by its latency.
         fn precision(s: *const Recorder) tp.AllReduce.Precision {
-            return if (s.n > 1) .half else .full;
+            return if (s.n > MAX_TRACK) .half else .full;
         }
 
         fn reduce(s: *Recorder) !void {
@@ -518,25 +600,25 @@ pub const Model = struct {
             const w = s.w;
             const eps = s.m.spec.rms_eps;
             const sg = s.m.gpus[s.g].ctx.subgroup_size;
-            try s.product(.{ .ty = undefined, .k = s.k() }, d.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = HK * 768, .y_stride = HK * 768 }, 1);
-            try s.product(.{ .ty = undefined, .k = s.k() }, d.rates, w.x, w.rates, .{ .n_tok = s.n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = HK * 768, .y_stride = HK * 768 }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.rates, w.x, w.rates, .{ .n_tok = s.n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
             try s.sync("dn in");
-            try s.c.dispatch(&s.r.pipes.conv, &.{ w.proj, d.taps, d.hist, w.conv }, bytesOf(&dn.ConvPush{ .n_tok = s.n }), .{ HK * 128 / sg, 1, 1 });
+            try s.c.dispatch(if (s.track) &s.r.pipes.conv_track else &s.r.pipes.conv, &.{ w.proj, d.taps, d.hist, w.conv, w.prm }, bytesOf(&dn.ConvPush{ .n_tok = s.n, .stride = s.stride() }), .{ HK * 128 / sg, 1, 1 });
             try s.sync("dn conv");
-            try s.c.dispatch(&s.r.pipes.state, &.{ d.state, w.conv, w.conv, w.rates, d.a_dt, w.heads }, bytesOf(&dn.StatePush{ .n_tok = s.n, .eps = eps }), .{ HK * 256 / sg, 1, 1 });
+            try s.c.dispatch(if (s.track) &s.r.pipes.state_track else &s.r.pipes.state, &.{ d.state, w.conv, w.conv, w.rates, d.a_dt, w.heads, w.prm }, bytesOf(&dn.StatePush{ .n_tok = s.n, .eps = eps, .stride = s.stride() }), .{ HK * 256 / sg, 1, 1 });
             try s.sync("dn state");
             // `query` doubles as the gated output here.
             try s.c.dispatch(&s.r.pipes.gate, &.{ w.heads, d.norm, w.proj, w.query }, bytesOf(&dn.GatePush{ .eps = eps }), .{ HK * 2, s.n, 1 });
             try s.sync("dn gate");
-            try s.product(.{ .ty = undefined, .k = s.k() }, d.out, w.query, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.out, w.query, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
         }
 
         fn attention(s: *Recorder, a: *const Attention) !void {
             const w = s.w;
             const p = &s.r.pipes;
             const eps = bytesOf(&sa.EpsPush{ .eps = s.m.spec.rms_eps });
-            try s.product(.{ .ty = undefined, .k = s.k() }, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = sa.PROJ, .y_stride = sa.PROJ }, 1);
-            try s.product(.{ .ty = undefined, .k = s.k() }, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = sa.PROJ, .y_stride = sa.PROJ }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
             try s.sync("attn in");
             try s.c.dispatch(&p.prep, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, eps, .{ 9, s.n, 1 });
             try s.c.dispatch(&p.index_query, &.{ w.index, a.index_norm, s.r.rope, w.prm, w.index_query }, eps, .{ 4, s.n, 1 });
@@ -547,20 +629,21 @@ pub const Model = struct {
             try s.sync("attn select");
             try s.c.dispatch(&p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, .{ HK, s.n, 1 });
             try s.sync("attn");
-            try s.product(.{ .ty = undefined, .k = s.k() }, a.out, w.heads, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.out, w.heads, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
         }
 
         fn experts(s: *Recorder, b: *const Block) !void {
             const w = s.w;
             const p = &s.r.pipes;
-            const single = s.n == 1;
+            // Few tokens rarely share experts, so grouping them would not pay.
+            const single = s.n <= MAX_TRACK;
             const kx: u32 = if (single) 1 else BATCH_K_EXPERT;
-            const sh = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = s.k(), .group = .dense };
-            try s.product(.{ .ty = undefined, .k = s.k() }, b.router, w.x, w.logit, .{ .n_tok = s.n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
+            const sh = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense };
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, b.router, w.x, w.logit, .{ .n_tok = s.n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
             try s.c.dispatch(try s.pipeline(sh), &.{ b.shared_in.data, b.shared_in.head, w.x, w.shared_hidden, w.groups, w.list }, bytesOf(&mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID }), mm.groups(sh, HID, s.n, 1));
             try s.sync("router");
             try s.c.dispatch(if (single) &p.topk else &p.topk_lists, &.{ w.logit, w.list, w.weight, w.count }, bytesOf(&moe.TopKPush{ .cap = s.n }), .{ s.n, 1, 1 });
-            try s.product(.{ .ty = undefined, .cols = 256, .k = s.k() }, b.shared_out, w.shared_hidden, w.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
+            try s.product(.{ .ty = undefined, .cols = 256, .k = BATCH_K }, b.shared_out, w.shared_hidden, w.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
             try s.sync("topk");
             const oi = mm.Options{ .ty = b.experts_in.ty, .mode = .expert_in, .k = kx, .group = if (single) .single else .lists };
             const oo = mm.Options{ .ty = b.experts_out.ty, .mode = .expert_out, .cols = 256, .k = kx, .rows_per_wg = 64, .group = oi.group };
@@ -568,14 +651,14 @@ pub const Model = struct {
             const pout = try s.pipeline(oo);
             const gi = mm.groups(oi, HID, 1, 1)[0];
             const go = mm.groups(oo, EMBD, 1, 1)[0];
-            const bi = [_]Span{ b.experts_in.data, b.experts_in.head, w.x, w.hidden, w.groups, w.list };
-            const bo = [_]Span{ b.experts_out.data, b.experts_out.head, w.hidden, w.expert, w.groups, w.list };
+            const bi = [_]Span{ b.experts_in.data, b.experts_in.head, w.x, w.expert_hidden, w.groups, w.list };
+            const bo = [_]Span{ b.experts_out.data, b.experts_out.head, w.expert_hidden, w.expert, w.groups, w.list };
             const push_in = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID, .aux = s.n };
             const push_out = mm.Push{ .n_tok = s.n, .rows = EMBD, .x_stride = HID, .aux = s.n };
             if (single) {
-                try s.c.dispatch(pin, &bi, bytesOf(&push_in), .{ gi, moe.USED, 1 });
+                try s.c.dispatch(pin, &bi, bytesOf(&push_in), .{ gi, moe.USED * s.n, 1 });
                 try s.sync("experts in");
-                try s.c.dispatch(pout, &bo, bytesOf(&push_out), .{ go, moe.USED, 1 });
+                try s.c.dispatch(pout, &bo, bytesOf(&push_out), .{ go, moe.USED * s.n, 1 });
             } else {
                 try s.c.dispatch(&p.plan, &.{ w.count, w.groups }, bytesOf(&moe.PlanPush{ .in_groups = gi, .out_groups = go }), .{ 1, 1, 1 });
                 s.c.barrier();
@@ -591,17 +674,56 @@ pub const Model = struct {
 
         fn inject(s: *Recorder, x: *const Ngram) !void {
             const w = s.w;
-            try s.product(.{ .ty = undefined, .k = s.k() }, x.key, w.ngram, w.key, .{ .n_tok = s.n, .rows = STREAMS, .y_stride = STREAMS }, 1);
-            try s.product(.{ .ty = undefined, .k = s.k() }, x.value, w.ngram, w.value, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, x.key, w.ngram, w.key, .{ .n_tok = s.n, .rows = STREAMS, .y_stride = STREAMS }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, x.value, w.ngram, w.value, .{ .n_tok = s.n, .rows = EMBD }, 1);
             try s.sync("ngram");
             try s.c.dispatch(&s.r.pipes.ngram_gate, &.{ w.key, w.value, w.res, x.norms, w.ngate, w.npart }, bytesOf(&ng.GatePush{ .eps = s.m.spec.rms_eps }), .{ s.n, 1, 1 });
             try s.sync("ngram");
-            try s.c.dispatch(&s.r.pipes.ngram_conv, &.{ w.res, w.value, w.ngate, w.npart, x.taps, x.hist }, bytesOf(&ng.ConvPush{ .n_tok = s.n }), .{ STREAMS / 4 / 64, 1, 1 });
+            try s.c.dispatch(if (s.track) &s.r.pipes.ngram_conv_track else &s.r.pipes.ngram_conv, &.{ w.res, w.value, w.ngate, w.npart, x.taps, x.hist, w.prm }, bytesOf(&ng.ConvPush{ .n_tok = s.n, .stride = s.stride() }), .{ STREAMS / 4 / 64, 1, 1 });
             try s.sync("ngram");
+        }
+
+        /// Input streams of the draft block for all tokens, mixed for its attention. Afterwards `Work.hidden` holds the
+        /// streams of the trunk's last tokens.
+        fn draftInput(s: *Recorder, d: *const Draft, keep: bool) !void {
+            const w = s.w;
+            const p = &s.r.pipes;
+            const joined = w.draft_embed.sub(MAX_BATCH * EMBD * 4, MAX_BATCH * EMBD * 4);
+            try s.c.dispatch(&p.draft_input, &.{ w.emb, w.hidden, w.res, d.norms, w.prm, w.draft_embed, w.draft_hidden }, bytesOf(&dh.InputPush{ .eps = s.m.spec.rms_eps }), .{ s.n, 1, 1 });
+            s.c.barrier();
+            if (keep) {
+                const rows = if (s.track) s.n else 1;
+                s.c.copy(w.res.sub((s.n - rows) * STREAMS * 4, rows * STREAMS * 4), w.hidden);
+                s.c.barrier();
+            }
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.embed, w.draft_embed, joined, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.hidden, w.draft_hidden, w.res, .{ .n_tok = s.n, .rows = EMBD, .x_stride = STREAMS, .y_stride = STREAMS, .z_x = EMBD, .z_y = EMBD }, 4);
+            try s.sync("draft");
+            s.op = 0;
+            try s.streams(&p.draft_join, joined, d.block.mix.gamma, 0, s.n);
+            try s.mixStreams(&d.block.mix, hyper.LOW, s.n);
+        }
+
+        /// Fills the draft block's attention caches for the tokens of a trunk batch.
+        fn draftKeys(s: *Recorder, d: *const Draft) !void {
+            const w = s.w;
+            const p = &s.r.pipes;
+            const a = &d.block.mixer.attention;
+            const eps = s.m.spec.rms_eps;
+            try s.draftInput(d, true);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = 512, .row0 = sa.PROJ - 512, .y_off = sa.PROJ - 512, .y_stride = sa.PROJ }, 1);
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
+            try s.sync("draft");
+            try s.c.dispatch(&p.draft_keys, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 1, s.n, 1 });
+            try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.PoolPush{ .n_tok = s.n, .eps = eps }), .{ s.n / 4 + 1, 1, 1 });
+            try s.sync("draft");
+            try s.c.dispatch(&p.index_tail, &.{ w.index, w.prm, a.tail }, bytesOf(&sa.TokPush{ .n_tok = s.n }), .{ 1, 1, 1 });
+            try s.sync("draft");
         }
     };
 
-    /// Tokens per workgroup in batched products.
+    /// Tokens per workgroup in products. Batches of all sizes use the same kernels, whose rounding is then the same too:
+    /// a tracked batch gives bit for bit the predictions of single tokens.
     const BATCH_K = 4;
     const BATCH_K_EXPERT = 4;
 
@@ -609,8 +731,9 @@ pub const Model = struct {
         const r = &self.ranks[g];
         const w = &r.work;
         const n = shape.n;
-        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n };
+        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .track = shape.tracked() };
         try c.begin();
+        if (shape.kind == .draft) return self.recordDraft(&s);
         c.copy(r.input.sub(0, 16), w.prm);
         c.copy(r.input.sub(EMB_AT, n * EMBD * 4), w.emb);
         c.copy(r.input.sub(NGRAM_AT, n * EMBD * 4), w.ngram);
@@ -634,24 +757,79 @@ pub const Model = struct {
             }
             try s.reduce();
             if (self.trace_ops == s.op) return s.stop();
-            // Without logits, the last expert layer has no effect on any state.
-            if (i + 1 == r.blocks.len and !shape.logits) break;
+            // Without predictions, the last expert layer has no effect on any state.
+            if (i + 1 == r.blocks.len and shape.logits == .none and r.draft == null) break;
             try s.streams(combine_norm, w.out, b.ffn.gamma, 0, n);
             try s.mixStreams(&b.ffn, hyper.LOW, n);
             try s.experts(b);
             try s.reduce();
             if (self.trace_ops == s.op) return s.stop();
         }
-        if (shape.logits) {
-            try s.streams(combine_norm, w.out, r.head.gamma, n - 1, 1);
-            try s.mixStreams(&r.head, LOW, 1);
+        const rows: u32 = switch (shape.logits) {
+            .none => 0,
+            .last => 1,
+            .each => n,
+        };
+        const ops = s.op;
+        if (rows == n) {
+            try s.streams(combine_norm, w.out, r.head.gamma, 0, n);
+        } else if (r.draft != null) {
+            try s.streams(combine, w.out, r.head.gamma, 0, n);
+            if (rows > 0) try s.streams(&r.pipes.norm, w.out, r.head.gamma, n - 1, 1);
+        } else if (rows > 0) try s.streams(combine_norm, w.out, r.head.gamma, n - 1, 1);
+        if (rows > 0) {
+            try s.mixStreams(&r.head, LOW, rows);
             const half = self.n_vocab / 2;
-            try s.product(.{ .ty = undefined, .k = 1 }, r.output, w.x, w.vocab, .{ .n_tok = 1, .rows = half }, 1);
+            const lead = self.leadRows();
+            try s.product(.{ .ty = undefined, .k = BATCH_K }, r.output, w.x, w.vocab, .{ .n_tok = rows, .rows = half, .y_stride = half }, 1);
             c.barrier();
-            c.copy(w.vocab.sub(0, half * 4), r.logits.sub(g * half * 4, half * 4));
+            for (0..rows) |i| {
+                const from = w.vocab.sub(i * half * 4, half * 4);
+                const to = r.logits.sub(i * self.n_vocab * 4, self.n_vocab * 4);
+                c.copy(from.sub(0, lead * 4), to.sub(g * lead * 4, lead * 4));
+                c.copy(from.sub(lead * 4, (half - lead) * 4), to.sub((2 * lead + g * (half - lead)) * 4, (half - lead) * 4));
+            }
             c.barrier();
             try c.mark("output");
         }
+        if (r.draft) |*d| try s.draftKeys(d);
+        c.barrier();
+        try c.end();
+        return ops;
+    }
+
+    /// Output rows are split between the GPUs in two runs: tokens below `2 leadRows()`, which the draft block can
+    /// propose, then the others.
+    fn leadRows(self: *const Model) u32 {
+        return @min(DRAFT_VOCAB, self.n_vocab / 512 * 512) / 2;
+    }
+
+    /// One token through the draft block: its input is row `prm[3]` of `Work.hidden` and one embedding.
+    fn recordDraft(self: *Model, s: *Recorder) !u32 {
+        const r = s.r;
+        const c = s.c;
+        const w = s.w;
+        const d = &r.draft.?;
+        c.copy(r.input.sub(0, 16), w.prm);
+        c.copy(r.input.sub(EMB_AT, EMBD * 4), w.emb);
+        c.barrier();
+        try s.draftInput(d, false);
+        try s.attention(&d.block.mixer.attention);
+        try s.reduce();
+        try s.streams(&r.pipes.combine_norm, w.out, d.block.ffn.gamma, 0, 1);
+        try s.mixStreams(&d.block.ffn, hyper.LOW, 1);
+        try s.experts(&d.block);
+        try s.reduce();
+        try s.streams(&r.pipes.combine_norm, w.out, d.head.gamma, 0, 1);
+        c.barrier();
+        c.copy(w.res.sub(0, STREAMS * 4), w.hidden.sub(DRAFT_ROW * STREAMS * 4, STREAMS * 4));
+        try s.mixStreams(&d.head, LOW, 1);
+        const lead = self.leadRows();
+        try s.product(.{ .ty = undefined, .k = 1 }, r.output, w.x, w.vocab, .{ .n_tok = 1, .rows = lead }, 1);
+        try s.sync("output");
+        try c.dispatch(&r.pipes.draft_pick, &.{ w.vocab, r.picks.sub(s.g * PICK_STRIDE, PICK_STRIDE) }, bytesOf(&dh.PickPush{ .rows = lead }), .{ 1, 1, 1 });
+        c.barrier();
+        try c.mark("output");
         try c.end();
         return s.op;
     }
@@ -663,12 +841,16 @@ pub const Model = struct {
     }
 
     pub fn logits(self: *const Model) []f32 {
-        return self.host_logits.slice(f32, 0, self.n_vocab);
+        return self.host_logits.slice(f32, self.ahead.row * self.n_vocab * 4, self.n_vocab);
+    }
+
+    fn setParameters(self: *Model, pos: usize, hidden_row: usize) void {
+        self.input.slice(u32, 0, 4)[0..4].* = .{ @intCast(pos), @intCast(self.ahead.row), 0, @intCast(hidden_row) };
     }
 
     fn fillInput(self: *Model, toks: []const u32) !void {
         const pos = self.position();
-        self.input.slice(u32, 0, 4)[0] = @intCast(pos);
+        self.setParameters(pos, self.ahead.row);
         const emb = self.input.slice(f32, EMB_AT, toks.len * EMBD);
         const ngr = self.input.slice(f32, NGRAM_AT, toks.len * EMBD);
         const row = pack.nativeBytes(self.embed_type, EMBD);
@@ -690,19 +872,28 @@ pub const Model = struct {
         }
     }
 
-    fn step(self: *Model, toks: []const u32, want_logits: bool) !void {
-        const shape = Shape{ .n = @intCast(toks.len), .logits = want_logits };
-        const rec = &self.recordings[if (toks.len == 1 and want_logits) 0 else if (toks.len == MAX_BATCH and !want_logits) 1 else 2];
-        if (!std.meta.eql(rec.shape, @as(?Shape, shape))) {
-            rec.shape = null;
-            for (0..2) |g| rec.ops = try self.record(g, &rec.cmd[g], shape);
-            rec.shape = shape;
-        }
+    fn step(self: *Model, toks: []const u32, want: @FieldType(Shape, "logits")) !void {
+        const shape = Shape{ .n = @intCast(toks.len), .logits = if (toks.len == 1 and want == .last) .each else want };
+        const rec = &self.recordings[if (shape.tracked()) 2 + toks.len else if (shape.logits == .each) 0 else if (toks.len == MAX_BATCH and want == .none) 1 else 2];
+        try self.prepareRecording(rec, shape);
         try self.fillInput(toks);
+        try self.submit(rec);
+        self.ahead = .{};
+    }
+
+    fn prepareRecording(self: *Model, rec: *Recording, shape: Shape) !void {
+        if (std.meta.eql(rec.shape, @as(?Shape, shape))) return;
+        rec.shape = null;
+        for (0..2) |g| rec.ops = try self.record(g, &rec.cmd[g], shape);
+        rec.shape = shape;
+    }
+
+    fn submit(self: *Model, rec: *Recording) !void {
         errdefer {
             // The recurrent state is no longer known; start over on the next request.
             self.tokens.clearRetainingCapacity();
             @memset(self.saved, null);
+            self.ahead = .{};
             self.dirty = true;
         }
         try self.ar.arm(rec.ops);
@@ -722,26 +913,113 @@ pub const Model = struct {
         var at: usize = 0;
         while (at < toks.len) {
             const n = @min(toks.len - at, MAX_BATCH);
-            try self.step(toks[at..][0..n], want_logits and at + n == toks.len);
+            try self.step(toks[at..][0..n], if (want_logits and at + n == toks.len) .last else .none);
             at += n;
         }
+    }
+
+    /// Appends one token, like `eval(&.{id}, true)`, and also evaluates guesses of the tokens after it. If the caller
+    /// goes on with a guessed token, its prediction is already there.
+    pub fn advance(self: *Model, id: u32) !void {
+        const a = &self.ahead;
+        if (a.row + 1 < a.n and a.toks[a.row + 1] == id) {
+            try self.tokens.append(self.gpa, id);
+            a.row += 1;
+            switch (self.stats.last) {
+                .draft => self.stats.draft.right += 1,
+                .lookup => self.stats.lookup.right += 1,
+                .none => {},
+            }
+            return;
+        }
+        if (self.position() + 1 > self.opts.context) return error.ContextFull;
+        if (self.dirty) return error.StateLost;
+        if (id >= self.n_vocab) return error.InvalidToken;
+        var batch: [MAX_TRACK]u32 = undefined;
+        batch[0] = id;
+        const n = 1 + try self.guess(id, batch[1..]);
+        self.stats.batches += 1;
+        if (n == 1) return self.step(batch[0..1], .last);
+        try self.step(batch[0..n], .each);
+        self.tokens.shrinkRetainingCapacity(self.position() + 1 - n);
+        self.ahead = .{ .toks = batch, .n = n };
+    }
+
+    /// Likely successors of the sequence followed by `id`.
+    fn guess(self: *Model, id: u32, out: []u32) !usize {
+        const room = @min(out.len, self.opts.context - self.position() - 1);
+        self.stats.last = .none;
+        const found = lookup(self.tokens.items, id, out[0..@min(room, self.opts.lookup)]);
+        if (found > 0) {
+            self.stats.last = .lookup;
+            self.stats.lookup.guessed += found;
+            return found;
+        }
+        var n: usize = 0;
+        var sure: f32 = 1;
+        const most = @min(room, self.opts.draft);
+        while (n < most and sure >= self.opts.draft_confidence) : (n += 1) {
+            const pick = try self.draftStep(if (n == 0) id else out[n - 1], self.position() + n, if (n == 0) self.ahead.row else DRAFT_ROW);
+            sure *= pick.p;
+            if (sure < self.opts.draft_confidence) break;
+            out[n] = pick.id;
+        }
+        if (n > 0) self.stats.last = .draft;
+        self.stats.draft.guessed += n;
+        return n;
+    }
+
+    /// The draft block's choice after token `id` at `pos`, given the row of `Work.hidden` for the token before.
+    fn draftStep(self: *Model, id: u32, pos: usize, hidden_row: usize) !struct { id: u32, p: f32 } {
+        const rec = &self.recordings[3];
+        try self.prepareRecording(rec, .{ .n = 1, .logits = .last, .kind = .draft });
+        self.setParameters(pos, hidden_row);
+        const row = pack.nativeBytes(self.embed_type, EMBD);
+        try quant.dequantRow(self.embed_type, self.embeddings[id * row ..][0..row], self.input.slice(f32, EMB_AT, EMBD));
+        try self.submit(rec);
+        var best: struct { id: u32, logit: f32, sum: f32 } = .{ .id = 0, .logit = -std.math.inf(f32), .sum = 0 };
+        for (0..2) |g| {
+            const o = self.host_picks.slice(u32, g * PICK_STRIDE, 3);
+            const v: f32 = @bitCast(o[0]);
+            const sum: f32 = @bitCast(o[2]);
+            if (o[1] >= self.leadRows()) return error.NonFiniteLogits;
+            if (v > best.logit) {
+                best = .{ .id = o[1] + @as(u32, @intCast(g)) * self.leadRows(), .logit = v, .sum = sum + best.sum * @exp(best.logit - v) };
+            } else best.sum += sum * @exp(v - best.logit);
+        }
+        return .{ .id = best.id, .p = 1 / best.sum };
     }
 
     /// Forgets the sequence.
     pub fn reset(self: *Model) !void {
         for (&self.gpus, &self.ranks) |*g, *r| {
-            try g.clear(r.recurrent);
+            try g.clear(r.recurrent.sub(0, self.version_bytes));
+            try g.clear(r.work.hidden);
             try g.clear(r.work.count);
         }
         self.tokens.clearRetainingCapacity();
         @memset(self.saved, null);
+        self.ahead = .{};
         self.dirty = false;
     }
 
+    fn savedBytes(self: *const Model, r: *const Rank) u64 {
+        return self.version_bytes + r.tails.len + STREAMS * 4;
+    }
+
     fn copyState(self: *Model, slot: usize, restore: bool) !void {
+        const row = self.ahead.row;
         for (&self.gpus, &self.ranks) |*g, *r| {
-            const there = r.checkpoints.sub(slot * r.recurrent.len, r.recurrent.len);
-            try g.copyNow(if (restore) there else r.recurrent, if (restore) r.recurrent else there);
+            const there = r.checkpoints.sub(slot * self.savedBytes(r), self.savedBytes(r));
+            const live = [_]Span{ r.recurrent.sub(row * self.version_bytes, self.version_bytes), r.tails, r.work.hidden.sub(row * STREAMS * 4, STREAMS * 4) };
+            var pairs: [live.len][2]Span = undefined;
+            var at: u64 = 0;
+            for (live, &pairs) |s, *p| {
+                const x = there.sub(at, s.len);
+                p.* = if (restore) .{ x, s } else .{ s, x };
+                at += s.len;
+            }
+            try g.copyNow(&pairs);
         }
     }
 
@@ -778,6 +1056,7 @@ pub const Model = struct {
             try self.reset();
             return 0;
         };
+        self.ahead = .{};
         try self.copyState(slot, true);
         self.save_clock += 1;
         const len = self.saved[slot].?.len;
@@ -810,7 +1089,7 @@ pub const Model = struct {
             for (0..2) |pass| {
                 for (&self.recordings) |*r| r.shape = null;
                 try self.reset();
-                if (pass == 0) try self.step(toks, false) else for (toks) |t| try self.step(&.{t}, false);
+                if (pass == 0) try self.step(toks, .none) else for (toks) |t| try self.step(&.{t}, .none);
                 const last = if (pass == 0) toks.len - 1 else 0;
                 for (&self.gpus, &self.ranks, &seen[pass]) |*g, *r, *to| {
                     var at: usize = 0;
@@ -837,6 +1116,39 @@ pub const Model = struct {
             }
             try w.flush();
         }
+    }
+
+    /// The first use of each buffer and command recording is slow. This takes that time in advance.
+    pub fn warmUp(self: *Model) !void {
+        var toks: [MAX_BATCH]u32 = undefined;
+        for (&toks, 0..) |*t, i| t.* = @intCast(i * 97 % self.n_vocab);
+        try self.eval(&toks, true);
+        try self.step(&toks, .none);
+        for (0..4) |_| {
+            if (self.opts.draft > 0) _ = try self.draftStep(toks[0], self.position(), 0);
+            for (1..@max(self.opts.draft, self.opts.lookup) + 2) |n| try self.step(toks[0..n], .each);
+        }
+        try self.reset();
+    }
+
+    /// Prints how long a draft step and batches of each tracked size take.
+    pub fn timeBatches(self: *Model, w: *Io.Writer) !void {
+        const reps = 12;
+        try self.reset();
+        var toks: [MAX_TRACK]u32 = undefined;
+        for (0..MAX_TRACK + 1) |n| {
+            if (n == 0 and self.opts.draft == 0) continue;
+            var t0 = Io.Timestamp.now(self.io, .awake);
+            for (0..reps + 1) |r| {
+                if (r == 1) t0 = Io.Timestamp.now(self.io, .awake); // the first one records
+                for (&toks, 0..) |*t, i| t.* = @intCast((r * 1009 + i * 7919 + n * 131) % 60_000);
+                if (n == 0) _ = try self.draftStep(toks[0], 0, 0) else try self.step(toks[0..n], .each);
+            }
+            const ms = @as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(self.io, .awake)).toMicroseconds())) / 1000 / reps;
+            if (n == 0) try w.print("draft step {d:.2} ms, batches of 1..{d}:", .{ ms, MAX_TRACK }) else try w.print(" {d:.2}", .{ms});
+        }
+        try w.writeAll(" ms\n");
+        try w.flush();
     }
 
     /// Prints where the GPU time of the last evaluated batch shape went (requires `profile`).
@@ -868,6 +1180,47 @@ pub const Model = struct {
         }
     }
 };
+
+/// Continues `seen ++ id` the way its longest repeated suffix went on before, for at most the length of that suffix.
+/// Returns the number of tokens guessed.
+fn lookup(seen: []const u32, id: u32, out: []u32) usize {
+    const LEAST = 5; // below, the draft block guesses better
+    const MOST = 32;
+    if (out.len == 0 or seen.len < LEAST) return 0;
+    var best: usize = LEAST - 1;
+    var from: usize = 0;
+    var i = seen.len; // `seen[i - 1]` is compared with `id`; later occurrences win ties
+    while (i > 1) {
+        i -= 1;
+        if (seen[i - 1] != id) continue;
+        var n: usize = 1;
+        while (n < MOST and n < i and seen[i - 1 - n] == seen[seen.len - n]) n += 1;
+        if (n > best) {
+            best = n;
+            from = i;
+            if (n == MOST) break;
+        }
+    }
+    if (from == 0) return 0;
+    const n = @min(out.len, seen.len - from, best);
+    @memcpy(out[0..n], seen[from..][0..n]);
+    return n;
+}
+
+test "repeated text is continued" {
+    const t = std.testing;
+    var out: [4]u32 = undefined;
+    try t.expectEqual(4, lookup(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4 }, 5, &out));
+    try t.expectEqualSlices(u32, &.{ 6, 7, 8, 9 }, &out);
+    // The match reaches the end of the text.
+    try t.expectEqual(1, lookup(&.{ 1, 1, 1, 1, 1, 1, 1 }, 1, &out));
+    // Too short a match, and no match.
+    try t.expectEqual(0, lookup(&.{ 9, 2, 3, 4, 5, 6, 1, 2, 3, 4 }, 5, &out));
+    try t.expectEqual(0, lookup(&.{ 1, 2, 3, 4, 5 }, 8, &out));
+    // The longer match wins over the later one.
+    try t.expectEqual(1, lookup(&.{ 6, 1, 2, 3, 4, 5, 7, 0, 1, 2, 3, 4, 5, 8, 6, 1, 2, 3, 4 }, 5, out[0..1]));
+    try t.expectEqual(7, out[0]);
+}
 
 // --- weights ---------------------------------------------------------------------------------------------------------
 
@@ -1037,49 +1390,73 @@ const Loader = struct {
         const sp = m.spec;
         for (0..m.ranks[0].blocks.len) |i| {
             l.block = i;
-            const b = [2]*Block{ &m.ranks[0].blocks[i], &m.ranks[1].blocks[i] };
-            if (i == m.ngrams.layer) {
-                const key = try l.matrix(&.{try l.tensor("ple_key.weight", &.{ EMBD, STREAMS })}, EMBD, 1, &.{.{ .rows = STREAMS, .row = .{ 0, 0 } }});
-                const value = try l.matrix(&.{try l.tensor("ple_value.weight", &.{ EMBD, EMBD })}, EMBD, 1, &.{.{ .rows = EMBD, .row = .{ 0, 0 } }});
-                const norms = try l.arena.alloc(f32, 3 * STREAMS);
-                inline for (.{ "key", "query", "conv" }, 0..) |name, j| @memcpy(norms[j * STREAMS ..][0..STREAMS], try l.floats("ple_norm_" ++ name ++ ".weight", &.{STREAMS}));
-                const w = try l.floats("ple_conv1d.weight", &.{ 4, STREAMS });
-                for (b, 0..) |x, g| x.ngram = .{ .key = key[g], .value = value[g], .norms = try l.put(g, norms), .taps = try l.taps(g, w, &.{0}, STREAMS), .hist = undefined };
-            }
-            const mix = try l.hyperGate("hc_attn", "down_inject", hyper.LOW);
-            const ffn = try l.hyperGate("hc_ffn", "down_inject", hyper.LOW);
-            for (b, 0..) |x, g| {
-                x.mix = mix[g];
-                x.ffn = ffn[g];
-            }
-            if ((i + 1) % sp.full_attention_interval != 0) try l.recurrentMixer(b) else try l.attentionMixer(b);
-
-            // Router rows, then the shared expert's gate.
-            const router = try l.matrix(&.{ try l.tensor("ffn_gate_inp.weight", &.{ EMBD, moe.EXPERTS }), try l.tensor("ffn_gate_inp_shexp.weight", &.{EMBD}) }, EMBD, 1, &.{
-                .{ .rows = moe.EXPERTS, .row = .{ 0, 0 } },
-                .{ .src = 1, .rows = 1, .row = .{ 0, 0 } },
-            });
-            const pieces = try l.arena.alloc(Piece, 2 * moe.EXPERTS);
-            for (pieces, 0..) |*p, j| p.* = .{ .src = j % 2, .rows = HID, .row = .{ j / 2 * 2 * HID, j / 2 * 2 * HID + HID } };
-            const ein = try l.matrix(&.{ try l.tensor("ffn_gate_exps.weight", &.{ EMBD, 2 * HID, moe.EXPERTS }), try l.tensor("ffn_up_exps.weight", &.{ EMBD, 2 * HID, moe.EXPERTS }) }, EMBD, 1, pieces);
-            const eout = try l.matrix(&.{try l.tensor("ffn_down_exps.weight", &.{ 2 * HID, EMBD, moe.EXPERTS })}, HID, 1, &.{.{ .rows = EMBD * moe.EXPERTS, .row = .{ 0, 0 }, .col = .{ .{ 0, 0 }, .{ HID, 0 } } }});
-            const sin = try l.matrix(&.{ try l.tensor("ffn_gate_shexp.weight", &.{ EMBD, 2 * HID }), try l.tensor("ffn_up_shexp.weight", &.{ EMBD, 2 * HID }) }, EMBD, 1, pieces[0..2]);
-            const sout = try l.matrix(&.{try l.tensor("ffn_down_shexp.weight", &.{ 2 * HID, EMBD })}, HID, 1, &.{.{ .rows = EMBD, .row = .{ 0, 0 }, .col = .{ .{ 0, 0 }, .{ HID, 0 } } }});
-            for (b, 0..) |x, g| {
-                x.router = router[g];
-                x.experts_in = ein[g];
-                x.experts_out = eout[g];
-                x.shared_in = sin[g];
-                x.shared_out = sout[g];
+            try l.blockWeights(.{ &m.ranks[0].blocks[i], &m.ranks[1].blocks[i] }, (i + 1) % sp.full_attention_interval != 0);
+        }
+        if (m.opts.draft > 0) {
+            l.block = sp.trunkBlocks();
+            const d = [2]*Draft{ &m.ranks[0].draft.?, &m.ranks[1].draft.? };
+            try l.blockWeights(.{ &d[0].block, &d[1].block }, false);
+            const head = try l.hyperGate("nextn.hc_head", "down", LOW);
+            const norms = try std.mem.concat(l.arena, f32, &.{ try l.floats("nextn.enorm.weight", &.{EMBD}), try l.floats("nextn.hnorm.weight", &.{STREAMS}) });
+            const join = try l.tensor("nextn.eh_proj.weight", &.{ 2 * EMBD, EMBD });
+            const embed = try l.matrix(&.{join}, EMBD, 1, &.{.{ .rows = EMBD, .row = .{ 0, 0 } }});
+            const hidden = try l.matrix(&.{join}, EMBD, 1, &.{.{ .rows = EMBD, .row = .{ 0, 0 }, .col = @splat(.{ EMBD, 0 }) }});
+            for (d, 0..) |x, g| {
+                x.head = head[g];
+                x.norms = try l.put(g, norms);
+                x.embed = embed[g];
+                x.hidden = hidden[g];
             }
         }
         l.block = null;
         const head = try l.hyperGate("output_hc", "down", LOW);
         const half = m.n_vocab / 2;
-        const out = try l.matrix(&.{try l.tensor("output.weight", &.{ EMBD, m.n_vocab })}, EMBD, 1, &.{.{ .rows = half, .row = .{ 0, half } }});
+        const lead = m.leadRows();
+        const out = try l.matrix(&.{try l.tensor("output.weight", &.{ EMBD, m.n_vocab })}, EMBD, 1, &.{
+            .{ .rows = lead, .row = .{ 0, lead } },
+            .{ .rows = half - lead, .row = .{ 2 * lead, half + lead } },
+        });
         for (&m.ranks, 0..) |*r, g| {
             r.head = head[g];
             r.output = out[g];
+        }
+    }
+
+    fn blockWeights(l: *Loader, b: [2]*Block, recurrent: bool) !void {
+        const m = l.m;
+        if (l.block == m.ngrams.layer) {
+            const key = try l.matrix(&.{try l.tensor("ple_key.weight", &.{ EMBD, STREAMS })}, EMBD, 1, &.{.{ .rows = STREAMS, .row = .{ 0, 0 } }});
+            const value = try l.matrix(&.{try l.tensor("ple_value.weight", &.{ EMBD, EMBD })}, EMBD, 1, &.{.{ .rows = EMBD, .row = .{ 0, 0 } }});
+            const norms = try l.arena.alloc(f32, 3 * STREAMS);
+            inline for (.{ "key", "query", "conv" }, 0..) |name, j| @memcpy(norms[j * STREAMS ..][0..STREAMS], try l.floats("ple_norm_" ++ name ++ ".weight", &.{STREAMS}));
+            const w = try l.floats("ple_conv1d.weight", &.{ 4, STREAMS });
+            for (b, 0..) |x, g| x.ngram = .{ .key = key[g], .value = value[g], .norms = try l.put(g, norms), .taps = try l.taps(g, w, &.{0}, STREAMS), .hist = undefined };
+        }
+        const mix = try l.hyperGate("hc_attn", "down_inject", hyper.LOW);
+        const ffn = try l.hyperGate("hc_ffn", "down_inject", hyper.LOW);
+        for (b, 0..) |x, g| {
+            x.mix = mix[g];
+            x.ffn = ffn[g];
+        }
+        if (recurrent) try l.recurrentMixer(b) else try l.attentionMixer(b);
+
+        // Router rows, then the shared expert's gate.
+        const router = try l.matrix(&.{ try l.tensor("ffn_gate_inp.weight", &.{ EMBD, moe.EXPERTS }), try l.tensor("ffn_gate_inp_shexp.weight", &.{EMBD}) }, EMBD, 1, &.{
+            .{ .rows = moe.EXPERTS, .row = .{ 0, 0 } },
+            .{ .src = 1, .rows = 1, .row = .{ 0, 0 } },
+        });
+        const pieces = try l.arena.alloc(Piece, 2 * moe.EXPERTS);
+        for (pieces, 0..) |*p, j| p.* = .{ .src = j % 2, .rows = HID, .row = .{ j / 2 * 2 * HID, j / 2 * 2 * HID + HID } };
+        const ein = try l.matrix(&.{ try l.tensor("ffn_gate_exps.weight", &.{ EMBD, 2 * HID, moe.EXPERTS }), try l.tensor("ffn_up_exps.weight", &.{ EMBD, 2 * HID, moe.EXPERTS }) }, EMBD, 1, pieces);
+        const eout = try l.matrix(&.{try l.tensor("ffn_down_exps.weight", &.{ 2 * HID, EMBD, moe.EXPERTS })}, HID, 1, &.{.{ .rows = EMBD * moe.EXPERTS, .row = .{ 0, 0 }, .col = .{ .{ 0, 0 }, .{ HID, 0 } } }});
+        const sin = try l.matrix(&.{ try l.tensor("ffn_gate_shexp.weight", &.{ EMBD, 2 * HID }), try l.tensor("ffn_up_shexp.weight", &.{ EMBD, 2 * HID }) }, EMBD, 1, pieces[0..2]);
+        const sout = try l.matrix(&.{try l.tensor("ffn_down_shexp.weight", &.{ 2 * HID, EMBD })}, HID, 1, &.{.{ .rows = EMBD, .row = .{ 0, 0 }, .col = .{ .{ 0, 0 }, .{ HID, 0 } } }});
+        for (b, 0..) |x, g| {
+            x.router = router[g];
+            x.experts_in = ein[g];
+            x.experts_out = eout[g];
+            x.shared_in = sin[g];
+            x.shared_out = sout[g];
         }
     }
 

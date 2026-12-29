@@ -31,7 +31,7 @@ pub const Options = struct {
 pub const Group = enum(u8) {
     /// Work items from `moe.plan`: up to `K` slots of one expert.
     lists = 0,
-    /// One token: slot `s` is expert `list[s]`.
+    /// Few tokens: slot `s` is expert `list[s]`, one slot per workgroup.
     single = 1,
     /// A single expert applied to every token (slot = token).
     dense = 2,
@@ -64,9 +64,9 @@ pub fn bindings(mode: Mode) u32 {
 }
 
 pub const Defs = struct {
-    list: [16]sl.Def = undefined,
+    list: [24]sl.Def = undefined,
     n: usize = 0,
-    text: [16][12]u8 = undefined,
+    text: [24][12]u8 = undefined,
 
     pub fn add(d: *Defs, name: []const u8, v: u32) void {
         d.list[d.n] = .{ name, std.fmt.bufPrint(&d.text[d.n], "{d}", .{v}) catch unreachable };
@@ -89,6 +89,15 @@ pub fn shapeDefs(d: *Defs, s: Shape) void {
     d.add("TOPK", s.topk);
     d.add("NPOS", s.topk * 4 + 3);
     d.add("K", s.k);
+}
+
+/// Switches of the fixed-shape kernels: each is defined as 1 if listed in `on`, else 0.
+pub fn flagDefs(d: *Defs, on: []const []const u8) void {
+    for ([_][]const u8{ "INIT", "COMBINE", "JOIN", "PEER", "PLAIN", "NORM", "LISTS", "HALF", "TRACK", "KEYS" }) |f| {
+        d.add(f, for (on) |x| {
+            if (std.mem.eql(u8, x, f)) break 1;
+        } else 0);
+    }
 }
 
 pub fn defs(d: *Defs, o: Options, subgroup: u32) void {

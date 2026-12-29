@@ -1,7 +1,8 @@
 //! Injection of hashed n-gram embeddings into four residual streams of 2048 values: a per-stream gate from the match
 //! between key and residual, then a causal depthwise convolution (4 taps, dilation 3) of the gated value.
 pub const GatePush = extern struct { eps: f32 };
-pub const ConvPush = extern struct { n_tok: u32 };
+/// `stride`, `prm[1]` and `TRACK` select history versions as in `deltanet_batch`.
+pub const ConvPush = extern struct { n_tok: u32, stride: u32 };
 /// Tokens of convolution history.
 pub const HISTORY = 9;
 
@@ -53,17 +54,18 @@ pub const gate =
 /// replaces the history. `w` is `[channel/4][tap]`.
 pub const conv =
     \\local 64;
-    \\push { uint n_tok; };
+    \\push { uint n_tok, stride; };
     \\buffer(0) vec4 res[];
     \\buffer(1) readonly vec4 val[];
     \\buffer(2) readonly float g[];
     \\buffer(3) readonly vec4 pn[];
     \\buffer(4) readonly vec4 w[];
     \\buffer(5) vec4 hist[];
+    \\buffer(6) readonly uint prm[];
     \\void main() {
     \\  const uint c = gid.x;
     \\#rep i 9
-    \\  vec4 p$i = hist[$i * 2048 + c];
+    \\  vec4 p$i = hist[prm[1] * stride + $i * 2048 + c];
     \\#end
     \\  const vec4 w0 = w[c * 4];
     \\  const vec4 w1 = w[c * 4 + 1];
@@ -82,9 +84,16 @@ pub const conv =
     \\    p6 = p7;
     \\    p7 = p8;
     \\    p8 = x;
+    \\#if TRACK
+    \\#rep i 9
+    \\    hist[t * stride + $i * 2048 + c] = p$i;
+    \\#end
+    \\#endif
     \\  }
+    \\#if TRACK == 0
     \\#rep i 9
     \\  hist[$i * 2048 + c] = p$i;
     \\#end
+    \\#endif
     \\}
 ;

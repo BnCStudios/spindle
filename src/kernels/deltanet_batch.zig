@@ -2,28 +2,34 @@
 //!
 //! The share is `HK` key heads and `2 HK` value heads of 128 dimensions; value head `h` uses key head `h % HK`.
 //! `proj` holds `[q | k | v | z]` per token.
-pub const ConvPush = extern struct { n_tok: u32 };
-pub const StatePush = extern struct { n_tok: u32, eps: f32 };
+//!
+//! State and history exist in several versions, `stride` vectors apart. A batch starts from version `prm[1]`. With
+//! `TRACK` it leaves the state after its token `t` in version `t`, so that a tail of the batch can be taken back;
+//! otherwise it leaves only the final state, in version 0.
+pub const ConvPush = extern struct { n_tok: u32, stride: u32 };
+pub const StatePush = extern struct { n_tok: u32, eps: f32, stride: u32 };
 pub const GatePush = extern struct { eps: f32 };
 
 /// Depthwise causal convolution (4 taps) and SiLU. A lane owns four channels and walks the whole batch, so the three
 /// history rows can be replaced in the same dispatch. `w` is `[channel/4][tap]`.
 pub const conv =
     \\local SG;
-    \\push { uint n_tok; };
+    \\push { uint n_tok, stride; };
     \\buffer(0) readonly vec4 a[];
     \\buffer(1) readonly vec4 w[];
     \\buffer(2) vec4 hist[];
     \\buffer(3) vec4 o[];
+    \\buffer(4) readonly uint prm[];
     \\void main() {
     \\  const uint c = wid.x * SG + lidx;
     \\  const vec4 w0 = w[c * 4];
     \\  const vec4 w1 = w[c * 4 + 1];
     \\  const vec4 w2 = w[c * 4 + 2];
     \\  const vec4 w3 = w[c * 4 + 3];
-    \\  vec4 p0 = hist[c];
-    \\  vec4 p1 = hist[HK * 128 + c];
-    \\  vec4 p2 = hist[HK * 256 + c];
+    \\  const uint from = prm[1] * stride + c;
+    \\  vec4 p0 = hist[from];
+    \\  vec4 p1 = hist[HK * 128 + from];
+    \\  vec4 p2 = hist[HK * 256 + from];
     \\  for (uint t = 0; t < n_tok; t++) {
     \\    const vec4 x = a[t * (HK * 192) + c];
     \\    const vec4 y = w0 * p0 + w1 * p1 + w2 * p2 + w3 * x;
@@ -31,10 +37,17 @@ pub const conv =
     \\    p0 = p1;
     \\    p1 = p2;
     \\    p2 = x;
+    \\#if TRACK
+    \\    hist[t * stride + c] = p0;
+    \\    hist[t * stride + HK * 128 + c] = p1;
+    \\    hist[t * stride + HK * 256 + c] = p2;
+    \\#endif
     \\  }
+    \\#if TRACK == 0
     \\  hist[c] = p0;
     \\  hist[HK * 128 + c] = p1;
     \\  hist[HK * 256 + c] = p2;
+    \\#endif
     \\}
 ;
 
@@ -42,21 +55,23 @@ pub const conv =
 /// `ba` is `[beta | alpha]` per token, `ad` is `[a | dt]`.
 pub const state =
     \\local SG;
-    \\push { uint n_tok; float eps; };
+    \\push { uint n_tok; float eps; uint stride; };
     \\buffer(0) vec4 st[];
     \\buffer(1) readonly vec4 c[];
     \\buffer(2) readonly float cv[];
     \\buffer(3) readonly float ba[];
     \\buffer(4) readonly float ad[];
     \\buffer(5) float o[];
+    \\buffer(6) readonly uint prm[];
     \\void main() {
     \\  const uint row = wid.x * SG + lidx;
     \\  const uint head = row / 128;
     \\  const uint kh = head % HK;
     \\  const float a = ad[head];
     \\  const float dt = ad[HK * 2 + head];
+    \\  const uint from = prm[1] * stride + row * 32;
     \\#rep i 32
-    \\  vec4 s$i = st[row * 32 + $i];
+    \\  vec4 s$i = st[from + $i];
     \\#end
     \\  for (uint t = 0; t < n_tok; t++) {
     \\    const float beta = 1.0 / (1.0 + exp(-ba[t * (HK * 4) + head]));
@@ -84,10 +99,17 @@ pub const state =
     \\    qq += dot(q$i, q$i);
     \\#end
     \\    o[t * (HK * 256) + row] = sq * inversesqrt(qq + eps) * 0.08838834764831845;
+    \\#if TRACK
+    \\#rep i 32
+    \\    st[t * stride + row * 32 + $i] = s$i;
+    \\#end
+    \\#endif
     \\  }
+    \\#if TRACK == 0
     \\#rep i 32
     \\  st[row * 32 + $i] = s$i;
     \\#end
+    \\#endif
     \\}
 ;
 

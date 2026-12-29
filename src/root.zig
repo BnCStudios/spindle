@@ -37,6 +37,7 @@ pub const kernels = struct {
     pub const deltanet_batch = @import("kernels/deltanet_batch.zig");
     pub const hyper_conn = @import("kernels/hyper_conn.zig");
     pub const moe = @import("kernels/moe.zig");
+    pub const draft_head = @import("kernels/draft_head.zig");
     pub const ngram_gate = @import("kernels/ngram_gate.zig");
     pub const sparse_attn = @import("kernels/sparse_attn.zig");
     pub const packed_matmul = @import("kernels/packed_matmul.zig");

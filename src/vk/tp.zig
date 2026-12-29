@@ -238,12 +238,12 @@ pub const Gpu = struct {
         }
     }
 
-    /// Blocking device-side copy.
-    pub fn copyNow(self: *Gpu, src: Span, dst: Span) !void {
+    /// Blocking device-side copies `{ source, destination }`.
+    pub fn copyNow(self: *Gpu, pairs: []const [2]Span) !void {
         const s = try self.staging();
         try s.cmd.begin();
         s.cmd.barrier();
-        s.cmd.copy(src, dst);
+        for (pairs) |p| s.cmd.copy(p[0], p[1]);
         s.cmd.barrier();
         try s.cmd.end();
         try s.cmd.run();

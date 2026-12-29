@@ -59,18 +59,9 @@ const Server = struct {
     }
 };
 
-/// The first use of each buffer and command recording is slow. This takes that time before the first request.
-fn warmUp(model: *engine.Model) !void {
-    var ids: [512]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast(i * 97 % model.n_vocab);
-    try model.eval(&ids, true);
-    for (ids[0..32]) |id| try model.eval(&.{id}, true);
-    try model.reset();
-}
-
 pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Writer) !void {
     var s = Server{ .gpa = gpa, .io = io, .model = model, .o = o, .controls = try .find(&model.tok), .log = log };
-    try warmUp(model);
+    try model.warmUp();
     const address = try Io.net.IpAddress.parseIp4(o.host, o.port);
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
@@ -354,7 +345,7 @@ fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem:
 const Probability = struct { id: u32, logprob: f32 };
 const TokenProbabilities = struct { id: u32, logprob: f32, top_logprobs: []const Probability };
 const Usage = struct { prompt_tokens: usize, completion_tokens: usize, total_tokens: usize, prompt_tokens_details: struct { cached_tokens: usize } };
-const Timings = struct { cache_n: usize, prompt_n: usize, prompt_ms: f64, prompt_per_second: f64, predicted_n: usize, predicted_ms: f64, predicted_per_second: f64 };
+const Timings = struct { cache_n: usize, prompt_n: usize, prompt_ms: f64, prompt_per_second: f64, predicted_n: usize, predicted_ms: f64, predicted_per_second: f64, draft_n: u64, draft_n_accepted: u64 };
 const CallOut = struct { index: usize, id: []const u8, type: []const u8 = "function", function: chat.Call };
 
 const Generation = struct {
@@ -536,6 +527,7 @@ const Generation = struct {
         defer g.predicted_ms = millis(t1, Io.Timestamp.now(io, .awake));
 
         g.thinking = job.thinking;
+        m.stats = .{};
         var pick = sampler.Sampler.init(job.sampling, @truncate(@as(u96, @bitCast(Io.Timestamp.now(io, .real).nanoseconds))));
         var counts: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
         var reasoned: usize = 0;
@@ -558,7 +550,7 @@ const Generation = struct {
             }
             if (g.produced == limit) break;
             if (t0.durationTo(Io.Timestamp.now(io, .awake)).toSeconds() >= g.s.o.max_seconds) break;
-            try m.eval(&.{id}, true);
+            try m.advance(id);
         }
         _ = try g.release(true);
         if (g.in_call) try g.finishCall(false);
@@ -577,6 +569,7 @@ const Generation = struct {
     fn finish(g: *Generation) !void {
         const n = g.job.ids.len;
         const usage = Usage{ .prompt_tokens = n, .completion_tokens = g.produced, .total_tokens = n + g.produced, .prompt_tokens_details = .{ .cached_tokens = g.cached } };
+        const guesses = g.model().stats;
         // The first token comes from the prompt's own logits.
         const timings = Timings{
             .cache_n = g.cached,
@@ -586,8 +579,10 @@ const Generation = struct {
             .predicted_n = g.produced,
             .predicted_ms = g.predicted_ms,
             .predicted_per_second = rate(g.produced, g.predicted_ms),
+            .draft_n = guesses.draft.guessed + guesses.lookup.guessed,
+            .draft_n_accepted = guesses.draft.right + guesses.lookup.right,
         };
-        g.s.log.print("request {d}: prompt {d} ({d} cached) {d:.0} ms {d:.1} tok/s, generated {d} {d:.0} ms {d:.1} tok/s, {s}\n", .{ g.id, n, g.cached, g.prompt_ms, timings.prompt_per_second, g.produced, g.predicted_ms, timings.predicted_per_second, g.finish_reason }) catch {};
+        g.s.log.print("request {d}: prompt {d} ({d} cached) {d:.0} ms {d:.1} tok/s, generated {d} {d:.0} ms {d:.1} tok/s, draft {d}/{d}, lookup {d}/{d}, {s}\n", .{ g.id, n, g.cached, g.prompt_ms, timings.prompt_per_second, g.produced, g.predicted_ms, timings.predicted_per_second, guesses.draft.right, guesses.draft.guessed, guesses.lookup.right, guesses.lookup.guessed, g.finish_reason }) catch {};
         g.s.log.flush() catch {};
         const id = try g.name();
         if (g.job.stream) {
