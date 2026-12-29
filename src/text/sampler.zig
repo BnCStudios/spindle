@@ -46,26 +46,49 @@ pub const Sampler = struct {
     }
 };
 
+/// Vocabularies are large and most values are far below the best ones, so whole runs are compared at once.
+const RUN = 64;
+const Run = @Vector(RUN, f32);
+
+/// The highest logit, the first one of equals.
 pub fn best(logits: []const f32) !Candidate {
-    var out: ?Candidate = null;
-    for (logits, 0..) |v, i| {
-        if (std.math.isNan(v)) return error.NonFiniteLogits;
-        if (out == null or v > out.?.logit) out = .{ .id = @intCast(i), .logit = v };
+    if (logits.len == 0) return error.NonFiniteLogits;
+    var out: Candidate = .{ .id = 0, .logit = logits[0] };
+    var at: usize = 0;
+    while (at < logits.len) : (at += RUN) {
+        const run = logits[at..@min(at + RUN, logits.len)];
+        if (run.len == RUN) {
+            const v: Run = run[0..RUN].*;
+            // False for NaN too.
+            if (@reduce(.And, v <= @as(Run, @splat(out.logit)))) continue;
+        }
+        for (run, at..) |v, i| {
+            if (std.math.isNan(v)) return error.NonFiniteLogits;
+            if (v > out.logit) out = .{ .id = @intCast(i), .logit = v };
+        }
     }
-    return out orelse error.NonFiniteLogits;
+    return out;
 }
 
 /// The highest logits in descending order (ties by ID), at most `buf.len`. NaN is never selected.
 pub fn top(logits: []const f32, buf: []Candidate) []Candidate {
     var n: usize = 0;
     var floor = -std.math.inf(f32);
-    for (logits, 0..) |v, i| {
-        if (!(v > floor)) continue;
-        var j = if (n < buf.len) n else n - 1;
-        while (j > 0 and buf[j - 1].logit < v) : (j -= 1) buf[j] = buf[j - 1];
-        buf[j] = .{ .id = @intCast(i), .logit = v };
-        if (n < buf.len) n += 1;
-        if (n == buf.len) floor = buf[n - 1].logit;
+    var at: usize = 0;
+    while (at < logits.len) : (at += RUN) {
+        const run = logits[at..@min(at + RUN, logits.len)];
+        if (run.len == RUN) {
+            const v: Run = run[0..RUN].*;
+            if (!@reduce(.Or, v > @as(Run, @splat(floor)))) continue;
+        }
+        for (run, at..) |v, i| {
+            if (!(v > floor)) continue;
+            var j = if (n < buf.len) n else n - 1;
+            while (j > 0 and buf[j - 1].logit < v) : (j -= 1) buf[j] = buf[j - 1];
+            buf[j] = .{ .id = @intCast(i), .logit = v };
+            if (n < buf.len) n += 1;
+            if (n == buf.len) floor = buf[n - 1].logit;
+        }
     }
     return buf[0..n];
 }
@@ -111,4 +134,27 @@ test "sampler truncation and determinism" {
     try t.expect(counts[1] > 950 and counts[1] < 1150);
     try t.expectApproxEqAbs(@as(f32, -0.75), logProb(&logits, 1), 0.02);
     try t.expectError(error.NonFiniteLogits, best(&.{ 1, std.math.nan(f32) }));
+}
+
+test "long runs of logits are searched like single ones" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(3);
+    var logits: [5 * RUN + 7]f32 = undefined;
+    for (0..200) |_| {
+        // Few distinct values, so that there are ties.
+        for (&logits) |*v| v.* = @floatFromInt(prng.random().uintLessThan(u32, 40));
+        var first: usize = 0;
+        for (logits, 0..) |v, i| if (v > logits[first]) {
+            first = i;
+        };
+        try t.expectEqual(first, (try best(&logits)).id);
+        var buf: [9]Candidate = undefined;
+        for (top(&logits, &buf), 0..) |c, k| {
+            var before: usize = 0;
+            for (logits, 0..) |v, i| before += @intFromBool(v > c.logit or (v == c.logit and i < c.id));
+            try t.expectEqual(k, before);
+        }
+        logits[prng.random().uintLessThan(usize, logits.len)] = std.math.nan(f32);
+        try t.expectError(error.NonFiniteLogits, best(&logits));
+    }
 }
