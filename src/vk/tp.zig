@@ -463,16 +463,23 @@ pub const AllReduce = struct {
         \\void main() { const uint i = gid.x; if (i < n4) { h[i] = a[i]; } }
     ;
 
+    /// Few workgroups, each with many values: enough to keep the link busy, and the others are free for products that run
+    /// at the same time.
+    const LANES = 64 * 32;
+
     const src_put_half =
         \\local 64;
         \\push { uint n4; };
         \\buffer(0) readonly vec4 a[];
         \\buffer(1) uvec2 h[];
         \\void main() {
-        \\  const uint i = gid.x;
-        \\  if (i < n4) {
-        \\    const vec4 v = clamp(a[i], vec4(-65504.0), vec4(65504.0));
-        \\    h[i] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+        \\  for (uint i = gid.x; i < n4; i += 4 * LANES) {
+        \\#rep k 4
+        \\    const vec4 v$k = clamp(a[min(i + $k * LANES, n4 - 1)], vec4(-65504.0), vec4(65504.0));
+        \\#end
+        \\#rep k 4
+        \\    if (i + $k * LANES < n4) { h[i + $k * LANES] = uvec2(packHalf2x16(v$k.xy), packHalf2x16(v$k.zw)); }
+        \\#end
         \\  }
         \\}
     ;
@@ -483,10 +490,13 @@ pub const AllReduce = struct {
         \\buffer(0) readonly uvec2 h[];
         \\buffer(1) vec4 a[];
         \\void main() {
-        \\  const uint i = gid.x;
-        \\  if (i < n4) {
-        \\    const uvec2 w = h[i];
-        \\    a[i] = vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y);
+        \\  for (uint i = gid.x; i < n4; i += 4 * LANES) {
+        \\#rep k 4
+        \\    const uvec2 w$k = h[min(i + $k * LANES, n4 - 1)];
+        \\#end
+        \\#rep k 4
+        \\    if (i + $k * LANES < n4) { a[i + $k * LANES] = vec4(unpackHalf2x16(w$k.x).x, unpackHalf2x16(w$k.x).y, unpackHalf2x16(w$k.y).x, unpackHalf2x16(w$k.y).y); }
+        \\#end
         \\  }
         \\}
     ;
@@ -498,11 +508,12 @@ pub const AllReduce = struct {
         const slot = std.mem.alignForward(usize, max_floats * 4, 4096);
         var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put_full = undefined, .put_half = undefined, .get_half = undefined, .max_floats = slot / 4, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
         errdefer self.deinit();
+        const lanes = [_]sl.Def{.{ "LANES", std.fmt.comptimePrint("{d}", .{LANES}) }};
         for (gpus, 0..) |*g, i| {
             self.spans[i] = try g.import(self.host);
             self.put_full[i] = try g.pipeline("ar_put", src_put, &.{});
-            self.put_half[i] = try g.pipeline("ar_put_half", src_put_half, &.{});
-            self.get_half[i] = try g.pipeline("ar_get_half", src_get_half, &.{});
+            self.put_half[i] = try g.pipeline("ar_put_half", src_put_half, &lanes);
+            self.get_half[i] = try g.pipeline("ar_get_half", src_get_half, &lanes);
             for ([_]*[]VkEvent{ &self.ready[i], &self.go[i] }) |list| {
                 list.* = try gpa.alloc(VkEvent, max_ops);
                 @memset(list.*, 0);
@@ -540,14 +551,19 @@ pub const AllReduce = struct {
         return self.place(me, 1 - me, idx, n, precision);
     }
 
+    fn groupsOf(n: u32, precision: Precision) [3]u32 {
+        const all = (n / 4 + 63) / 64;
+        return .{ if (precision == .half) @min(all, LANES / 64) else all, 1, 1 };
+    }
+
     /// Copies `n` values to host memory for exchange `idx`. `half` packs them to FP16, clamped to its range.
     pub fn put(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, from: Span, n: u32, precision: Precision) !void {
-        try cmd.dispatch(if (precision == .half) &self.put_half[me] else &self.put_full[me], &.{ from, self.place(me, me, idx, n, precision) }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
+        try cmd.dispatch(if (precision == .half) &self.put_half[me] else &self.put_full[me], &.{ from, self.place(me, me, idx, n, precision) }, std.mem.asBytes(&@as(u32, n / 4)), groupsOf(n, precision));
     }
 
     /// Copies the `n` values of the peer to device memory.
     pub fn get(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, to: Span, n: u32, precision: Precision) !void {
-        try cmd.dispatch(if (precision == .half) &self.get_half[me] else &self.put_full[me], &.{ self.theirs(me, idx, n, precision), to }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
+        try cmd.dispatch(if (precision == .half) &self.get_half[me] else &self.put_full[me], &.{ self.theirs(me, idx, n, precision), to }, std.mem.asBytes(&@as(u32, n / 4)), groupsOf(n, precision));
     }
 
     /// Publishes everything `put` for exchange `idx`, then waits for the peer's values.

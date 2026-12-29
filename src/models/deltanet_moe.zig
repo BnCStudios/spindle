@@ -649,21 +649,6 @@ pub const Model = struct {
             s.own = if (s.g == 0) first else s.n - first;
         }
 
-        /// Gives both GPUs the mixed inputs of all tokens, which are FP16 values already.
-        fn gather(s: *Recorder) !void {
-            const ar = &s.m.ar;
-            try ar.put(s.c, s.g, s.op, s.part(s.w.x, EMBD), s.own * EMBD, .half);
-            ar.signal(s.c, s.g, s.op);
-            try ar.get(s.c, s.g, s.op, s.others(s.w.x), (s.n - s.own) * EMBD, .half);
-            s.op += 1;
-            try s.sync("gather");
-        }
-
-        /// The other GPU's tokens of a buffer with `EMBD` values per token.
-        fn others(s: *const Recorder, x: Span) Span {
-            return x.sub(if (s.g == 0) s.own * EMBD * 4 else 0, (s.n - s.own) * EMBD * 4);
-        }
-
         /// Gives both GPUs the residual streams of the last token, and the second those before its first token.
         fn boundary(s: *Recorder) !void {
             const ar = &s.m.ar;
@@ -714,13 +699,111 @@ pub const Model = struct {
             return if (s.n > MAX_TRACK) .half else .full;
         }
 
-        fn reduce(s: *Recorder) !void {
-            try s.sync("project");
+        /// Tokens `at..at + n` of a buffer with `floats` values per token.
+        fn range(x: Span, floats: u64, at: u32, n: u32) Span {
+            return x.sub(at * floats * 4, n * floats * 4);
+        }
+
+        /// First token of the other GPU.
+        fn other(s: *const Recorder) u32 {
+            return if (s.g == 0) s.own else 0;
+        }
+
+        /// Products with the mixed inputs `x` that begin a stage, for `n` tokens from `at` on: all of them, or one of
+        /// two parts of about the same size.
+        const Inputs = union(enum) { recurrent: *const Recurrent, attention: *const Attention, experts: *const Block, draft_keys: *const Attention };
+        const Part = enum { all, first, second };
+
+        fn inputs(s: *Recorder, in: Inputs, which: Part, at: u32, n: u32) !void {
+            const w = s.w;
+            const x = range(w.x, EMBD, at, n);
+            switch (in) {
+                .recurrent => |d| {
+                    const all = HK * 768;
+                    try s.product(2048, d.proj, x, range(w.proj, all, at, n), half(which, .{ .n_tok = n, .rows = all, .y_stride = all }), 1);
+                    if (which != .first) try s.product(2048, d.rates, x, range(w.rates, HK * 4, at, n), .{ .n_tok = n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
+                },
+                .attention => |a| {
+                    try s.product(2048, a.proj, x, range(w.proj, sa.PROJ, at, n), half(which, .{ .n_tok = n, .rows = sa.PROJ, .y_stride = sa.PROJ }), 1);
+                    if (which != .first) try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
+                },
+                .draft_keys => |a| {
+                    if (which != .second) try s.product(2048, a.proj, x, range(w.proj, sa.PROJ, at, n), .{ .n_tok = n, .rows = 512, .row0 = sa.PROJ - 512, .y_off = sa.PROJ - 512, .y_stride = sa.PROJ }, 1);
+                    if (which != .first) try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
+                },
+                .experts => |b| {
+                    if (which != .second) try s.product(2048, b.router, x, range(w.logit, moe.LOGITS, at, n), .{ .n_tok = n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
+                    if (which == .first) return;
+                    const push = mm.Push{ .n_tok = n, .rows = HID, .y_stride = HID };
+                    const y = range(w.shared_hidden, HID, at, n);
+                    if (s.tiled) {
+                        const pipe = try s.pipeline(.{ .tiled = .{ .ty = b.shared_in.ty, .mode = .expert_in } });
+                        try s.c.dispatch(pipe, &.{ b.shared_in.data, b.shared_in.head, x, y }, bytesOf(&push), tm.groups(.expert_in, HID, n, 1));
+                    } else {
+                        const o = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense };
+                        try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ b.shared_in.data, b.shared_in.head, x, y, w.groups, w.list }, bytesOf(&push), mm.groups(o, HID, n, 1));
+                    }
+                },
+            }
+        }
+
+        fn half(which: Part, p: mm.Push) mm.Push {
+            var h = p;
+            if (which != .all) h.rows = p.rows / 2;
+            if (which == .second) {
+                h.row0 = p.rows / 2;
+                h.y_off = p.rows / 2;
+            }
+            return h;
+        }
+
+        /// Begins a stage. If each GPU has mixed the inputs of its own tokens, both get all of them: they are FP16 values
+        /// already. The products of the own tokens run during the transfers.
+        fn begin(s: *Recorder, in: Inputs, label: []const u8) !void {
             if (s.split) {
-                try s.m.ar.put(s.c, s.g, s.op, s.others(s.w.out), (s.n - s.own) * EMBD, .half);
-                s.m.ar.signal(s.c, s.g, s.op);
-                s.peer = s.m.ar.theirs(s.g, s.op, s.own * EMBD, .half);
-            } else s.peer = try s.m.ar.exchange(s.c, s.g, s.op, s.w.out, s.n * EMBD, s.precision());
+                const ar = &s.m.ar;
+                const at = s.other();
+                const n = s.n - s.own;
+                try ar.put(s.c, s.g, s.op, s.part(s.w.x, EMBD), s.own * EMBD, .half);
+                try s.inputs(in, .first, s.at, s.own);
+                ar.signal(s.c, s.g, s.op);
+                try ar.get(s.c, s.g, s.op, range(s.w.x, EMBD, at, n), n * EMBD, .half);
+                try s.inputs(in, .second, s.at, s.own);
+                s.op += 1;
+                try s.sync("gather");
+                try s.inputs(in, .all, at, n);
+            } else try s.inputs(in, .all, 0, s.n);
+            try s.sync(label);
+        }
+
+        /// The operation that computes this GPU's partial result `out` of a stage.
+        const Output = union(enum) { product: struct { w: Matrix, x: Span }, experts };
+
+        fn output(s: *Recorder, o: Output, at: u32, n: u32) !void {
+            const w = s.w;
+            const y = range(w.out, EMBD, at, n);
+            switch (o) {
+                .product => |p| try s.product(2048, p.w, range(p.x, EMBD, at, n), y, .{ .n_tok = n, .rows = EMBD }, 1),
+                .experts => try s.c.dispatch(&s.r.pipes.mix, &.{ range(w.logit, moe.LOGITS, at, n), range(w.weight, moe.USED, at, n), range(w.expert, moe.USED * EMBD, at, n), range(w.shared, EMBD, at, n), y }, &.{}, .{ n, 1, 1 }),
+            }
+        }
+
+        /// Ends a stage: exchanges the partial results. What the peer needs is computed first and sent during the rest.
+        fn finish(s: *Recorder, o: Output, label: []const u8) !void {
+            const ar = &s.m.ar;
+            if (s.split) {
+                const n = s.n - s.own;
+                try s.output(o, s.other(), n);
+                try s.sync(label);
+                try ar.put(s.c, s.g, s.op, range(s.w.out, EMBD, s.other(), n), n * EMBD, .half);
+                try s.output(o, s.at, s.own);
+                ar.signal(s.c, s.g, s.op);
+                s.peer = ar.theirs(s.g, s.op, s.own * EMBD, .half);
+            } else {
+                try s.output(o, 0, s.n);
+                try s.sync(label);
+                s.peer = try ar.exchange(s.c, s.g, s.op, s.w.out, s.n * EMBD, s.precision());
+            }
             s.op += 1;
             try s.c.mark("reduce");
         }
@@ -735,9 +818,7 @@ pub const Model = struct {
             const w = s.w;
             const eps = s.m.spec.rms_eps;
             const sg = s.m.gpus[s.g].ctx.subgroup_size;
-            try s.product(2048, d.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = HK * 768, .y_stride = HK * 768 }, 1);
-            try s.product(2048, d.rates, w.x, w.rates, .{ .n_tok = s.n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
-            try s.sync("dn in");
+            try s.begin(.{ .recurrent = d }, "dn in");
             try s.c.dispatch(if (s.track) &s.r.pipes.conv_track else &s.r.pipes.conv, &.{ w.proj, d.taps, d.hist, w.conv, w.prm }, bytesOf(&dn.ConvPush{ .n_tok = s.n, .stride = s.stride() }), .{ HK * 128 / sg, 1, 1 });
             try s.sync("dn conv");
             try s.c.dispatch(if (s.track) &s.r.pipes.state_track else &s.r.pipes.state, &.{ d.state, w.conv, w.conv, w.rates, d.a_dt, w.heads, w.prm }, bytesOf(&dn.StatePush{ .n_tok = s.n, .eps = eps, .stride = s.stride() }), .{ HK * 512 / sg, 1, 1 });
@@ -745,16 +826,14 @@ pub const Model = struct {
             // `query` doubles as the gated output here.
             try s.c.dispatch(&s.r.pipes.gate, &.{ w.heads, d.norm, w.proj, w.query }, bytesOf(&dn.GatePush{ .eps = eps }), .{ HK * 2, s.n, 1 });
             try s.sync("dn gate");
-            try s.product(2048, d.out, w.query, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.finish(.{ .product = .{ .w = d.out, .x = w.query } }, "project");
         }
 
         fn attention(s: *Recorder, a: *const Attention) !void {
             const w = s.w;
             const p = &s.r.pipes;
             const eps = bytesOf(&sa.EpsPush{ .eps = s.m.spec.rms_eps });
-            try s.product(2048, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = sa.PROJ, .y_stride = sa.PROJ }, 1);
-            try s.product(2048, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
-            try s.sync("attn in");
+            try s.begin(.{ .attention = a }, "attn in");
             try s.c.dispatch(&p.prep, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, eps, .{ 9, s.n, 1 });
             try s.c.dispatch(&p.index_query, &.{ w.index, a.index_norm, s.r.rope, w.prm, w.index_query }, eps, .{ 4, s.n, 1 });
             try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.PoolPush{ .n_tok = s.n, .eps = s.m.spec.rms_eps }), .{ s.n / 4 + 1, 1, 1 });
@@ -768,7 +847,7 @@ pub const Model = struct {
             const many = s.n >= ATTEND_BATCH;
             try s.c.dispatch(if (many) &p.attend_batch else &p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, if (many) .{ s.n, 1, 1 } else .{ HK, s.n, 1 });
             try s.sync("attn");
-            try s.product(2048, a.out, w.heads, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.finish(.{ .product = .{ .w = a.out, .x = w.heads } }, "project");
         }
 
         fn experts(s: *Recorder, b: *const Block) !void {
@@ -778,16 +857,7 @@ pub const Model = struct {
             const single = s.n <= MAX_TRACK;
             const kx: u32 = if (single) 1 else BATCH_K_EXPERT;
             const tiled = s.tiled and s.n >= TILED_EXPERTS;
-            try s.product(2048, b.router, w.x, w.logit, .{ .n_tok = s.n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
-            const push_sh = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID };
-            if (s.tiled) {
-                const pipe = try s.pipeline(.{ .tiled = .{ .ty = b.shared_in.ty, .mode = .expert_in } });
-                try s.c.dispatch(pipe, &.{ b.shared_in.data, b.shared_in.head, w.x, w.shared_hidden }, bytesOf(&push_sh), tm.groups(.expert_in, HID, s.n, 1));
-            } else {
-                const o = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense };
-                try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ b.shared_in.data, b.shared_in.head, w.x, w.shared_hidden, w.groups, w.list }, bytesOf(&push_sh), mm.groups(o, HID, s.n, 1));
-            }
-            try s.sync("router");
+            try s.begin(.{ .experts = b }, "router");
             try s.c.dispatch(if (single) &p.topk else &p.topk_lists, &.{ w.logit, w.list, w.weight, w.count }, bytesOf(&moe.TopKPush{ .cap = s.n }), .{ s.n, 1, 1 });
             try s.product(256, b.shared_out, w.shared_hidden, w.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
             try s.sync("topk");
@@ -814,8 +884,7 @@ pub const Model = struct {
                 try s.c.dispatchIndirect(pout, &bo, bytesOf(&push_out), w.groups.sub(16, 16));
             }
             try s.sync("experts out");
-            try s.c.dispatch(&p.mix, &.{ w.logit, w.weight, w.expert, w.shared, w.out }, &.{}, .{ s.n, 1, 1 });
-            try s.sync("mix");
+            try s.finish(.experts, "mix");
         }
 
         fn inject(s: *Recorder, x: *const Ngram) !void {
@@ -848,7 +917,6 @@ pub const Model = struct {
             s.peer = .{};
             try s.streams(&p.draft_join, joined, d.block.mix.gamma, 0, s.own);
             try s.mixStreams(&d.block.mix, hyper.LOW, s.own);
-            if (s.split) try s.gather();
         }
 
         /// Fills the draft block's attention caches for the tokens of a trunk batch.
@@ -858,9 +926,7 @@ pub const Model = struct {
             const a = &d.block.mixer.attention;
             const eps = s.m.spec.rms_eps;
             try s.draftInput(d, true);
-            try s.product(2048, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = 512, .row0 = sa.PROJ - 512, .y_off = sa.PROJ - 512, .y_stride = sa.PROJ }, 1);
-            try s.product(2048, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
-            try s.sync("draft");
+            try s.begin(.{ .draft_keys = a }, "draft");
             try s.c.dispatch(&p.draft_keys, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 1, s.n, 1 });
             try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.PoolPush{ .n_tok = s.n, .eps = eps }), .{ s.n / 4 + 1, 1, 1 });
             try s.sync("draft");
@@ -905,20 +971,16 @@ pub const Model = struct {
                 try s.streams(&r.pipes.norm, w.out, b.mix.gamma, 0, s.own);
             } else try s.streams(combine_norm, w.out, b.mix.gamma, 0, s.own);
             try s.mixStreams(&b.mix, hyper.LOW, s.own);
-            if (s.split) try s.gather();
             switch (b.mixer) {
                 .recurrent => |*d| try s.recurrent(d),
                 .attention => |*a| try s.attention(a),
             }
-            try s.reduce();
             if (self.trace_ops == s.op) return s.stop();
             // Without predictions, the last expert layer has no effect on any state.
             if (i + 1 == r.blocks.len and shape.logits == .none and r.draft == null) break;
             try s.streams(combine_norm, w.out, b.ffn.gamma, 0, s.own);
             try s.mixStreams(&b.ffn, hyper.LOW, s.own);
-            if (s.split) try s.gather();
             try s.experts(b);
-            try s.reduce();
             if (self.trace_ops == s.op) return s.stop();
         }
         const rows: u32 = switch (shape.logits) {
@@ -977,11 +1039,9 @@ pub const Model = struct {
         c.barrier();
         try s.draftInput(d, false);
         try s.attention(&d.block.mixer.attention);
-        try s.reduce();
         try s.streams(&r.pipes.combine_norm, w.out, d.block.ffn.gamma, 0, 1);
         try s.mixStreams(&d.block.ffn, hyper.LOW, 1);
         try s.experts(&d.block);
-        try s.reduce();
         try s.streams(&r.pipes.combine_norm, w.out, d.head.gamma, 0, 1);
         c.barrier();
         c.copy(w.res.sub(0, STREAMS * 4), w.hidden.sub(DRAFT_ROW * STREAMS * 4, STREAMS * 4));
