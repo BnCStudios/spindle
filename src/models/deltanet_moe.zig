@@ -71,10 +71,10 @@ pub const Options = struct {
     profile: bool = false,
     loaders: usize = 6,
     /// Most tokens guessed at once by the draft block and from repeated text (0 disables either).
-    draft: u32 = 5,
+    draft: u32 = MAX_TRACK - 1,
     lookup: u32 = MAX_TRACK - 1,
     /// The draft block goes on guessing while its guesses are at least this likely to be right.
-    draft_confidence: f32 = 0.4,
+    draft_confidence: f32 = 0.45,
     /// Evaluate prompts with cooperative matrices, which round inputs and weights to FP16.
     matrices: bool = true,
 };
@@ -1202,13 +1202,18 @@ pub const Model = struct {
             self.stats.lookup.guessed += found;
             return found;
         }
+        // An unlikely guess is still worth its place in the batch if it is already there, but not another draft step.
+        // Batches of more than `BATCH_K` tokens need a second set of workgroups, which has to pay off too.
+        const KEEP = 0.2;
+        const WIDE = 0.8;
+        const WIDE_KEEP = 0.5;
         var n: usize = 0;
         var sure: f32 = 1;
         const most = @min(room, self.opts.draft);
-        while (n < most and sure >= self.opts.draft_confidence) : (n += 1) {
+        while (n < most and sure >= if (n + 1 < BATCH_K) self.opts.draft_confidence else @max(WIDE, self.opts.draft_confidence)) : (n += 1) {
             const pick = try self.draftStep(if (n == 0) id else out[n - 1], self.position() + n, if (n == 0) self.ahead.row else DRAFT_ROW);
             sure *= pick.p;
-            if (sure < self.opts.draft_confidence) break;
+            if (sure < if (n + 1 == BATCH_K) @as(f32, WIDE_KEEP) else KEEP) break;
             out[n] = pick.id;
         }
         if (n > 0) self.stats.last = .draft;
@@ -1438,7 +1443,7 @@ pub const Model = struct {
 /// Continues `seen ++ id` the way its longest repeated suffix went on before, for at most the length of that suffix.
 /// Returns the number of tokens guessed.
 fn lookup(seen: []const u32, id: u32, out: []u32) usize {
-    const LEAST = 5; // below, the draft block guesses better
+    const LEAST = 8; // below, the draft block guesses better
     const MOST = 32;
     if (out.len == 0 or seen.len < LEAST) return 0;
     var best: usize = LEAST - 1;
@@ -1464,16 +1469,17 @@ fn lookup(seen: []const u32, id: u32, out: []u32) usize {
 test "repeated text is continued" {
     const t = std.testing;
     var out: [4]u32 = undefined;
-    try t.expectEqual(4, lookup(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4 }, 5, &out));
-    try t.expectEqualSlices(u32, &.{ 6, 7, 8, 9 }, &out);
+    const run = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    try t.expectEqual(4, lookup(&(run ++ .{ 9, 10, 11, 12, 13 } ++ run[0..7].*), 8, &out));
+    try t.expectEqualSlices(u32, &.{ 9, 10, 11, 12 }, &out);
     // The match reaches the end of the text.
-    try t.expectEqual(1, lookup(&.{ 1, 1, 1, 1, 1, 1, 1 }, 1, &out));
+    try t.expectEqual(1, lookup(&@as([10]u32, @splat(1)), 1, &out));
     // Too short a match, and no match.
-    try t.expectEqual(0, lookup(&.{ 9, 2, 3, 4, 5, 6, 1, 2, 3, 4 }, 5, &out));
-    try t.expectEqual(0, lookup(&.{ 1, 2, 3, 4, 5 }, 8, &out));
+    try t.expectEqual(0, lookup(&(.{0} ++ run[1..8].* ++ .{9} ++ run[0..7].*), 8, &out));
+    try t.expectEqual(0, lookup(&run, 9, &out));
     // The longer match wins over the later one.
-    try t.expectEqual(1, lookup(&.{ 6, 1, 2, 3, 4, 5, 7, 0, 1, 2, 3, 4, 5, 8, 6, 1, 2, 3, 4 }, 5, out[0..1]));
-    try t.expectEqual(7, out[0]);
+    try t.expectEqual(1, lookup(&(.{20} ++ run ++ .{ 21, 0 } ++ run ++ .{ 22, 20 } ++ run[0..7].*), 8, out[0..1]));
+    try t.expectEqual(21, out[0]);
 }
 
 // --- weights ---------------------------------------------------------------------------------------------------------
