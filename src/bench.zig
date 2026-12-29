@@ -58,6 +58,8 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             opts.draft = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--lookup")) {
             opts.lookup = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--sync")) {
+            opts.sync = std.meta.stringToEnum(@TypeOf(opts.sync), v) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, a, "--matrices")) {
             opts.matrices = try std.fmt.parseInt(u1, v, 10) != 0;
         } else if (std.mem.eql(u8, a, "--draft-confidence")) {

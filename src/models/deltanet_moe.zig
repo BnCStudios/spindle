@@ -77,6 +77,9 @@ pub const Options = struct {
     draft_confidence: f32 = 0.45,
     /// Evaluate prompts with cooperative matrices, which round inputs and weights to FP16.
     matrices: bool = true,
+    /// How the GPUs wait for each other. Events are much faster where the driver supports setting them late, but Vulkan does
+    /// not allow it.
+    sync: tp.Sync = .semaphore,
 };
 
 const Matrix = struct { data: Span = .{}, head: Span = .{}, ty: Type = .f32 };
@@ -353,7 +356,10 @@ pub const Model = struct {
         try loader.run(opts.loaders);
         for (&self.recordings) |*r| {
             r.* = .{ .cmd = undefined };
-            for (&r.cmd, &self.gpus) |*c, *g| c.* = try tp.Cmd.init(g, .{ .max_sets = 4096, .profile = opts.profile });
+            for (&r.cmd, &self.gpus) |*c, *g| {
+                c.* = try tp.Cmd.init(g, .{ .max_sets = 4096, .profile = opts.profile });
+                c.how = opts.sync;
+            }
         }
         try self.reset();
         if (log) |w| {
@@ -672,7 +678,7 @@ pub const Model = struct {
             const last = [2]u32{ if (s.g == 0) s.own - 1 else s.at - 1, s.n - 1 };
             try ar.put(s.c, s.g, s.op, row(s, last[s.g]), STREAMS, .full);
             ar.publish(s.c, s.g, s.op);
-            ar.receive(s.c, s.g, s.op);
+            try ar.receive(s.c, s.g, s.op);
             try ar.get(s.c, s.g, s.op, row(s, last[1 - s.g]), STREAMS, .full);
             s.op += 1;
             try s.sync("reduce");
@@ -776,7 +782,7 @@ pub const Model = struct {
                 try ar.put(s.c, s.g, s.op, s.part(s.w.x, EMBD), s.own * EMBD, .half);
                 ar.publish(s.c, s.g, s.op);
                 try s.inputs(in, s.at, s.own);
-                ar.receive(s.c, s.g, s.op);
+                try ar.receive(s.c, s.g, s.op);
                 try ar.get(s.c, s.g, s.op, range(s.w.x, EMBD, at, n), n * EMBD, .half);
                 s.op += 1;
                 try s.sync("gather");
@@ -809,7 +815,7 @@ pub const Model = struct {
                 ar.publish(s.c, s.g, s.op);
                 try s.output(o, s.at, s.own);
                 s.c.sync();
-                ar.receive(s.c, s.g, s.op);
+                try ar.receive(s.c, s.g, s.op);
                 s.peer = ar.theirs(s.g, s.op, s.own * EMBD, .half);
             } else {
                 try s.output(o, 0, s.n);
@@ -1149,13 +1155,7 @@ pub const Model = struct {
             self.ahead = .{};
             self.dirty = true;
         }
-        try self.ar.arm(rec.ops);
-        try rec.cmd[0].submit();
-        try rec.cmd[1].submit();
-        self.ar.relay(self.io, rec.ops) catch |e| {
-            for (&rec.cmd) |*c| try c.wait();
-            return e;
-        };
+        try self.ar.run(self.io, .{ &rec.cmd[0], &rec.cmd[1] }, rec.ops);
     }
 
     /// Appends tokens to the sequence. Afterwards `logits()` holds the prediction after the last one, if requested.

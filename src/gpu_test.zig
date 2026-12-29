@@ -48,12 +48,16 @@ pub fn allReduce(gpa: Allocator, io: std.Io, out: *std.Io.Writer, ids: [2]usize)
     defer gpus[0].deinit();
     gpus[1] = try tp.Gpu.init(gpa, ids[1]);
     defer gpus[1].deinit();
-    for ([_]u32{ 2048, 16384, 131072 }) |n| {
-        for ([_]u32{ 1, 80 }) |chain| {
-            const r = try tp.benchAllReduce(gpa, io, &gpus, n, chain, if (chain == 1) 200 else 20);
-            try out.print("all-reduce {d} floats, {d} per submit: {d:.1} us each, max_err={d:.6}\n", .{ n, chain, r.us, r.max_err });
-            try out.flush();
-            if (r.max_err > 1e-4) return error.Mismatch;
+    for ([_]tp.Sync{ .semaphore, .event }) |how| {
+        try tp.checkRecovery(gpa, io, &gpus, how);
+        try out.print("{t}: recovers from a refused submission and a missing reduction\n", .{how});
+        for ([_]u32{ 2048, 16384, 131072 }) |n| {
+            for ([_]u32{ 1, 80 }) |chain| {
+                const r = try tp.benchAllReduce(gpa, io, &gpus, n, chain, if (chain == 1) 200 else 20, how);
+                try out.print("{t}: all-reduce {d} floats, {d} per submit: {d:.1} us each, max_err={d:.6}\n", .{ how, n, chain, r.us, r.max_err });
+                try out.flush();
+                if (r.max_err > 1e-4) return error.Mismatch;
+            }
         }
     }
 }

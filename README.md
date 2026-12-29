@@ -88,6 +88,7 @@ Get-ChildItem shaders -Filter *.spv | ForEach-Object {
 - Requests run one at a time in arrival order. Shared prompt prefixes are reused from the last four conversations (`--sequences`), or fewer if RAM plus pagefile run short. The load message reports the number.
 - Decoding is speculative: a next-token draft block in the model file and repeated text supply guesses, which are checked several at a time. The output is the same as without. `--draft 0` and `--lookup 0` turn either off. `bench --file prompt.txt` compares speed and output with token-by-token decoding.
 - Prompts are evaluated in batches of up to 1024 tokens. Batches of 96 or more use `VK_KHR_cooperative_matrix` where both GPUs have it. Its FP16 rounding can turn near ties in the text that follows; `--matrices 0` uses FP32 products instead, and `bench --file prompt.txt --parity` measures the difference from token-by-token evaluation.
+- The GPUs wait for each other with timeline semaphores (`--sync semaphore`). `--sync event` uses events that the CPU sets while command buffers already wait for them. That decodes about 1.7 times as fast on RDNA3 under Windows, but Vulkan forbids it (`VUID-vkSetEvent-event-09543`), so a driver update may break it. Check it first with `tp-test`.
 - `response_format` other than text, forced `tool_choice` and `n > 1` return status 400.
 - Windows counts GPU memory against the commit limit. Loading fails with `OutOfDeviceMemory` if RAM plus pagefile cannot cover the GPU memory of both cards.
 

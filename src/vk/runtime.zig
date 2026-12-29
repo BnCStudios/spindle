@@ -543,7 +543,8 @@ pub const Context = struct {
 
     pub const Options = struct {
         device_index: ?usize = null,
-        /// Enables `VK_EXT_external_memory_host` so one host allocation can be shared by several devices.
+        /// Enables what several devices need to work together: `VK_EXT_external_memory_host`, so that they can share a host
+        /// allocation, and timeline semaphores.
         import_host_memory: bool = false,
         /// Enables 16-bit floats, cooperative matrices and `vkCmdSetEvent2` if the device has the matrices of `sl` (see
         /// `Context.matrices`).
@@ -650,14 +651,16 @@ pub const Context = struct {
             exts[n_ext + 1] = "VK_KHR_synchronization2";
             n_ext += 2;
         }
-        // `VkPhysicalDevice{16BitStorage, ShaderFloat16Int8, VulkanMemoryModel, CooperativeMatrix, Synchronization2}Features`.
-        const sync2 = FeatureBits(1){ .sType = 1000314007, .bits = .{1} };
+        // `VkPhysicalDevice{16BitStorage, ShaderFloat16Int8, VulkanMemoryModel, CooperativeMatrix, Synchronization2,
+        // TimelineSemaphore}Features`. Vulkan 1.2 requires the last one.
+        const timeline = FeatureBits(1){ .sType = 1000207000, .bits = .{1} };
+        const sync2 = FeatureBits(1){ .sType = 1000314007, .pNext = &timeline, .bits = .{1} };
         const matrix = FeatureBits(2){ .sType = 1000506000, .pNext = &sync2, .bits = .{ 1, 0 } };
         const model = FeatureBits(3){ .sType = 1000211000, .pNext = &matrix, .bits = .{ 1, 0, 0 } };
         const float16 = FeatureBits(2){ .sType = 1000082000, .pNext = &model, .bits = .{ 1, 0 } };
         const storage16 = FeatureBits(4){ .sType = 1000083000, .pNext = &float16, .bits = .{ 1, 0, 0, 0 } };
         const dci = VkDeviceCreateInfo{
-            .pNext = if (matrices) &storage16 else null,
+            .pNext = if (matrices) &storage16 else if (opts.import_host_memory) &timeline else null,
             .pQueueCreateInfos = &qci,
             .enabledExtensionCount = n_ext,
             .ppEnabledExtensionNames = if (n_ext > 0) @ptrCast(&exts) else null,
