@@ -515,7 +515,7 @@ const Generation = struct {
             try m.save();
         };
         // The same prompt sent again needs a checkpoint before its end. Evaluation splits here anyway.
-        const whole = (job.ids.len - m.position() - 1) / engine.MAX_BATCH * engine.MAX_BATCH;
+        const whole = (job.ids.len - m.position() - 1) / engine.HALF_BATCH * engine.HALF_BATCH;
         if (whole > 0) {
             try m.eval(job.ids[m.position()..][0..whole], false);
             try m.save();

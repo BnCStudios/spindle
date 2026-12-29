@@ -40,7 +40,9 @@ const Span = tp.Span;
 const Io = std.Io;
 const bytesOf = std.mem.asBytes;
 
-pub const MAX_BATCH = 512;
+pub const MAX_BATCH = 1024;
+/// Prompts are split at multiples of this to save states, so batches of this size are common too.
+pub const HALF_BATCH = MAX_BATCH / 2;
 const EMBD = 2048;
 const STREAMS = 4 * EMBD;
 const LOW = 256;
@@ -133,7 +135,8 @@ const Fixed = struct {
     plan_tiled: tp.Pipeline,
 };
 
-/// Per-batch scratch, sized for `MAX_BATCH` tokens.
+/// Per-batch scratch, sized for `MAX_BATCH` tokens. Buffers of different stages overlap: those of a mixer (`proj`, `conv`,
+/// `heads`, `scores`), the normalised streams (`xn`), those of the experts (`expert`), of the n-gram injection (`key`, `npart`) and of the draft input (`draft_*`).
 const Work = struct {
     prm: Span,
     emb: Span,
@@ -228,8 +231,8 @@ pub const Model = struct {
     embeddings: []u8,
     table_map: Io.File.MemoryMap,
     table: []const u8,
-    /// Decode, full prefill batch, the most recent other shape, draft block, then tracked batches of 2 and more.
-    recordings: [4 + MAX_TRACK - 1]Recording,
+    /// Decode, full prefill batch, the most recent other shape, draft block, tracked batches of 2 and more, half batch.
+    recordings: [4 + MAX_TRACK]Recording,
     host_picks: tp.HostMem,
     /// Tokens of the last tracked batch and the row of the last one that belongs to the sequence.
     ahead: struct { toks: [MAX_TRACK]u32 = undefined, n: usize = 0, row: usize = 0 } = .{},
@@ -406,42 +409,49 @@ pub const Model = struct {
                 return s.gpu.alloc(MAX_BATCH * floats * 4);
             }
         }{ .gpu = gpu };
+        const front = HK * (768 + 512);
+        const shared = try scratch.per(@max(moe.USED * EMBD, front + EMBD + cap / sa.BLOCK));
+        const part = struct {
+            fn f(s: Span, from: u64, floats: u64) Span {
+                return s.sub(MAX_BATCH * from * 4, MAX_BATCH * floats * 4);
+            }
+        }.f;
         r.work = .{
             .prm = try gpu.alloc(16),
             .emb = try scratch.per(EMBD),
             .ngram = try scratch.per(EMBD),
             .res = try scratch.per(STREAMS),
-            .xn = try scratch.per(STREAMS),
+            .xn = part(shared, 0, STREAMS),
             .part = try scratch.per(4 * hyper.LOW),
             .low = try scratch.per(LOW),
             .x = try scratch.per(EMBD),
             .out = try scratch.per(EMBD),
-            .proj = try scratch.per(HK * 768),
+            .proj = part(shared, 0, HK * 768),
             .rates = try scratch.per(HK * 4),
-            .conv = try scratch.per(HK * 512),
-            .heads = try scratch.per(EMBD),
+            .conv = part(shared, HK * 768, HK * 512),
+            .heads = part(shared, front, EMBD),
             .query = try scratch.per(EMBD),
             .index = try scratch.per(sa.INDEX),
             .index_query = try scratch.per(512),
             .selected = try scratch.per(TOPK),
-            .scores = try scratch.per(cap / sa.BLOCK),
+            .scores = part(shared, front + EMBD, cap / sa.BLOCK),
             .logit = try scratch.per(moe.LOGITS),
             .weight = try scratch.per(moe.USED),
             .list = try scratch.per(moe.EXPERTS),
             .count = try gpu.alloc(moe.EXPERTS * 4),
             .groups = try gpu.alloc((moe.PLAN_HEAD + MAX_BATCH * moe.USED + moe.EXPERTS) * 4),
             .expert_hidden = try scratch.per(moe.USED * HID),
-            .expert = try scratch.per(moe.USED * EMBD),
+            .expert = part(shared, 0, moe.USED * EMBD),
             .shared_hidden = try scratch.per(HID),
             .shared = try scratch.per(EMBD),
-            .key = try scratch.per(STREAMS),
+            .key = part(shared, 0, STREAMS),
             .value = try scratch.per(EMBD),
             .ngate = try scratch.per(4),
-            .npart = try scratch.per(STREAMS),
+            .npart = part(shared, STREAMS, STREAMS),
             .vocab = try gpu.alloc(MAX_TRACK * self.n_vocab / 2 * 4),
             .hidden = try gpu.alloc((DRAFT_ROW + 1) * STREAMS * 4),
-            .draft_embed = try scratch.per(if (r.draft != null) 2 * EMBD else 1),
-            .draft_hidden = try scratch.per(if (r.draft != null) STREAMS else 1),
+            .draft_embed = part(shared, STREAMS, 2 * EMBD),
+            .draft_hidden = part(shared, 0, STREAMS),
         };
         try gpu.clear(r.work.count);
 
@@ -698,7 +708,7 @@ pub const Model = struct {
             try s.c.dispatch(&p.select, &.{ w.prm, w.scores, w.selected }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ s.n, 1, 1 });
             try s.c.dispatch(&p.index_tail, &.{ w.index, w.prm, a.tail }, bytesOf(&sa.TokPush{ .n_tok = s.n }), .{ 1, 1, 1 });
             try s.sync("attn select");
-            const many = s.n > MAX_TRACK;
+            const many = s.n >= ATTEND_BATCH;
             try s.c.dispatch(if (many) &p.attend_batch else &p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, if (many) .{ s.n, 1, 1 } else .{ HK, s.n, 1 });
             try s.sync("attn");
             try s.product(2048, a.out, w.heads, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
@@ -710,6 +720,7 @@ pub const Model = struct {
             // Few tokens rarely share experts, so grouping them would not pay.
             const single = s.n <= MAX_TRACK;
             const kx: u32 = if (single) 1 else BATCH_K_EXPERT;
+            const tiled = s.tiled and s.n >= TILED_EXPERTS;
             try s.product(2048, b.router, w.x, w.logit, .{ .n_tok = s.n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
             const push_sh = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID };
             if (s.tiled) {
@@ -725,10 +736,10 @@ pub const Model = struct {
             try s.sync("topk");
             const oi = mm.Options{ .ty = b.experts_in.ty, .mode = .expert_in, .k = kx, .group = if (single) .single else .lists };
             const oo = mm.Options{ .ty = b.experts_out.ty, .mode = .expert_out, .cols = 256, .k = kx, .rows_per_wg = 64, .group = oi.group };
-            const pin = try s.pipeline(if (s.tiled) .{ .tiled = .{ .ty = oi.ty, .mode = oi.mode, .group = .lists } } else .{ .packed_ = oi });
-            const pout = try s.pipeline(if (s.tiled) .{ .tiled = .{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists } } else .{ .packed_ = oo });
-            const gi = if (s.tiled) tm.groups(.expert_in, HID, 1, 1)[0] else mm.groups(oi, HID, 1, 1)[0];
-            const go = if (s.tiled) tm.groups(.expert_out, EMBD, 1, 1)[0] else mm.groups(oo, EMBD, 1, 1)[0];
+            const pin = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oi.ty, .mode = oi.mode, .group = .lists } } else .{ .packed_ = oi });
+            const pout = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists } } else .{ .packed_ = oo });
+            const gi = if (tiled) tm.groups(.expert_in, HID, 1, 1)[0] else mm.groups(oi, HID, 1, 1)[0];
+            const go = if (tiled) tm.groups(.expert_out, EMBD, 1, 1)[0] else mm.groups(oo, EMBD, 1, 1)[0];
             const bi = [_]Span{ b.experts_in.data, b.experts_in.head, w.x, w.expert_hidden, w.groups, w.list };
             const bo = [_]Span{ b.experts_out.data, b.experts_out.head, w.expert_hidden, w.expert, w.groups, w.list };
             const push_in = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID, .aux = s.n };
@@ -738,7 +749,7 @@ pub const Model = struct {
                 try s.sync("experts in");
                 try s.c.dispatch(pout, &bo, bytesOf(&push_out), .{ go, moe.USED * s.n, 1 });
             } else {
-                try s.c.dispatch(if (s.tiled) &p.plan_tiled else &p.plan, &.{ w.count, w.groups }, bytesOf(&moe.PlanPush{ .in_groups = gi, .out_groups = go }), .{ 1, 1, 1 });
+                try s.c.dispatch(if (tiled) &p.plan_tiled else &p.plan, &.{ w.count, w.groups }, bytesOf(&moe.PlanPush{ .in_groups = gi, .out_groups = go }), .{ 1, 1, 1 });
                 s.c.barrier();
                 try s.c.mark("topk");
                 try s.c.dispatchIndirect(pin, &bi, bytesOf(&push_in), w.groups);
@@ -803,13 +814,19 @@ pub const Model = struct {
     /// Tokens per workgroup in products. Batches of all sizes use the same kernels, whose rounding is then the same too:
     /// a tracked batch gives bit for bit the predictions of single tokens.
     const BATCH_K = 4;
+    /// Smallest batches for which decoding whole weight tiles pays off, in general and for the experts, each of which
+    /// sees only a few of the tokens.
+    const TILED = 96;
+    const TILED_EXPERTS = 448;
+    /// Smallest batches with enough tokens to keep a GPU busy with one attention workgroup each.
+    const ATTEND_BATCH = 64;
     const BATCH_K_EXPERT = 4;
 
     fn record(self: *Model, g: usize, c: *tp.Cmd, shape: Shape) !u32 {
         const r = &self.ranks[g];
         const w = &r.work;
         const n = shape.n;
-        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .track = shape.tracked(), .tiled = n > MAX_TRACK and self.tiles };
+        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .track = shape.tracked(), .tiled = n >= TILED and self.tiles };
         try c.begin();
         if (shape.kind == .draft) return self.recordDraft(&s);
         c.copy(r.input.sub(0, 16), w.prm);
@@ -959,7 +976,7 @@ pub const Model = struct {
 
     fn step(self: *Model, toks: []const u32, want: @FieldType(Shape, "logits")) !void {
         const shape = Shape{ .n = @intCast(toks.len), .logits = if (toks.len == 1 and want == .last) .each else want };
-        const rec = &self.recordings[if (shape.tracked()) 2 + toks.len else if (shape.logits == .each) 0 else if (toks.len == MAX_BATCH and want == .none) 1 else 2];
+        const rec = &self.recordings[if (shape.tracked()) 2 + toks.len else if (shape.logits == .each) 0 else if (want != .none) 2 else if (toks.len == MAX_BATCH) 1 else if (toks.len == HALF_BATCH) self.recordings.len - 1 else 2];
         try self.prepareRecording(rec, shape);
         try self.fillInput(toks);
         try self.submit(rec);
@@ -1187,7 +1204,7 @@ pub const Model = struct {
             try w.print("op {d:>2}:", .{op});
             for (0..2) |g| {
                 var at: usize = 0;
-                for (probes, sizes) |name, n| {
+                for (probes, sizes, 0..) |name, n, i| {
                     var diff: f64 = 0;
                     var norm: f64 = 0;
                     for (seen[0][g][at..][0..n], seen[1][g][at..][0..n]) |a, b| {
@@ -1195,6 +1212,9 @@ pub const Model = struct {
                         norm += @as(f64, b) * b;
                     }
                     at += n;
+                    // Buffers of the other stage may be overwritten: mixers end with odd operations, experts with even ones.
+                    const mixer = i >= 1 and i <= 4;
+                    if ((mixer and op % 2 == 0) or (i > 5 and op % 2 == 1)) continue;
                     try w.print(" {s} {e:.1}", .{ name, @sqrt(diff / @max(norm, 1e-30)) });
                 }
                 try w.writeAll(if (g == 0) " |" else "\n");
@@ -1209,6 +1229,9 @@ pub const Model = struct {
         for (&toks, 0..) |*t, i| t.* = @intCast(i * 97 % self.n_vocab);
         try self.eval(&toks, true);
         try self.step(&toks, .none);
+        try self.step(toks[0..HALF_BATCH], .none);
+        // One batch for each choice of kernels.
+        for ([_]usize{ TILED, MAX_TRACK + 1 }) |n| try self.step(toks[0..n], .last);
         for (0..4) |_| {
             if (self.opts.draft > 0) _ = try self.draftStep(toks[0], self.position(), 0);
             for (1..@max(self.opts.draft, self.opts.lookup) + 2) |n| try self.step(toks[0..n], .each);
