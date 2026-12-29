@@ -172,8 +172,12 @@ fn compare(gpa: std.mem.Allocator, io: Io, m: *engine.Model, ids: []const u32, n
     }
     const per_s = @as(f64, @floatFromInt(n_gen)) * 1000;
     const s = m.stats;
-    try out.print(", decode {d:.1} -> {d:.1} tok/s, {d:.2} tokens per batch, draft {d}/{d}, lookup {d}/{d}, logit drift {d:.5}, ", .{
-        per_s / ms[0], per_s / ms[1], @as(f64, @floatFromInt(n_gen)) / @as(f64, @floatFromInt(@max(1, s.batches))), s.draft.right, s.draft.guessed, s.lookup.right, s.lookup.guessed, drift,
+    // Of the reference tokens and their logits, to compare builds.
+    var hash: std.hash.Crc32 = .init();
+    hash.update(std.mem.sliceAsBytes(want));
+    hash.update(std.mem.sliceAsBytes(tops));
+    try out.print(", decode {d:.1} -> {d:.1} tok/s, {d:.2} tokens per batch, draft {d}/{d}, lookup {d}/{d}, logit drift {d:.5}, hash {x:0>8}, ", .{
+        per_s / ms[0], per_s / ms[1], @as(f64, @floatFromInt(n_gen)) / @as(f64, @floatFromInt(@max(1, s.batches))), s.draft.right, s.draft.guessed, s.lookup.right, s.lookup.guessed, drift, hash.final(),
     });
     if (same == n_gen) try out.writeAll("identical\n") else try out.print("first difference at {d} (logit margin {d:.4})\n", .{ same, margin });
     try out.flush();
