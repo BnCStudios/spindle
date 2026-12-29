@@ -93,7 +93,10 @@ pub const Gpu = struct {
     imports: std.ArrayList(struct { buf: rt.VkBuffer, mem: rt.VkDeviceMemory }) = .empty,
     pipes: std.ArrayList(rt.Pipeline) = .empty,
     vram_used: u64 = 0,
-    stage: ?struct { host: HostMem, span: Span, cmd: Cmd } = null,
+    /// Runs blocking copies.
+    mover: ?Cmd = null,
+    /// Host memory for `upload` and `download`.
+    stage: ?struct { host: HostMem, span: Span } = null,
     vkGetMemoryHostPointerProperties: *const fn (rt.VkDevice, u32, *const anyopaque, *HostPointerProps) callconv(.c) i32,
     vkCmdDispatchIndirect: *const fn (rt.VkCommandBuffer, rt.VkBuffer, u64) callconv(.c) void,
     vkCmdFillBuffer: *const fn (rt.VkCommandBuffer, rt.VkBuffer, u64, u64, u32) callconv(.c) void,
@@ -146,11 +149,8 @@ pub const Gpu = struct {
     /// Frees every span, import and pipeline. All `Cmd`s must be gone.
     pub fn deinit(self: *Gpu) void {
         _ = self.ctx.vkQueueWaitIdle(self.ctx.queue);
-        if (self.stage) |*s| {
-            s.cmd.deinit();
-            self.release(s.span);
-            s.host.free();
-        }
+        if (self.mover) |*c| c.deinit();
+        self.freeStage();
         for (self.pipes.items) |*p| p.deinit(&self.ctx);
         self.pipes.deinit(self.gpa);
         for (self.blocks.items) |b| {
@@ -238,9 +238,26 @@ pub const Gpu = struct {
             errdefer host.free();
             const span = try self.import(host);
             errdefer self.release(span);
-            self.stage = .{ .host = host, .span = span, .cmd = try Cmd.init(self, .{ .max_sets = 1 }) };
+            self.stage = .{ .host = host, .span = span };
         }
         return &self.stage.?;
+    }
+
+    /// Gives the memory of `upload` and `download` back until one of them needs it again.
+    pub fn freeStage(self: *Gpu) void {
+        if (self.stage) |*s| {
+            self.release(s.span);
+            s.host.free();
+        }
+        self.stage = null;
+    }
+
+    /// Starts recording blocking copies.
+    fn move(self: *Gpu) !*Cmd {
+        if (self.mover == null) self.mover = try Cmd.init(self, .{ .max_sets = 1 });
+        const c = &self.mover.?;
+        try c.begin();
+        return c;
     }
 
     /// Blocking copy into device memory. `bytes.len` must be a multiple of 4.
@@ -250,11 +267,11 @@ pub const Gpu = struct {
         while (off < bytes.len) {
             const n = @min(bytes.len - off, STAGE_BYTES);
             @memcpy(s.host.bytes[0..n], bytes[off..][0..n]);
-            try s.cmd.begin();
-            s.cmd.copy(s.span.sub(0, n), dst.sub(off, n));
-            s.cmd.barrier();
-            try s.cmd.end();
-            try s.cmd.run();
+            const c = try self.move();
+            c.copy(s.span.sub(0, n), dst.sub(off, n));
+            c.barrier();
+            try c.end();
+            try c.run();
             off += n;
         }
     }
@@ -264,12 +281,12 @@ pub const Gpu = struct {
         var off: usize = 0;
         while (off < bytes.len) {
             const n = @min(bytes.len - off, STAGE_BYTES);
-            try s.cmd.begin();
-            s.cmd.barrier();
-            s.cmd.copy(src.sub(off, n), s.span.sub(0, n));
-            s.cmd.barrier();
-            try s.cmd.end();
-            try s.cmd.run();
+            const c = try self.move();
+            c.barrier();
+            c.copy(src.sub(off, n), s.span.sub(0, n));
+            c.barrier();
+            try c.end();
+            try c.run();
             @memcpy(bytes[off..][0..n], s.host.bytes[0..n]);
             off += n;
         }
@@ -277,23 +294,21 @@ pub const Gpu = struct {
 
     /// Blocking device-side copies `{ source, destination }`.
     pub fn copyNow(self: *Gpu, pairs: []const [2]Span) !void {
-        const s = try self.staging();
-        try s.cmd.begin();
-        s.cmd.barrier();
-        for (pairs) |p| s.cmd.copy(p[0], p[1]);
-        s.cmd.barrier();
-        try s.cmd.end();
-        try s.cmd.run();
+        const c = try self.move();
+        c.barrier();
+        for (pairs) |p| c.copy(p[0], p[1]);
+        c.barrier();
+        try c.end();
+        try c.run();
     }
 
     /// Zeroes a span on the device.
     pub fn clear(self: *Gpu, dst: Span) !void {
-        const s = try self.staging();
-        try s.cmd.begin();
-        self.vkCmdFillBuffer(s.cmd.buf, dst.buf, dst.off, dst.len, 0);
-        s.cmd.barrier();
-        try s.cmd.end();
-        try s.cmd.run();
+        const c = try self.move();
+        self.vkCmdFillBuffer(c.buf, dst.buf, dst.off, dst.len, 0);
+        c.barrier();
+        try c.end();
+        try c.run();
     }
 
     pub fn pipeline(self: *Gpu, name: []const u8, src: []const u8, defs: []const sl.Def) !rt.Pipeline {

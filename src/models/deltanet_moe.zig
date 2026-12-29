@@ -359,12 +359,14 @@ pub const Model = struct {
         try loader.resident(table_t, self.table.bytes);
         for (0..2) |g| try self.prepare(g);
         const wanted = @max(1, if (opts.checkpoints < 2) 1 else opts.sequences);
+        for (&self.gpus) |*g| g.freeStage();
         const spare = tp.commitAvailable();
         const n_seq: u32 = if (spare) |s| @intCast(@min(wanted, 1 + (s -| (COMMIT_RESERVE + self.sequenceBytes())) / self.sequenceBytes())) else wanted;
         for (0..2) |g| try self.prepareCaches(g, n_seq);
         self.cache = try .init(gpa, n_seq, opts.checkpoints);
         errdefer self.cache.deinit(gpa);
         try loader.run(opts.loaders);
+        for (&self.gpus) |*g| g.freeStage();
         for (&self.recordings) |*r| {
             r.* = .{ .cmd = undefined };
             for (&r.cmd, &self.gpus) |*c, *g| {
