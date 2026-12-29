@@ -259,6 +259,8 @@ pub const Model = struct {
     host_picks: tp.HostMem,
     /// Tokens of the last tracked batch and the row of the last one that belongs to the sequence.
     ahead: struct { toks: [MAX_TRACK]u32 = undefined, n: usize = 0, row: usize = 0 } = .{},
+    /// Text that the next tokens may resemble, for example an earlier answer to a similar prompt. The caller owns it.
+    prior: []const u32 = &.{},
     policy: guess_policy.Policy(MAX_TRACK) = .init(@splat(1), 1),
     /// Where the guesses of the last batch came from: the draft block's stated probabilities, and its steps.
     guesses: struct { from: enum { none, draft, lookup } = .none, stated: [MAX_TRACK - 1]f32 = undefined, steps: usize = 0 } = .{},
@@ -1238,7 +1240,7 @@ pub const Model = struct {
         const room = @min(out.len, self.opts.context - self.position() - 1);
         const g = &self.guesses;
         g.* = .{};
-        const found = self.policy.repeat(lookup(self.cache.tokens().items, id, out[0..@min(room, self.opts.lookup)]));
+        const found = self.policy.repeat(lookup(self.cache.tokens().items, self.prior, id, out[0..@min(room, self.opts.lookup)]));
         if (found > 0) {
             g.from = .lookup;
             self.stats.lookup.guessed += found;
@@ -1507,30 +1509,42 @@ pub const Model = struct {
     }
 };
 
-/// Continues `seen ++ id` the way its longest repeated suffix went on before, for at most the length of that suffix. If that
-/// reaches the end of the text, the text repeats itself with some period and goes on doing so.
-/// Returns the number of tokens guessed.
-fn lookup(seen: []const u32, id: u32, out: []u32) usize {
-    const LEAST = 8; // below, the draft block guesses better
+/// Where the longest suffix of `seen ++ id`, of at least `least` tokens, last occurs before the end of `text`: its length
+/// and the position after it.
+fn findSuffix(text: []const u32, seen: []const u32, id: u32, least: usize) struct { len: usize = 0, end: usize = 0 } {
     const MOST = 32;
-    if (out.len == 0 or seen.len < LEAST) return 0;
-    var best: usize = LEAST - 1;
-    var from: usize = 0;
-    var i = seen.len; // `seen[i - 1]` is compared with `id`; later occurrences win ties
+    var best: usize = least - 1;
+    var end: usize = 0;
+    var i = text.len; // `text[i - 1]` is compared with `id`; later occurrences win ties
     while (i > 1) {
         i -= 1;
-        if (seen[i - 1] != id) continue;
+        if (text[i - 1] != id) continue;
         var n: usize = 1;
-        while (n < MOST and n < i and seen[i - 1 - n] == seen[seen.len - n]) n += 1;
+        while (n < MOST and n < i and n <= seen.len and text[i - 1 - n] == seen[seen.len - n]) n += 1;
         if (n > best) {
             best = n;
-            from = i;
+            end = i;
             if (n == MOST) break;
         }
     }
-    if (from == 0) return 0;
-    const n = @min(out.len, best);
-    for (out[0..n], from..) |*o, at| o.* = if (at < seen.len) seen[at] else if (at == seen.len) id else out[at - seen.len - 1];
+    return if (end == 0) .{} else .{ .len = best, .end = end };
+}
+
+/// Continues `seen ++ id` the way its longest repeated suffix went on before, there or in `prior`, for at most the length of
+/// that suffix. If that reaches the end of `seen`, the text repeats itself with some period and goes on doing so.
+/// Returns the number of tokens guessed.
+fn lookup(seen: []const u32, prior: []const u32, id: u32, out: []u32) usize {
+    if (out.len == 0) return 0;
+    // Below 8 tokens, the draft block guesses better, but `prior` is known to be similar.
+    const own = findSuffix(seen, seen, id, 8);
+    const other = findSuffix(prior, seen, id, 4);
+    if (other.len >= own.len) {
+        const n = @min(out.len, other.len, prior.len - other.end);
+        @memcpy(out[0..n], prior[other.end..][0..n]);
+        return n;
+    }
+    const n = @min(out.len, own.len);
+    for (out[0..n], own.end..) |*o, at| o.* = if (at < seen.len) seen[at] else if (at == seen.len) id else out[at - seen.len - 1];
     return n;
 }
 
@@ -1538,19 +1552,25 @@ test "repeated text is continued" {
     const t = std.testing;
     var out: [4]u32 = undefined;
     const run = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    try t.expectEqual(4, lookup(&(run ++ .{ 9, 10, 11, 12, 13 } ++ run[0..7].*), 8, &out));
+    try t.expectEqual(4, lookup(&(run ++ .{ 9, 10, 11, 12, 13 } ++ run[0..7].*), &.{}, 8, &out));
     try t.expectEqualSlices(u32, &.{ 9, 10, 11, 12 }, &out);
     // The match reaches the end of the text, which has a period of one or three tokens.
-    try t.expectEqual(4, lookup(&@as([10]u32, @splat(1)), 1, &out));
+    try t.expectEqual(4, lookup(&@as([10]u32, @splat(1)), &.{}, 1, &out));
     try t.expectEqualSlices(u32, &.{ 1, 1, 1, 1 }, &out);
-    try t.expectEqual(4, lookup(&.{ 5, 6, 7, 5, 6, 7, 5, 6, 7, 5 }, 6, &out));
+    try t.expectEqual(4, lookup(&.{ 5, 6, 7, 5, 6, 7, 5, 6, 7, 5 }, &.{}, 6, &out));
     try t.expectEqualSlices(u32, &.{ 7, 5, 6, 7 }, &out);
     // Too short a match, and no match.
-    try t.expectEqual(0, lookup(&(.{0} ++ run[1..8].* ++ .{9} ++ run[0..7].*), 8, &out));
-    try t.expectEqual(0, lookup(&run, 9, &out));
+    try t.expectEqual(0, lookup(&(.{0} ++ run[1..8].* ++ .{9} ++ run[0..7].*), &.{}, 8, &out));
+    try t.expectEqual(0, lookup(&run, &.{}, 9, &out));
     // The longer match wins over the later one.
-    try t.expectEqual(1, lookup(&(.{20} ++ run ++ .{ 21, 0 } ++ run ++ .{ 22, 20 } ++ run[0..7].*), 8, out[0..1]));
+    try t.expectEqual(1, lookup(&(.{20} ++ run ++ .{ 21, 0 } ++ run ++ .{ 22, 20 } ++ run[0..7].*), &.{}, 8, out[0..1]));
     try t.expectEqual(21, out[0]);
+    // Known similar text needs a shorter match, wins ties and is not continued past its end.
+    try t.expectEqual(4, lookup(&run, &.{ 0, 6, 7, 8, 9, 30, 31, 32, 33, 34 }, 9, &out));
+    try t.expectEqualSlices(u32, &.{ 30, 31, 32, 33 }, &out);
+    try t.expectEqual(1, lookup(&run, &.{ 0, 6, 7, 8, 9, 30 }, 9, &out));
+    try t.expectEqual(0, lookup(&run, &.{ 0, 7, 8, 9, 30 }, 9, &out));
+    try t.expectEqual(0, lookup(&.{9}, &.{ 9, 9, 9, 9, 9 }, 9, &out));
 }
 
 // --- weights ---------------------------------------------------------------------------------------------------------

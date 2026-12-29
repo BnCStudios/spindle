@@ -186,6 +186,8 @@ const Job = struct {
     chat: bool,
     ids: []const u32,
     marks: [2]usize = .{ 0, 0 },
+    /// Tokens of the text that the answer may resemble, after the end of the prompt.
+    prior: []const u32 = &.{},
     thinking: bool = false,
     reasoning_budget: usize,
     max_tokens: usize,
@@ -349,6 +351,14 @@ fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem:
     const r = try chat.render(arena, tok, s.controls, messages.array.items, tools, level, try template.boolean("preserve_thinking", true), problem);
     job.ids = r.ids;
     job.marks = r.marks;
+    if (f.get("prediction")) |p| {
+        if (p != .object) return f.fail("prediction must be an object");
+        const text = try chat.contentText(arena, p.object.get("content") orelse .null, problem);
+        var prior: std.ArrayList(u32) = .empty;
+        try prior.appendSlice(arena, r.ids[r.ids.len -| 8..]);
+        try tok.encodeInto(arena, std.mem.trim(u8, text, " \t\r\n"), &prior);
+        job.prior = prior.items;
+    }
     job.thinking = level != .off;
     return job;
 }
@@ -541,6 +551,8 @@ const Generation = struct {
 
         g.thinking = job.thinking;
         m.stats = .{};
+        m.prior = job.prior;
+        defer m.prior = &.{};
         var pick = sampler.Sampler.init(job.sampling, @truncate(@as(u96, @bitCast(Io.Timestamp.now(io, .real).nanoseconds))));
         var counts: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
         var reasoned: usize = 0;

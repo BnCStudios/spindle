@@ -138,7 +138,7 @@ fn fail(p: *Problem, text: []const u8) error{InvalidRequest} {
     return error.InvalidRequest;
 }
 
-fn contentText(arena: Allocator, v: Value, problem: *Problem) ![]const u8 {
+pub fn contentText(arena: Allocator, v: Value, problem: *Problem) ![]const u8 {
     switch (v) {
         .null => return "",
         .string => |s| return s,
