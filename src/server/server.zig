@@ -396,8 +396,7 @@ const Generation = struct {
     }
 
     fn event(g: *Generation, data: []const u8) !void {
-        try g.body.writer.print("data: {s}\n\n", .{data});
-        try g.body.flush();
+        try sendEvent(&g.body, data);
     }
 
     fn name(g: *Generation) ![]const u8 {
@@ -649,6 +648,27 @@ fn millis(a: Io.Timestamp, b: Io.Timestamp) f64 {
 
 fn rate(n: usize, ms: f64) f64 {
     return if (ms > 0) @as(f64, @floatFromInt(n)) * 1000 / ms else 0;
+}
+
+/// `BodyWriter.flush` only flushes the connection; the body's own buffer must be drained first or events arrive in bursts.
+fn sendEvent(body: *std.http.BodyWriter, data: []const u8) !void {
+    try body.writer.print("data: {s}\n\n", .{data});
+    try body.writer.flush();
+    try body.flush();
+}
+
+test "every stream event reaches the connection at once" {
+    var in: Io.Reader = .fixed("GET / HTTP/1.1\r\n\r\n");
+    var out_buf: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var http: std.http.Server = .init(&in, &out);
+    var req = try http.receiveHead();
+    var body_buf: [256]u8 = undefined;
+    var body = try req.respondStreaming(&body_buf, .{});
+    for ([_][]const u8{ "first", "second" }) |text| {
+        try sendEvent(&body, text);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), text) != null);
+    }
 }
 
 /// Length without an unfinished trailing character.
