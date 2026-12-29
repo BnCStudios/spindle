@@ -118,6 +118,7 @@ const Fixed = struct {
     topk_lists: tp.Pipeline,
     plan: tp.Pipeline,
     mix: tp.Pipeline,
+    mix_parts: tp.Pipeline,
     conv: tp.Pipeline,
     state: tp.Pipeline,
     gate: tp.Pipeline,
@@ -423,7 +424,7 @@ pub const Model = struct {
             .res = try scratch.per(STREAMS),
             .xn = part(shared, 0, STREAMS),
             .part = try scratch.per(4 * hyper.LOW),
-            .low = try scratch.per(LOW),
+            .low = try scratch.per(hyper.LOW),
             .x = try scratch.per(EMBD),
             .out = try scratch.per(EMBD),
             .proj = part(shared, 0, HK * 768),
@@ -519,6 +520,8 @@ pub const Model = struct {
         }.f;
         var grouped = s;
         grouped.k = BATCH_K_EXPERT;
+        var parts = s;
+        parts.parts = MIX_PARTS;
         var tiled = s;
         tiled.k = tm.TOKENS;
         r.pipes = .{
@@ -539,6 +542,7 @@ pub const Model = struct {
             .topk_lists = try one(gpu, "topk_lists", moe.topk, s, &.{"LISTS"}),
             .plan = try one(gpu, "plan", moe.plan, grouped, &.{}),
             .mix = try one(gpu, "mix", moe.mix, s, &.{}),
+            .mix_parts = try one(gpu, "mix_parts", moe.mix, parts, &.{}),
             .conv = try one(gpu, "conv", dn.conv, s, &.{}),
             .state = try one(gpu, "state", dn.state, s, &.{}),
             .gate = try one(gpu, "gate", dn.gate, s, &.{}),
@@ -602,7 +606,7 @@ pub const Model = struct {
                 const pipe = try s.pipeline(.{ .tiled = .{ .ty = w.ty, .cols = cols } });
                 return s.c.dispatch(pipe, &.{ w.data, w.head, x, y }, bytesOf(&p), tm.groups(.plain, p.rows, p.n_tok, z));
             }
-            const o = mm.Options{ .ty = w.ty, .cols = cols, .k = BATCH_K };
+            const o = mm.Options{ .ty = w.ty, .cols = cols, .k = BATCH_K, .rows_per_wg = if (cols == 256) 8 else 12 };
             try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ w.data, w.head, x, y }, bytesOf(&p), mm.groups(o, p.rows, p.n_tok, z));
         }
 
@@ -668,19 +672,28 @@ pub const Model = struct {
         /// Low-rank gates of `h` from the normalised streams, then the gated mean of the streams in `work.x`.
         fn mixStreams(s: *Recorder, h: *const Hyper, rows: u32, n: u32) !void {
             const xn = s.part(s.w.xn, STREAMS);
-            const low = s.part(s.w.part, 4 * hyper.LOW);
+            const low = s.part(s.w.low, hyper.LOW);
             const x = s.part(s.w.x, EMBD);
-            try s.product(2048, h.down, xn, low, .{ .n_tok = n, .rows = rows, .x_stride = STREAMS, .y_stride = 4 * hyper.LOW, .z_rows = rows, .z_x = EMBD, .z_y = hyper.LOW }, 4);
+            const push_down = mm.Push{ .n_tok = n, .rows = rows, .x_stride = STREAMS, .y_stride = hyper.LOW, .z_rows = rows, .z_x = EMBD };
+            const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = hyper.LOW };
+            if (s.tiled) {
+                const four = s.part(s.w.part, 4 * hyper.LOW);
+                var each = push_down;
+                each.y_stride = 4 * hyper.LOW;
+                each.z_y = hyper.LOW;
+                try s.product(2048, h.down, xn, four, each, 4);
+                s.c.sync();
+                try s.c.dispatch(&s.r.pipes.low, &.{ four, low }, &.{}, .{ n, 1, 1 });
+            } else {
+                const o = mm.Options{ .ty = h.down.ty, .mode = .stream_down, .k = BATCH_K, .rows_per_wg = 12 };
+                try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ h.down.data, h.down.head, xn, low }, bytesOf(&push_down), mm.groups(o, rows, n, 1));
+            }
             try s.sync("hc down");
             if (s.tiled) {
-                try s.c.dispatch(&s.r.pipes.low, &.{ low, s.w.low }, &.{}, .{ n, 1, 1 });
-                s.c.barrier();
                 const pipe = try s.pipeline(.{ .tiled = .{ .ty = h.up.ty, .mode = .mix_streams, .cols = LOW } });
-                const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = LOW };
-                try s.c.dispatch(pipe, &.{ h.up.data, h.up.head, s.w.low, x, xn }, bytesOf(&push), tm.groups(.mix_streams, EMBD, n, 1));
+                try s.c.dispatch(pipe, &.{ h.up.data, h.up.head, low, x, xn }, bytesOf(&push), tm.groups(.mix_streams, EMBD, n, 1));
             } else {
-                const o = mm.Options{ .ty = h.up.ty, .mode = .mix_streams, .cols = LOW, .k = BATCH_K, .rows_per_wg = 64 };
-                const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = 4 * hyper.LOW, .aux = hyper.LOW / 4 };
+                const o = mm.Options{ .ty = h.up.ty, .mode = .mix_streams, .cols = LOW, .k = BATCH_K, .rows_per_wg = 16 };
                 try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ h.up.data, h.up.head, low, x, xn }, bytesOf(&push), mm.groups(o, EMBD, n, 1));
             }
             try s.sync("hc up");
@@ -690,7 +703,7 @@ pub const Model = struct {
             const push = hyper.Push{ .n_tok = n, .t0 = t0, .eps = s.m.spec.rms_eps };
             const own = s.part(mine, EMBD);
             const peer = if (s.peer.len == 0) own else s.peer;
-            try s.c.dispatch(p, &.{ s.part(s.w.res, STREAMS), own, peer, s.part(s.w.part, 4 * hyper.LOW), s.part(s.w.xn, STREAMS), gamma }, bytesOf(&push), .{ n, 1, 1 });
+            try s.c.dispatch(p, &.{ s.part(s.w.res, STREAMS), own, peer, s.part(s.w.low, hyper.LOW), s.part(s.w.xn, STREAMS), gamma }, bytesOf(&push), .{ n, 1, 1 });
             try s.sync("hc combine");
         }
 
@@ -740,7 +753,7 @@ pub const Model = struct {
                         const pipe = try s.pipeline(.{ .tiled = .{ .ty = b.shared_in.ty, .mode = .expert_in } });
                         try s.c.dispatch(pipe, &.{ b.shared_in.data, b.shared_in.head, x, y }, bytesOf(&push), tm.groups(.expert_in, HID, n, 1));
                     } else {
-                        const o = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense };
+                        const o = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense, .rows_per_wg = 8 };
                         try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ b.shared_in.data, b.shared_in.head, x, y, w.groups, w.list }, bytesOf(&push), mm.groups(o, HID, n, 1));
                     }
                 },
@@ -782,9 +795,10 @@ pub const Model = struct {
         fn output(s: *Recorder, o: Output, at: u32, n: u32) !void {
             const w = s.w;
             const y = range(w.out, EMBD, at, n);
+            const few = s.n <= MAX_TRACK;
             switch (o) {
                 .product => |p| try s.product(2048, p.w, range(p.x, EMBD, at, n), y, .{ .n_tok = n, .rows = EMBD }, 1),
-                .experts => try s.c.dispatch(&s.r.pipes.mix, &.{ range(w.logit, moe.LOGITS, at, n), range(w.weight, moe.USED, at, n), range(w.expert, moe.USED * EMBD, at, n), range(w.shared, EMBD, at, n), y }, &.{}, .{ n, 1, 1 }),
+                .experts => try s.c.dispatch(if (few) &s.r.pipes.mix_parts else &s.r.pipes.mix, &.{ range(w.logit, moe.LOGITS, at, n), range(w.weight, moe.USED, at, n), range(w.expert, moe.USED * EMBD, at, n), range(w.shared, EMBD, at, n), y }, &.{}, .{ n, if (few) MIX_PARTS else 1, 1 }),
             }
         }
 
@@ -861,7 +875,7 @@ pub const Model = struct {
             try s.c.dispatch(if (single) &p.topk else &p.topk_lists, &.{ w.logit, w.list, w.weight, w.count }, bytesOf(&moe.TopKPush{ .cap = s.n }), .{ s.n, 1, 1 });
             try s.product(256, b.shared_out, w.shared_hidden, w.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
             try s.sync("topk");
-            const oi = mm.Options{ .ty = b.experts_in.ty, .mode = .expert_in, .k = kx, .group = if (single) .single else .lists };
+            const oi = mm.Options{ .ty = b.experts_in.ty, .mode = .expert_in, .k = kx, .rows_per_wg = if (single) 8 else 32, .group = if (single) .single else .lists };
             const oo = mm.Options{ .ty = b.experts_out.ty, .mode = .expert_out, .cols = 256, .k = kx, .rows_per_wg = 64, .group = oi.group };
             const pin = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oi.ty, .mode = oi.mode, .group = .lists } } else .{ .packed_ = oi });
             const pout = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists } } else .{ .packed_ = oo });
@@ -937,7 +951,9 @@ pub const Model = struct {
 
     /// Tokens per workgroup in products. Batches of all sizes use the same kernels, whose rounding is then the same too:
     /// a tracked batch gives bit for bit the predictions of single tokens.
+    /// Few rows per workgroup (`rows_per_wg`, here and below) keep the whole GPU busy even with one token.
     const BATCH_K = 4;
+    const MIX_PARTS = 4;
     /// Smallest batches for which decoding whole weight tiles pays off, in general and for the experts, each of which
     /// sees only a few of the tokens.
     const TILED = 96;

@@ -85,7 +85,7 @@ pub const plan =
     \\}
 ;
 
-/// `y[t] = sum_r wt[t,r] * expert_out[t,r] + sigmoid(shared_logit[t]) * shared_out[t]`, one workgroup per token.
+/// `y[t] = sum_r wt[t,r] * expert_out[t,r] + sigmoid(shared_logit[t]) * shared_out[t]`, `PARTS` workgroups per token.
 pub const mix =
     \\local SG;
     \\buffer(0) readonly float logit[];
@@ -99,8 +99,8 @@ pub const mix =
     \\#rep r 8
     \\  const float w$r = wt[t * 8 + $r];
     \\#end
-    \\#rep i NV
-    \\  const uint d$i = sg_lid + $i * SG;
+    \\#rep i NVP
+    \\  const uint d$i = sg_lid + ($i + wid.y * NVP) * SG;
     \\  vec4 a$i = g * sh[t * 512 + d$i];
     \\#rep r 8
     \\  a$i += w$r * o[(t * 8 + $r) * 512 + d$i];

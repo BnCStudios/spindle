@@ -4,7 +4,7 @@
 //! row and fetches one token, both as 16-bit floats in shared memory. The subgroup then multiplies 16x16 tiles, adding up
 //! in FP32. (Loading tiles directly from a buffer is slower, because it only starts after the previous product.)
 //!
-//! Modes and push constants are those of `packed_matmul`, but there are no `single` groups, and `mix_streams` reads its low-rank input from `low` below.
+//! Modes and push constants are those of `packed_matmul`, but there are no `single` groups, and `low` below completes `stream_down`.
 const std = @import("std");
 const sl = @import("../vk/sl.zig");
 const mm = @import("packed_matmul.zig");
@@ -35,6 +35,7 @@ fn span(mode: mm.Mode) u32 {
         .plain, .expert_out => ROWS,
         .expert_in => ROWS / 2,
         .mix_streams => ROWS / 4,
+        .stream_down => unreachable,
     };
 }
 
@@ -43,16 +44,16 @@ pub fn groups(mode: mm.Mode, rows: u32, n_tok: u32, z: u32) [3]u32 {
     return .{ std.math.divCeil(u32, rows, span(mode)) catch unreachable, std.math.divCeil(u32, n_tok, TOKENS) catch unreachable, z };
 }
 
-/// Input of the `mix_streams` product, `silu` of the mean of four partial products of 256 + 4 values each. One workgroup
-/// per token.
+/// Result of the `stream_down` mode from the four products, 260 values each. One workgroup per token.
 pub const low =
     \\local 64;
     \\buffer(0) readonly vec4 part[];
     \\buffer(1) vec4 x[];
+    \\vec4 mean(uint at) { return 0.25 * (part[at] + part[at + 65] + part[at + 130] + part[at + 195]); }
     \\void main() {
-    \\  const uint at = wid.x * 260 + lidx;
-    \\  const vec4 v = 0.25 * (part[at] + part[at + 65] + part[at + 130] + part[at + 195]);
-    \\  x[wid.x * 64 + lidx] = v / (vec4(1.0) + exp(-v));
+    \\  const vec4 v = mean(wid.x * 260 + lidx);
+    \\  x[wid.x * 65 + lidx] = v / (vec4(1.0) + exp(-v));
+    \\  if (lidx == 0) { x[wid.x * 65 + 64] = mean(wid.x * 260 + 64); }
     \\}
 ;
 

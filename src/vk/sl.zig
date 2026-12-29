@@ -3,6 +3,7 @@
 //! Kernels are written as text and compiled in memory at startup (no glslc/shaderc/SDK). Supported:
 //!   - `local N;`, `push { type name; ... };`, `buffer(B) [readonly] [coherent] type name[];`, `shared type name[N];`, `private type name[N];`
 //!   - scalar/vector `bool int uint float` types, 16-bit floats (`half hvec2 hvec4`, converted explicitly), fixed-size local arrays, user functions (value params)
+//!   - `exact` before a declaration or assignment: its float operations are neither reordered nor fused
 //!   - `if/else`, `for`, `while`, `break`, `continue`, `return`, `unroll for`
 //!   - GLSL.std.450 math, half packing, bitfield ops, subgroup reductions, atomics and barriers
 //!   - 16x16 cooperative matrices of the subgroup: `mat_a` and `mat_b` hold halves, `mat_c` floats. `loadA(array[i], stride)`
@@ -74,6 +75,8 @@ const Compiler = struct {
     clustered: bool = false,
     matrices: bool = false,
     halves: bool = false,
+    /// Inside an `exact` statement.
+    exact: bool = false,
 
     fn fail(c: *Compiler, comptime fmt: []const u8, args: anytype) Error {
         const t = if (c.p < c.toks.items.len) c.toks.items[c.p] else Tok{ .k = .eof, .s = "", .line = 0 };
@@ -265,6 +268,11 @@ const Compiler = struct {
         try c.body.append(c.a, (@as(u32, @intCast(3 + args.len)) << 16) | op);
         try c.body.appendSlice(c.a, &.{ t, id });
         try c.body.appendSlice(c.a, args);
+        // NoContraction; only negations, sums, differences, products, quotients and dot products may be fused.
+        if (c.exact) switch (op) {
+            127, 129, 131, 133, 136, 148 => try c.put(&c.decs, 71, &.{ id, 42 }),
+            else => {},
+        };
         return .{ .id = id, .ty = ty };
     }
     fn cached(c: *Compiler, comptime fmt: []const u8, args: anytype) Error!struct { gop: *Id, new: bool } {
@@ -856,6 +864,11 @@ const Compiler = struct {
 
     /// Declaration, assignment, increment or bare call, without the trailing `;`.
     fn simple(c: *Compiler) Error!void {
+        if (c.accept("exact")) {
+            c.exact = true;
+            defer c.exact = false;
+            return c.simple();
+        }
         if (c.accept("const")) return c.declare(true);
         const nx = c.toks.items[c.p + 1];
         if (parseTy(c.peek()) != null and nx.k == .ident) return c.declare(false);
@@ -1178,6 +1191,20 @@ pub fn compile(gpa: Allocator, name: []const u8, src: []const u8, defs: []const 
     var c: Compiler = .{ .a = arena.allocator(), .name = name };
     try c.lex(src, defs);
     return c.run(gpa);
+}
+
+test "sl marks the operations of exact statements" {
+    const gpa = std.testing.allocator;
+    const plain = "local 1; buffer(0) float x[]; void main() { x[0] = x[1] * x[2] + x[3]; x[4] = x[1] * x[2]; }";
+    const exact = "local 1; buffer(0) float x[]; void main() { exact x[0] = x[1] * x[2] + x[3]; x[4] = x[1] * x[2]; }";
+    var marked: [2]usize = @splat(0);
+    for ([_][]const u8{ plain, exact }, &marked) |src, *n| {
+        var s = try compile(gpa, "exact", src, &.{});
+        defer s.deinit(gpa);
+        var i: usize = 5;
+        while (i < s.words.len) : (i += s.words[i] >> 16) n.* += @intFromBool(s.words[i] == (3 << 16 | 71) and s.words[i + 2] == 42);
+    }
+    try std.testing.expectEqual([2]usize{ 0, 2 }, marked);
 }
 
 test "sl compiles halves and cooperative matrices" {

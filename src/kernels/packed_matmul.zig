@@ -8,12 +8,13 @@
 //!   - `plain`: writes the products
 //!   - `expert_in`: `silu(gate(x)) * up(x)` of the experts selected per token
 //!   - `expert_out`: projection back to the embedding, one row per (token, expert) slot
-//!   - `mix_streams`: gates four residual streams with `sigmoid(up(silu(low)))` and averages them
+//!   - `stream_down`: the mean of four products, one per residual stream, through `silu` except for the last four rows
+//!   - `mix_streams`: gates four residual streams with `sigmoid(up(low))` and averages them
 const std = @import("std");
 const sl = @import("../vk/sl.zig");
 const Type = @import("../format/gguf.zig").GgmlType;
 
-pub const Mode = enum(u8) { plain = 0, expert_in = 1, expert_out = 2, mix_streams = 3 };
+pub const Mode = enum(u8) { plain = 0, expert_in = 1, expert_out = 2, mix_streams = 3, stream_down = 4 };
 
 pub const Options = struct {
     ty: Type,
@@ -51,13 +52,13 @@ pub const Push = extern struct {
     z_rows: u32 = 0,
     z_x: u32 = 0,
     z_y: u32 = 0,
-    /// Expert modes: capacity of one expert's slot list. `mix_streams`: rows per stream.
+    /// Expert modes: capacity of one expert's slot list.
     aux: u32 = 0,
 };
 
 pub fn bindings(mode: Mode) u32 {
     return switch (mode) {
-        .plain => 4,
+        .plain, .stream_down => 4,
         .mix_streams => 5,
         .expert_in, .expert_out => 6,
     };
@@ -78,7 +79,7 @@ pub const Defs = struct {
 };
 
 /// Defines shared by the fixed-shape batch kernels. `topk` is only smaller in tests.
-pub const Shape = struct { subgroup: u32, k: u32 = 1, topk: u32 = 512, key_heads: u32 = 8 };
+pub const Shape = struct { subgroup: u32, k: u32 = 1, topk: u32 = 512, key_heads: u32 = 8, parts: u32 = 1 };
 
 pub fn shapeDefs(d: *Defs, s: Shape) void {
     d.add("SG", s.subgroup);
@@ -89,6 +90,7 @@ pub fn shapeDefs(d: *Defs, s: Shape) void {
     d.add("TOPK", s.topk);
     d.add("NPOS", s.topk * 4 + 3);
     d.add("K", s.k);
+    d.add("NVP", 512 / s.subgroup / s.parts);
 }
 
 /// Switches of the fixed-shape kernels: each is defined as 1 if listed in `on`, else 0.
@@ -121,6 +123,7 @@ pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
     const subs = o.cols / 32;
     const rp = if (subgroup > subs) subgroup / subs else 1;
     d.add("SG", subgroup);
+    d.add("LOCAL", if (o.mode == .stream_down) 4 * subgroup else subgroup);
     d.add("SUBS", subs);
     d.add("RP", rp);
     d.add("NB", subs * rp / subgroup);
@@ -128,7 +131,7 @@ pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
     d.add("RPW", o.rows_per_wg);
     d.add("MODE", @backingInt(o.mode));
     d.add("M", switch (o.mode) {
-        .plain, .expert_out => 1,
+        .plain, .expert_out, .stream_down => 1,
         .expert_in => 2,
         .mix_streams => 4,
     });
@@ -139,7 +142,7 @@ pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
 }
 
 pub const source =
-    \\local SG;
+    \\local LOCAL;
     \\push { uint n_tok, rows, row0, x_stride, x_off, y_stride, y_off, z_rows, z_x, z_y, aux; };
     \\buffer(0) readonly uvec4 q[];
     \\buffer(1) readonly uint h[];
@@ -155,8 +158,11 @@ pub const source =
     \\#if LUT
     \\shared float lut[16];
     \\#endif
+    \\#if MODE == 4
+    // Each subgroup multiplies one stream: `[stream][row][token]`.
+    \\shared float acc[4 * RPW * K];
+    \\#endif
     \\vec4 bytes(uint w) { return vec4(float(w & 255), float((w >> 8) & 255), float((w >> 16) & 255), float(w >> 24)); }
-    \\vec4 silu(vec4 v) { return v / (vec4(1.0) + exp(-v)); }
     \\float silu1(float v) { return v / (1.0 + exp(-v)); }
     \\float sigm(float v) { return 1.0 / (1.0 + exp(-v)); }
     \\void main() {
@@ -175,7 +181,11 @@ pub const source =
     \\  const uint sub0 = sg_lid % SUBS;
     \\  const uint rsub = sg_lid / SUBS;
     \\#endif
+    \\#if MODE == 4
+    \\  uint base = row0 + sg_id * z_rows;
+    \\#else
     \\  uint base = row0 + wid.z * z_rows;
+    \\#endif
     \\#if GROUPED
     \\#if GRP == 1
     \\  const uint e = list[wid.y];
@@ -200,6 +210,9 @@ pub const source =
     \\#endif
     \\  base = e * (rows * M);
     \\#endif
+    \\#if GROUPED == 0
+    \\  const uint nv = min(K, n_tok - wid.y * K);
+    \\#endif
     \\#rep k K
     \\#if MODE == 1
     \\#if GRP == 2
@@ -214,22 +227,34 @@ pub const source =
     \\#if MODE == 0
     \\  const uint xb$k = (min(wid.y * K + $k, n_tok - 1) * x_stride + x_off + wid.z * z_x) / 4 + sub0 * 8;
     \\#endif
+    \\#if MODE == 4
+    \\  const uint xb$k = (min(wid.y * K + $k, n_tok - 1) * x_stride + x_off + sg_id * z_x) / 4 + sub0 * 8;
+    \\#endif
     \\#if MODE == 3
     \\  const uint xb$k = (min(wid.y * K + $k, n_tok - 1) * x_stride + x_off) / 4 + sub0 * 8;
     \\#endif
+    // Missing tokens are not loaded.
     \\#rep b NB
     \\#rep p 4
     \\#rep n 2
-    \\#if MODE == 3
-    \\  const uint xi$k_$b_$p_$n = xb$k + $b * 8 + $p * 2 + $n;
-    \\  const vec4 x$k_$b_$p_$n = silu(0.25 * (x[xi$k_$b_$p_$n] + x[xi$k_$b_$p_$n + aux] + x[xi$k_$b_$p_$n + 2 * aux] + x[xi$k_$b_$p_$n + 3 * aux]));
-    \\#else
-    \\  const vec4 x$k_$b_$p_$n = x[xb$k + $b * 8 + $p * 2 + $n];
-    \\#endif
+    \\  vec4 x$k_$b_$p_$n = vec4(0.0);
     \\#end
     \\#end
-    \\  const float sa$k_$b = dot(x$k_$b_0_0 + x$k_$b_0_1 + x$k_$b_1_0 + x$k_$b_1_1, vec4(1.0));
-    \\  const float sb$k_$b = dot(x$k_$b_2_0 + x$k_$b_2_1 + x$k_$b_3_0 + x$k_$b_3_1, vec4(1.0));
+    \\#end
+    \\  if ($k < nv) {
+    \\#rep b NB
+    \\#rep p 4
+    \\#rep n 2
+    \\  x$k_$b_$p_$n = x[xb$k + $b * 8 + $p * 2 + $n];
+    \\#end
+    \\#end
+    \\#end
+    \\  }
+    \\#rep b NB
+    \\  exact const vec4 ta$k_$b = x$k_$b_0_0 + x$k_$b_0_1 + x$k_$b_1_0 + x$k_$b_1_1;
+    \\  exact const vec4 tb$k_$b = x$k_$b_2_0 + x$k_$b_2_1 + x$k_$b_3_0 + x$k_$b_3_1;
+    \\  exact const float sa$k_$b = ta$k_$b.x + ta$k_$b.y + ta$k_$b.z + ta$k_$b.w;
+    \\  exact const float sb$k_$b = tb$k_$b.x + tb$k_$b.y + tb$k_$b.z + tb$k_$b.w;
     \\#end
     \\#end
     \\  for (uint i = 0; i < RPW; i += RP) {
@@ -345,18 +370,19 @@ pub const source =
     \\    const float A$m_$b = hd$m_$b * float(bitfieldExtract(hs$m_$b, 0, 8));
     \\    const float B$m_$b = hd$m_$b * float(bitfieldExtract(hs$m_$b, 8, 8));
     \\#endif
+    // The results must not depend on the token's place `k`, so no choice between products to fuse is left to the compiler.
     \\#rep k K
     \\#if TY < 3
-    \\    a$k_$m += A$m_$b * (c$k_$m_$b + d$k_$m_$b) - B$m_$b * (sa$k_$b + sb$k_$b);
+    \\    a$k_$m = fma(-B$m_$b, sa$k_$b + sb$k_$b, fma(A$m_$b, c$k_$m_$b + d$k_$m_$b, a$k_$m));
     \\#endif
     \\#if TY == 6
-    \\    a$k_$m += A$m_$b * (c$k_$m_$b + d$k_$m_$b) - B$m_$b * (sa$k_$b + sb$k_$b);
+    \\    a$k_$m = fma(-B$m_$b, sa$k_$b + sb$k_$b, fma(A$m_$b, c$k_$m_$b + d$k_$m_$b, a$k_$m));
     \\#endif
     \\#if LUT
     \\    a$k_$m += A$m_$b * (c$k_$m_$b + d$k_$m_$b);
     \\#endif
     \\#if TY == 5
-    \\    a$k_$m += A$m_$b * (c$k_$m_$b - 32.0 * sa$k_$b) + B$m_$b * (d$k_$m_$b - 32.0 * sb$k_$b);
+    \\    a$k_$m = fma(B$m_$b, fma(-32.0, sb$k_$b, d$k_$m_$b), fma(A$m_$b, fma(-32.0, sa$k_$b, c$k_$m_$b), a$k_$m));
     \\#endif
     \\#if TY > 6
     \\    a$k_$m += c$k_$m_$b + d$k_$m_$b;
@@ -373,6 +399,9 @@ pub const source =
     \\#end
     \\    if (sub0 == 0 && r < rows) {
     \\#rep k K
+    \\#if MODE == 4
+    \\      acc[(sg_id * RPW + i + rsub) * K + $k] = o$k_0;
+    \\#endif
     \\#if MODE == 0
     \\      if (wid.y * K + $k < n_tok) { y[(wid.y * K + $k) * y_stride + y_off + wid.z * z_y + r] = o$k_0; }
     \\#endif
@@ -395,10 +424,21 @@ pub const source =
     \\#end
     \\    }
     \\  }
+    \\#if MODE == 4
+    \\  barrier();
+    \\  for (uint j = lidx; j < RPW * K; j += LOCAL) {
+    \\    const uint r = wid.x * RPW + j / K;
+    \\    const uint t = wid.y * K + j % K;
+    \\    if (r < rows && t < n_tok) {
+    \\      const float m = 0.25 * (acc[j] + acc[RPW * K + j] + acc[2 * RPW * K + j] + acc[3 * RPW * K + j]);
+    \\      y[t * y_stride + y_off + r] = r < 256 ? silu1(m) : m;
+    \\    }
+    \\  }
+    \\#endif
     \\}
 ;
 
-/// Workgroups for `rows` and `n_tok` tokens of a `plain` or `mix_streams` product.
+/// Workgroups for `rows` and `n_tok` tokens of a product without expert lists.
 pub fn groups(o: Options, rows: u32, n_tok: u32, z: u32) [3]u32 {
     return .{ std.math.divCeil(u32, rows, o.rows_per_wg) catch unreachable, std.math.divCeil(u32, n_tok, o.k) catch unreachable, z };
 }
@@ -406,7 +446,7 @@ pub fn groups(o: Options, rows: u32, n_tok: u32, z: u32) [3]u32 {
 test "every packed product compiles for both subgroup widths" {
     const gpa = std.testing.allocator;
     for (@import("../format/quant_pack.zig").all_types) |ty| for ([_]u32{ 32, 64 }) |sg| {
-        for ([_]Options{ .{ .ty = ty }, .{ .ty = ty, .cols = 256, .k = 4 }, .{ .ty = ty, .mode = .expert_in, .k = 4 }, .{ .ty = ty, .mode = .expert_in, .k = 4, .group = .dense }, .{ .ty = ty, .mode = .expert_out, .cols = 256, .group = .single }, .{ .ty = ty, .mode = .mix_streams, .cols = 256 } }) |o| {
+        for ([_]Options{ .{ .ty = ty }, .{ .ty = ty, .cols = 256, .k = 4 }, .{ .ty = ty, .mode = .expert_in, .k = 4 }, .{ .ty = ty, .mode = .expert_in, .k = 4, .group = .dense }, .{ .ty = ty, .mode = .expert_out, .cols = 256, .group = .single }, .{ .ty = ty, .mode = .mix_streams, .cols = 256 }, .{ .ty = ty, .mode = .stream_down, .k = 4 } }) |o| {
             var d = Defs{};
             defs(&d, o, sg);
             var s = try sl.compile(gpa, "packed_matmul", source, d.items());

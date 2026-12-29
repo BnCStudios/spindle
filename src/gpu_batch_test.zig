@@ -201,6 +201,7 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     t.r = prng.random();
     try out.print("batch kernels, subgroup {d}\n", .{t.gpu.ctx.subgroup_size});
     for (pack.all_types) |ty| try products(&t, ty);
+    try sameBits(&t);
     if (t.gpu.ctx.matrices) {
         for (pack.all_types) |ty| try tiles(&t, ty);
         try t.done("tile_products");
@@ -239,6 +240,43 @@ fn products(t: *T, ty: Type) !void {
         try t.check(y, want, 2e-4, 1e-4);
     };
     try t.done(@tagName(ty));
+}
+
+/// Speculative decoding relies on it: the products of a token do not depend on the other tokens of its batch.
+fn sameBits(t: *T) !void {
+    const n = 7;
+    const rows = 24;
+    for (pack.all_types) |ty| for ([_]mm.Mode{ .plain, .expert_in, .stream_down, .mix_streams }) |mode| {
+        const streams_in: u32 = if (mode == .stream_down) 4 else 1;
+        const cols: u32 = if (mode == .mix_streams) 256 else 2048;
+        const o = mm.Options{ .ty = ty, .mode = mode, .cols = cols, .k = 4, .rows_per_wg = 8, .group = .dense };
+        const p = try t.matmul(o);
+        const m = try t.matrix(ty, 4 * rows, cols);
+        const width = streams_in * cols;
+        const x = try t.put(f32, try t.randn(n * width));
+        const xn = try t.put(f32, try t.randn(n * 4 * rows));
+        const nul = try t.zeros(4);
+        const y = [2]tp.Span{ try t.zeros(n * rows), try t.zeros(n * rows) };
+        try t.cmd.begin();
+        for (0..n + 1) |i| {
+            const count: u32 = if (i == n) n else 1;
+            const at = if (i == n) 0 else i;
+            const push = mm.Push{ .n_tok = count, .rows = rows, .x_stride = width, .y_stride = rows, .z_rows = rows, .z_x = cols, .x_off = @intCast(at * width), .y_off = @intCast(at * rows) };
+            const b = [_]tp.Span{ m.data, m.head, x, if (i == n) y[1] else y[0], if (mode == .mix_streams) xn.sub(at * 4 * rows * 4, count * 4 * rows * 4) else nul, nul };
+            try t.cmd.dispatch(&p, b[0..mm.bindings(mode)], bytesOf(&push), mm.groups(o, rows, count, 1));
+        }
+        try t.cmd.finishAndRun();
+        const alone = try t.get(y[0], n * rows);
+        const together = try t.get(y[1], n * rows);
+        var other: usize = 0;
+        for (alone, together) |a, b| other += @intFromBool(@as(u32, @bitCast(a)) != @as(u32, @bitCast(b)));
+        if (other > 0) {
+            std.debug.print("  {t} {t}: {d} of {d} values depend on the batch\n", .{ ty, mode, other, alone.len });
+            return error.Mismatch;
+        }
+        t.checks += 1;
+    };
+    try t.done("same_bits");
 }
 
 /// 16-bit inputs and weights bound the error relative to the summed magnitudes.
@@ -303,56 +341,68 @@ fn streams(t: *T, precision: Precision) !void {
     };
     const packed_peer = try t.alloc(f16, peer.len);
     for (packed_peer, peer) |*a, b| a.* = @floatCast(b);
-    const part = try t.randn(n * 1040);
+    const low = try t.randn(n * 260);
     const gamma = try t.randn(8192);
     const sg = t.gpu.ctx.subgroup_size;
     const p = try t.pipe("combine", hyper.source, .{ .subgroup = sg }, if (half) &.{ "COMBINE", "PEER", "NORM", "HALF" } else &.{ "COMBINE", "PEER", "NORM" });
     const d_res = try t.put(f32, res);
-    const d_part = try t.put(f32, part);
+    const d_low = try t.put(f32, low);
     const xn = try t.zeros(n * 8192);
     const want = try t.alloc(f32, n * 8192);
     for (0..n) |i| for (0..4) |s| {
-        var inj: f32 = 0;
-        for (0..4) |z| inj += part[i * 1040 + z * 260 + 256 + s];
-        const w = 2 * sigm(0.25 * inj);
+        const w = 2 * sigm(low[i * 260 + 256 + s]);
         const r = res[(i * 4 + s) * 2048 ..][0..2048];
         for (r, mine[i * 2048 ..][0..2048], peer[i * 2048 ..][0..2048]) |*a, b, c| a.* += (b + c) * w;
         rmsNorm(r, gamma[s * 2048 ..][0..2048], want[(i * 4 + s) * 2048 ..][0..2048]);
     };
-    // The gate projection of the next module, from the same partial products.
+    // Both gate projections of the next module.
     const o = mm.Options{ .ty = .q8_0, .mode = .mix_streams, .cols = 256, .k = 2, .rows_per_wg = 64 };
     const pm = try t.matmul(o);
     const up = try t.matrix(.q8_0, 8192, 256);
     const mixed = try t.zeros(n * 2048);
+    const down = try t.matrix(.q8_0, 4 * 260, 2048);
+    const next = try t.zeros(n * 260);
+    const push_down = mm.Push{ .n_tok = n, .rows = 260, .x_stride = 8192, .y_stride = if (tiled) 1040 else 260, .z_rows = 260, .z_x = 2048, .z_y = 260 };
+    const push_up = mm.Push{ .n_tok = n, .rows = 2048, .x_stride = 260 };
     try t.cmd.begin();
-    try t.cmd.dispatch(&p, &.{ d_res, try t.put(f32, mine), if (half) try t.put(f16, packed_peer) else try t.put(f32, peer), d_part, xn, try t.put(f32, gamma) }, bytesOf(&hyper.Push{ .n_tok = n, .eps = eps }), .{ n, 1, 1 });
+    try t.cmd.dispatch(&p, &.{ d_res, try t.put(f32, mine), if (half) try t.put(f16, packed_peer) else try t.put(f32, peer), d_low, xn, try t.put(f32, gamma) }, bytesOf(&hyper.Push{ .n_tok = n, .eps = eps }), .{ n, 1, 1 });
     t.cmd.sync();
     if (tiled) {
-        const low = try t.zeros(n * 256);
-        try t.cmd.dispatch(&try t.pipe("low", tm.low, .{ .subgroup = sg }, &.{}), &.{ d_part, low }, &.{}, .{ n, 1, 1 });
+        const four = try t.zeros(n * 1040);
+        const pd = try t.tileProduct(.{ .ty = .q8_0 });
+        try t.cmd.dispatch(&pd, &.{ down.data, down.head, xn, four }, bytesOf(&push_down), tm.groups(.plain, 260, n, 4));
+        t.cmd.sync();
+        try t.cmd.dispatch(&try t.pipe("low", tm.low, .{ .subgroup = sg }, &.{}), &.{ four, next }, &.{}, .{ n, 1, 1 });
         t.cmd.sync();
         const pt = try t.tileProduct(.{ .ty = .q8_0, .mode = .mix_streams, .cols = 256 });
-        try t.cmd.dispatch(&pt, &.{ up.data, up.head, low, mixed, xn }, bytesOf(&mm.Push{ .n_tok = n, .rows = 2048, .x_stride = 256 }), tm.groups(.mix_streams, 2048, n, 1));
-    } else try t.cmd.dispatch(&pm, &.{ up.data, up.head, d_part, mixed, xn }, bytesOf(&mm.Push{ .n_tok = n, .rows = 2048, .x_stride = 1040, .aux = 65 }), mm.groups(o, 2048, n, 1));
+        try t.cmd.dispatch(&pt, &.{ up.data, up.head, next, mixed, xn }, bytesOf(&push_up), tm.groups(.mix_streams, 2048, n, 1));
+    } else {
+        const od = mm.Options{ .ty = .q8_0, .mode = .stream_down, .k = 2, .rows_per_wg = 12 };
+        try t.cmd.dispatch(&try t.matmul(od), &.{ down.data, down.head, xn, next }, bytesOf(&push_down), mm.groups(od, 260, n, 1));
+        t.cmd.sync();
+        try t.cmd.dispatch(&pm, &.{ up.data, up.head, next, mixed, xn }, bytesOf(&push_up), mm.groups(o, 2048, n, 1));
+    }
     try t.cmd.finishAndRun();
     try t.check(d_res, res, 1e-5, 1e-5);
     try t.check(xn, want, 1e-4, 1e-4);
+    const wl = try t.alloc(f32, n * 260);
     const wm = try t.alloc(f32, n * 2048);
     for (0..n) |i| {
-        var low: [256]f32 = undefined;
-        for (&low, 0..) |*l, c| {
+        const l = wl[i * 260 ..][0..260];
+        for (l, 0..) |*o_low, r| {
             var s: f32 = 0;
-            for (0..4) |z| s += part[i * 1040 + z * 260 + c];
-            l.* = silu(0.25 * s);
+            for (0..4) |z| s += down.dot(z * 260 + r, want[(i * 4 + z) * 2048 ..]);
+            o_low.* = if (r < 256) silu(0.25 * s) else 0.25 * s;
         }
         for (0..2048) |d| {
             var s: f32 = 0;
-            for (0..4) |z| s += want[(i * 4 + z) * 2048 + d] * sigm(up.dot(z * 2048 + d, &low));
+            for (0..4) |z| s += want[(i * 4 + z) * 2048 + d] * sigm(up.dot(z * 2048 + d, l));
             wm[i * 2048 + d] = 0.25 * s;
         }
     }
-    const tol: f32 = if (tiled) 5e-4 else 1e-4;
-    try t.check(mixed, wm, tol, tol);
+    const tol: [2]f32 = if (tiled) .{ 2e-2, 2e-3 } else .{ 1e-4, 1e-4 };
+    try t.check(next, wl, tol[0], tol[1]);
+    try t.check(mixed, wm, tol[0], tol[1]);
     try t.done(switch (precision) {
         .full => "hyper_conn",
         .half => "hyper_conn_half",
@@ -462,6 +512,8 @@ fn mixing(t: *T) !void {
     const sh = try t.randn(n * 2048);
     const y = try t.zeros(n * 2048);
     const p = try t.pipe("mix", moe.mix, .{ .subgroup = t.gpu.ctx.subgroup_size }, &.{});
+    const y4 = try t.zeros(n * 2048);
+    const p4 = try t.pipe("mix_parts", moe.mix, .{ .subgroup = t.gpu.ctx.subgroup_size, .parts = 4 }, &.{});
     // The shared expert uses the same product with one dense group.
     const k = 2;
     const oi = mm.Options{ .ty = .q8_0, .mode = .expert_in, .k = k, .rows_per_wg = 64, .group = .dense };
@@ -471,7 +523,9 @@ fn mixing(t: *T) !void {
     const h = try t.zeros(n * 256);
     const nul = try t.zeros(4);
     try t.cmd.begin();
-    try t.cmd.dispatch(&p, &.{ try t.put(f32, logits), try t.put(f32, wt), try t.put(f32, o), try t.put(f32, sh), y }, &.{}, .{ n, 1, 1 });
+    const b = [_]tp.Span{ try t.put(f32, logits), try t.put(f32, wt), try t.put(f32, o), try t.put(f32, sh) };
+    try t.cmd.dispatch(&p, &(b ++ .{y}), &.{}, .{ n, 1, 1 });
+    try t.cmd.dispatch(&p4, &(b ++ .{y4}), &.{}, .{ n, 4, 1 });
     try t.cmd.dispatch(&pin, &.{ in.data, in.head, try t.put(f32, x), h, nul, nul }, bytesOf(&mm.Push{ .n_tok = n, .rows = 256, .y_stride = 256 }), mm.groups(oi, 256, n, 1));
     try t.cmd.finishAndRun();
     const want = try t.alloc(f32, n * 2048);
@@ -485,6 +539,7 @@ fn mixing(t: *T) !void {
         for (0..256) |r| wh[i * 256 + r] = silu(in.dot(r, x[i * 2048 ..])) * in.dot(256 + r, x[i * 2048 ..]);
     }
     try t.check(y, want, 1e-5, 1e-5);
+    try t.check(y4, want, 1e-5, 1e-5);
     try t.check(h, wh, 2e-4, 2e-4);
     try t.done("expert_mix");
 }
