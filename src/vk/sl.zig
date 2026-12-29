@@ -798,10 +798,10 @@ const Compiler = struct {
             const cnt = try c.coerce(args[2], u32t);
             return c.res(if (args[0].ty.b == .int) 202 else 203, args[0].ty, &.{ args[0].id, off.id, cnt.id });
         }
-        if (eq(name, "subgroupClusteredAdd8")) {
+        if (eq(name, "subgroupClusteredAdd2") or eq(name, "subgroupClusteredAdd8")) {
             const v = try c.mat(args[0]);
             c.clustered = true;
-            return c.res(if (v.ty.b == .float) 350 else 349, v.ty, &.{ try c.cu(3), 3, v.id, try c.cu(8) });
+            return c.res(if (v.ty.b == .float) 350 else 349, v.ty, &.{ try c.cu(3), 3, v.id, try c.cu(name[name.len - 1] - '0') });
         }
         const sg = [_]struct { []const u8, u16, u16, u16, u32 }{ .{ "subgroupAdd", 350, 349, 349, 0 }, .{ "subgroupMax", 358, 357, 356, 0 }, .{ "subgroupMin", 355, 354, 353, 0 }, .{ "subgroupExclusiveAdd", 350, 349, 349, 2 } };
         for (sg) |g| if (eq(g[0], name)) {

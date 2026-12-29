@@ -51,7 +51,7 @@ pub const conv =
     \\}
 ;
 
-/// The recurrence. State rows are independent, so each lane keeps one row of 128 in registers for the whole batch.
+/// The recurrence. State rows are independent, so two lanes keep one row of 128 in registers for the whole batch.
 /// `ba` is `[beta | alpha]` per token, `ad` is `[a | dt]`.
 pub const state =
     \\local SG;
@@ -64,50 +64,55 @@ pub const state =
     \\buffer(5) float o[];
     \\buffer(6) readonly uint prm[];
     \\void main() {
-    \\  const uint row = wid.x * SG + lidx;
+    \\  const uint row = wid.x * (SG / 2) + sg_lid / 2;
+    \\  const uint side = (sg_lid & 1) * 16;
     \\  const uint head = row / 128;
     \\  const uint kh = head % HK;
     \\  const float a = ad[head];
     \\  const float dt = ad[HK * 2 + head];
-    \\  const uint from = prm[1] * stride + row * 32;
-    \\#rep i 32
+    \\  const uint from = prm[1] * stride + row * 32 + side;
+    \\#rep i 16
     \\  vec4 s$i = st[from + $i];
     \\#end
     \\  for (uint t = 0; t < n_tok; t++) {
     \\    const float beta = 1.0 / (1.0 + exp(-ba[t * (HK * 4) + head]));
     \\    const float al = ba[t * (HK * 4) + HK * 2 + head] + dt;
     \\    const float decay = exp(a * (al > 20.0 ? al : log(1.0 + exp(al))));
-    \\    const uint qi = t * (HK * 128) + kh * 32;
+    \\    const uint qi = t * (HK * 128) + kh * 32 + side;
     \\    const uint ki = qi + HK * 32;
     \\    float sk = 0.0;
     \\    float kk = 0.0;
-    \\#rep i 32
+    \\    float qq = 0.0;
+    \\#rep i 16
     \\    const vec4 k$i = c[ki + $i];
+    \\    const vec4 q$i = c[qi + $i];
+    \\#end
+    \\#rep i 16
     \\    s$i = s$i * decay;
     \\    sk += dot(s$i, k$i);
     \\    kk += dot(k$i, k$i);
-    \\#end
-    \\    const float v = cv[t * (HK * 512) + HK * 256 + row];
-    \\    const float ik = inversesqrt(kk + eps);
-    \\    const float d = (v - sk * ik) * beta * ik;
-    \\    float sq = 0.0;
-    \\    float qq = 0.0;
-    \\#rep i 32
-    \\    const vec4 q$i = c[qi + $i];
-    \\    s$i = s$i + d * c[ki + $i];
-    \\    sq += dot(s$i, q$i);
     \\    qq += dot(q$i, q$i);
     \\#end
-    \\    o[t * (HK * 256) + row] = sq * inversesqrt(qq + eps) * 0.08838834764831845;
+    \\    const vec3 e = subgroupClusteredAdd2(vec3(sk, kk, qq));
+    \\    const float v = cv[t * (HK * 512) + HK * 256 + row];
+    \\    const float ik = inversesqrt(e.y + eps);
+    \\    const float d = (v - e.x * ik) * beta * ik;
+    \\    float sq = 0.0;
+    \\#rep i 16
+    \\    s$i = s$i + d * k$i;
+    \\    sq += dot(s$i, q$i);
+    \\#end
+    \\    sq = subgroupClusteredAdd2(sq);
+    \\    if (side == 0) { o[t * (HK * 256) + row] = sq * inversesqrt(e.z + eps) * 0.08838834764831845; }
     \\#if TRACK
-    \\#rep i 32
-    \\    st[t * stride + row * 32 + $i] = s$i;
+    \\#rep i 16
+    \\    st[t * stride + row * 32 + side + $i] = s$i;
     \\#end
     \\#endif
     \\  }
     \\#if TRACK == 0
-    \\#rep i 32
-    \\  st[row * 32 + $i] = s$i;
+    \\#rep i 16
+    \\  st[row * 32 + side + $i] = s$i;
     \\#end
     \\#endif
     \\}

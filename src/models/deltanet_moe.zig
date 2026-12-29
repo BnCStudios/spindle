@@ -683,7 +683,7 @@ pub const Model = struct {
             try s.sync("dn in");
             try s.c.dispatch(if (s.track) &s.r.pipes.conv_track else &s.r.pipes.conv, &.{ w.proj, d.taps, d.hist, w.conv, w.prm }, bytesOf(&dn.ConvPush{ .n_tok = s.n, .stride = s.stride() }), .{ HK * 128 / sg, 1, 1 });
             try s.sync("dn conv");
-            try s.c.dispatch(if (s.track) &s.r.pipes.state_track else &s.r.pipes.state, &.{ d.state, w.conv, w.conv, w.rates, d.a_dt, w.heads, w.prm }, bytesOf(&dn.StatePush{ .n_tok = s.n, .eps = eps, .stride = s.stride() }), .{ HK * 256 / sg, 1, 1 });
+            try s.c.dispatch(if (s.track) &s.r.pipes.state_track else &s.r.pipes.state, &.{ d.state, w.conv, w.conv, w.rates, d.a_dt, w.heads, w.prm }, bytesOf(&dn.StatePush{ .n_tok = s.n, .eps = eps, .stride = s.stride() }), .{ HK * 512 / sg, 1, 1 });
             try s.sync("dn state");
             // `query` doubles as the gated output here.
             try s.c.dispatch(&s.r.pipes.gate, &.{ w.heads, d.norm, w.proj, w.query }, bytesOf(&dn.GatePush{ .eps = eps }), .{ HK * 2, s.n, 1 });

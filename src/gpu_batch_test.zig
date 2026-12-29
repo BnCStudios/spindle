@@ -566,7 +566,7 @@ fn recurrence(t: *T) !void {
         try t.cmd.begin();
         try t.cmd.dispatch(if (track) &pct else &pc, &.{ d_a, d_w, hist, c, prm }, bytesOf(&dn.ConvPush{ .n_tok = n, .stride = 3 * chans / 4 }), .{ chans / 4 / sg, 1, 1 });
         t.cmd.sync();
-        try t.cmd.dispatch(if (track) &pst else &ps, &.{ st, c, c, d_ba, d_ad, o, prm }, bytesOf(&dn.StatePush{ .n_tok = n, .eps = eps, .stride = @intCast(state.len / 4) }), .{ hk * 256 / sg, 1, 1 });
+        try t.cmd.dispatch(if (track) &pst else &ps, &.{ st, c, c, d_ba, d_ad, o, prm }, bytesOf(&dn.StatePush{ .n_tok = n, .eps = eps, .stride = @intCast(state.len / 4) }), .{ hk * 512 / sg, 1, 1 });
         t.cmd.sync();
         try t.cmd.dispatch(&pg, &.{ o, d_wn, d_a, y }, bytesOf(&dn.GatePush{ .eps = eps }), .{ hk * 2, n, 1 });
         try t.cmd.finishAndRun();
