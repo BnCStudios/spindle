@@ -196,6 +196,7 @@ const Job = struct {
     stream: bool,
     include_usage: bool,
     tools: []const Value = &.{},
+    /// Only a text completion that is not streamed can report probabilities; elsewhere this is 0.
     n_probs: usize,
 };
 
@@ -274,6 +275,7 @@ fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem:
         .n_probs = @trunc(try f.number("n_probs", 0, 0, 64)),
         .reasoning_budget = s.o.reasoning_budget,
     };
+    if (is_chat or job.stream) job.n_probs = 0;
     if (f.get("seed")) |v| {
         if (v != .integer) return f.bad("seed");
         if (v.integer >= 0) job.sampling.seed = @intCast(v.integer);
