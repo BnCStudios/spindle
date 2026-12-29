@@ -6,8 +6,8 @@
 //! equal, so only the 2048-wide output of each mixer and each expert layer is reduced (two reductions per block).
 //!
 //! The n-gram table stays on the host, mapped from its file and kept resident: a token needs only 16 rows of it. (A
-//! private copy would count against the Windows commit limit, which all GPU allocations share.) Token embeddings are
-//! decoded on the CPU for the same reason. Weights are repacked losslessly while loading.
+//! private copy would count against the Windows commit limit, which all GPU allocations share.) Token embeddings stay there
+//! too and are decoded on the CPU. Weights are repacked losslessly while loading.
 //!
 //! Command buffers are recorded once per batch shape. Positions come from a small input buffer, so the decode buffer is
 //! resubmitted unchanged for every token.
@@ -208,6 +208,20 @@ const Rank = struct {
     }
 };
 
+/// A tensor read from its file through the page cache.
+const Mapped = struct {
+    map: Io.File.MemoryMap,
+    bytes: []const u8,
+
+    fn open(io: Io, files: *const shards.Shards, t: shards.Located) !Mapped {
+        const end: usize = @intCast(t.offset + t.bytes);
+        // Pages after the end of the file could not be read.
+        if (end > (try files.files[t.shard].stat(io)).size) return error.Truncated;
+        const map = try files.files[t.shard].createMemoryMap(io, .{ .len = end, .protection = .{ .read = true }, .populate = false });
+        return .{ .map = map, .bytes = map.memory[@intCast(t.offset)..end] };
+    }
+};
+
 const Shape = struct {
     n: u32,
     /// Predictions after no token, the last one, or each one. The last case also keeps the state after each token.
@@ -234,9 +248,8 @@ pub const Model = struct {
     ranks: [2]Rank,
     input: tp.HostMem,
     host_logits: tp.HostMem,
-    embeddings: []u8,
-    table_map: Io.File.MemoryMap,
-    table: []const u8,
+    embeddings: Mapped,
+    table: Mapped,
     /// Decode, full prefill batch, the most recent other shape, draft block, tracked batches of 2 and more, half batch.
     recordings: [5 + MAX_TRACK]Recording,
     /// Which of the two recordings of a draft step comes next: the last one may not be known to have finished yet.
@@ -293,7 +306,6 @@ pub const Model = struct {
             .host_logits = undefined,
             .host_picks = undefined,
             .embeddings = undefined,
-            .table_map = undefined,
             .table = undefined,
             .recordings = undefined,
             .cache = undefined,
@@ -329,12 +341,11 @@ pub const Model = struct {
         errdefer self.host_logits.free();
         self.host_picks = try tp.HostMem.alloc(2 * PICK_STRIDE);
         errdefer self.host_picks.free();
-        self.embeddings = try gpa.alloc(u8, @intCast(emb_t.bytes));
-        errdefer gpa.free(self.embeddings);
-        self.table_map = try files.files[table_t.shard].createMemoryMap(io, .{ .len = @intCast(table_t.offset + table_t.bytes), .protection = .{ .read = true }, .populate = false });
-        errdefer self.table_map.destroy(io);
-        self.table = self.table_map.memory[@intCast(table_t.offset)..];
-        reserveResident(self.table.len + self.embeddings.len);
+        self.embeddings = try .open(io, &files, emb_t);
+        errdefer self.embeddings.map.destroy(io);
+        self.table = try .open(io, &files, table_t);
+        errdefer self.table.map.destroy(io);
+        reserveResident(self.table.bytes.len + self.embeddings.bytes.len);
 
         for (&self.ranks) |*r| {
             r.* = .{ .blocks = try arena.alloc(Block, n_blocks) };
@@ -344,8 +355,8 @@ pub const Model = struct {
         var loader = Loader{ .m = self, .files = &files, .arena = arena };
         defer loader.jobs.deinit(gpa);
         try loader.plan();
-        try loader.bulk(emb_t, self.embeddings);
-        try loader.resident(table_t, self.table);
+        try loader.resident(emb_t, self.embeddings.bytes);
+        try loader.resident(table_t, self.table.bytes);
         for (0..2) |g| try self.prepare(g);
         const wanted = @max(1, if (opts.checkpoints < 2) 1 else opts.sequences);
         const spare = tp.commitAvailable();
@@ -368,7 +379,7 @@ pub const Model = struct {
                 @as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds())) / 1000,
                 self.gpus[0].vram_used >> 20,
                 self.gpus[1].vram_used >> 20,
-                (self.table.len + self.embeddings.len) >> 20,
+                (self.table.bytes.len + self.embeddings.bytes.len) >> 20,
                 n_seq,
                 opts.context,
                 (tp.commitAvailable() orelse 0) >> 20,
@@ -392,8 +403,8 @@ pub const Model = struct {
         self.input.free();
         self.host_logits.free();
         self.host_picks.free();
-        gpa.free(self.embeddings);
-        self.table_map.destroy(self.io);
+        self.embeddings.map.destroy(self.io);
+        self.table.map.destroy(self.io);
         self.cache.deinit(gpa);
         self.tok.deinit();
         self.arena.deinit();
@@ -1117,11 +1128,11 @@ pub const Model = struct {
         const heads = self.ngrams.heads();
         for (toks, 0..) |t, i| {
             if (t >= self.n_vocab) return error.InvalidToken;
-            try quant.dequantRow(self.embed_type, self.embeddings[t * row ..][0..row], emb[i * EMBD ..][0..EMBD]);
+            try quant.dequantRow(self.embed_type, self.embeddings.bytes[t * row ..][0..row], emb[i * EMBD ..][0..EMBD]);
             const p = pos + i;
             self.ngrams.rows(.{ t, if (p > 0) all[p - 1] else null, if (p > 1) all[p - 2] else null }, &cells);
             for (cells[0..heads], 0..) |c, h| {
-                try quant.dequantRow(self.table_type, self.table[@as(usize, @intCast(c)) * cell ..][0..cell], ngr[i * EMBD + h * dim ..][0..dim]);
+                try quant.dequantRow(self.table_type, self.table.bytes[@as(usize, @intCast(c)) * cell ..][0..cell], ngr[i * EMBD + h * dim ..][0..dim]);
             }
         }
     }
@@ -1235,7 +1246,7 @@ pub const Model = struct {
         try self.prepareRecording(rec, .{ .n = 1, .logits = .last, .kind = .draft });
         self.setParameters(pos, hidden_row);
         const row = pack.nativeBytes(self.embed_type, EMBD);
-        try quant.dequantRow(self.embed_type, self.embeddings[id * row ..][0..row], self.input.slice(f32, EMB_AT, EMBD));
+        try quant.dequantRow(self.embed_type, self.embeddings.bytes[id * row ..][0..row], self.input.slice(f32, EMB_AT, EMBD));
         try self.submit(rec);
         var best: struct { id: u32, logit: f32, sum: f32 } = .{ .id = 0, .logit = -std.math.inf(f32), .sum = 0 };
         for (0..2) |g| {
@@ -1513,7 +1524,6 @@ const Job = union(enum) {
         rows: usize,
         dst: [2]Matrix,
     },
-    bytes: struct { src: shards.Located, off: u64, dst: []u8 },
     /// Part of a mapped file to bring into memory.
     pages: struct { src: shards.Located, off: u64, mem: []const u8 },
 };
@@ -1580,7 +1590,6 @@ const Loader = struct {
     /// File position of a job's first read; jobs run in this order to keep the disk sequential.
     fn place(job: Job) [2]u64 {
         return switch (job) {
-            .bytes => |b| .{ b.src.shard, b.src.offset + b.off },
             .pages => |b| .{ b.src.shard, b.src.offset + b.off },
             .matrix => |x| blk: {
                 const s = x.srcs[x.pieces[0].src];
@@ -1593,15 +1602,6 @@ const Loader = struct {
         const x = place(a);
         const y = place(b);
         return if (x[0] != y[0]) x[0] < y[0] else x[1] < y[1];
-    }
-
-    fn bulk(l: *Loader, src: shards.Located, dst: []u8) !void {
-        const chunk = 64 << 20;
-        var off: usize = 0;
-        while (off < dst.len) : (off += chunk) {
-            const n = @min(chunk, dst.len - off);
-            try l.jobs.append(l.m.gpa, .{ .bytes = .{ .src = src, .off = off, .dst = dst[off..][0..n] } });
-        }
     }
 
     fn resident(l: *Loader, src: shards.Located, mem: []const u8) !void {
@@ -1840,7 +1840,6 @@ const Loader = struct {
 
     fn execute(l: *Loader, job: Job) !void {
         switch (job) {
-            .bytes => |b| try l.read(b.src, b.off, b.dst),
             .pages => |p| {
                 // Large sequential reads fill the file cache far faster than page faults; the mapping shares its pages.
                 const buf = try std.heap.page_allocator.alloc(u8, 16 << 20);
