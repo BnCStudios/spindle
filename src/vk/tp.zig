@@ -299,6 +299,8 @@ pub const Cmd = struct {
     labels: std.ArrayList([]const u8) = .empty,
     profile: bool = false,
     n_dispatch: u32 = 0,
+    /// Submitted, and not known to have finished.
+    pending: bool = false,
 
     pub const Options = struct { max_sets: u32 = 2048, profile: bool = false };
 
@@ -316,6 +318,7 @@ pub const Cmd = struct {
     }
 
     pub fn deinit(self: *Cmd) void {
+        self.wait() catch {};
         const c = &self.gpu.ctx;
         if (self.queries != 0) self.gpu.vkDestroyQueryPool(c.device, self.queries, null);
         if (self.fence != 0) c.vkDestroyFence(c.device, self.fence, null);
@@ -326,6 +329,7 @@ pub const Cmd = struct {
     }
 
     pub fn begin(self: *Cmd) !void {
+        try self.wait();
         const c = &self.gpu.ctx;
         if (c.vkResetDescriptorPool(c.device, self.desc, 0) != rt.VK_SUCCESS) return error.VulkanFailed;
         if (c.vkBeginCommandBuffer(self.buf, &.{ .flags = 0 }) != rt.VK_SUCCESS) return error.VulkanFailed;
@@ -352,6 +356,7 @@ pub const Cmd = struct {
 
     /// Raw timestamps, one per mark.
     pub fn timestamps(self: *Cmd, out: []u64) ![]u64 {
+        try self.wait();
         const n = self.n_query;
         if (self.gpu.vkGetQueryPoolResults(self.gpu.ctx.device, self.queries, 0, n, n * 8, out.ptr, 8, 3) != rt.VK_SUCCESS) return error.VulkanFailed;
         return out[0..n];
@@ -408,7 +413,9 @@ pub const Cmd = struct {
         self.gpu.ctx.vkCmdPipelineBarrier(self.buf, st, st, 0, 1, &b, 0, null, 0, null);
     }
 
+    /// Submits the recorded work, once the last submission of it has finished.
     pub fn submit(self: *Cmd) !void {
+        try self.wait();
         const c = &self.gpu.ctx;
         if (c.vkResetFences(c.device, 1, &self.fence) != rt.VK_SUCCESS) return error.VulkanFailed;
         const rc = c.vkQueueSubmit(c.queue, 1, &.{ .pCommandBuffers = &self.buf }, self.fence);
@@ -416,9 +423,12 @@ pub const Cmd = struct {
             std.debug.print("{s}: submit failed with {d}\n", .{ c.deviceName(), rc });
             return if (rc == -4) error.DeviceLost else error.VulkanFailed;
         }
+        self.pending = true;
     }
 
     pub fn wait(self: *Cmd) !void {
+        if (!self.pending) return;
+        self.pending = false;
         const c = &self.gpu.ctx;
         const rc = c.vkWaitForFences(c.device, 1, &self.fence, 1, 20 * std.time.ns_per_s);
         if (rc != rt.VK_SUCCESS) {
@@ -584,6 +594,13 @@ pub const AllReduce = struct {
         const cs = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         g.ctx.vkCmdPipelineBarrier(cmd.buf, cs, HOST_STAGE, 0, 1, &flush, 0, null, 0, null);
         g.vkCmdSetEvent(cmd.buf, self.ready[me][idx], 0x10000); // ALL_COMMANDS
+    }
+
+    /// Uses exchange `idx` to tell the CPU that everything before is done and visible to it. That is known sooner this way
+    /// than from a fence.
+    pub fn signal(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32) void {
+        cmd.barrier();
+        self.publish(cmd, me, idx);
     }
 
     /// Waits for the peer's values of exchange `idx`, but not for earlier work of this GPU.

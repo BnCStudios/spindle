@@ -235,7 +235,9 @@ pub const Model = struct {
     table_map: Io.File.MemoryMap,
     table: []const u8,
     /// Decode, full prefill batch, the most recent other shape, draft block, tracked batches of 2 and more, half batch.
-    recordings: [4 + MAX_TRACK]Recording,
+    recordings: [5 + MAX_TRACK]Recording,
+    /// Which of the two recordings of a draft step comes next: the last one may not be known to have finished yet.
+    turn: u1 = 0,
     host_picks: tp.HostMem,
     /// Tokens of the last tracked batch and the row of the last one that belongs to the sequence.
     ahead: struct { toks: [MAX_TRACK]u32 = undefined, n: usize = 0, row: usize = 0 } = .{},
@@ -316,7 +318,7 @@ pub const Model = struct {
         errdefer self.gpus[1].deinit();
         self.tiles = opts.matrices and self.gpus[0].ctx.matrices and self.gpus[1].ctx.matrices;
         const n_blocks = @min(opts.blocks orelse sp.trunkBlocks(), sp.trunkBlocks());
-        self.ar = try tp.AllReduce.init(gpa, &self.gpus, MAX_BATCH * EMBD, 4 * n_blocks + 4);
+        self.ar = try tp.AllReduce.init(gpa, &self.gpus, MAX_BATCH * EMBD, 4 * n_blocks + 5);
         errdefer self.ar.deinit();
         self.input = try tp.HostMem.alloc(INPUT_BYTES);
         errdefer self.input.free();
@@ -831,8 +833,14 @@ pub const Model = struct {
             try s.c.mark("reduce");
         }
 
+        /// Lets the CPU go on. There must be no exchanges after this.
+        fn signal(s: *Recorder) void {
+            s.m.ar.signal(s.c, s.g, s.op);
+            s.op += 1;
+        }
+
         fn stop(s: *Recorder) !u32 {
-            s.c.barrier();
+            s.signal();
             try s.c.end();
             return s.op;
         }
@@ -1042,11 +1050,13 @@ pub const Model = struct {
                 c.copy(from.sub(0, lead * 4), to.sub(g * lead * 4, lead * 4));
                 c.copy(from.sub(lead * 4, (half - lead) * 4), to.sub((2 * lead + g * (half - lead)) * 4, (half - lead) * 4));
             }
-            c.barrier();
+            // What follows is only for the next batch, which will wait for it on the GPU.
+            if (!split) s.signal() else c.barrier();
             try c.mark("output");
         }
         s.split = split;
         if (r.draft) |*d| try s.draftKeys(d);
+        if (split or rows == 0) return s.stop();
         c.barrier();
         try c.end();
         return s.op;
@@ -1080,10 +1090,8 @@ pub const Model = struct {
         try s.product(2048, r.output, w.x, w.vocab, .{ .n_tok = 1, .rows = lead }, 1);
         try s.sync("output");
         try c.dispatch(&r.pipes.draft_pick, &.{ w.vocab, r.picks.sub(s.g * PICK_STRIDE, PICK_STRIDE) }, bytesOf(&dh.PickPush{ .rows = lead }), .{ 1, 1, 1 });
-        c.barrier();
         try c.mark("output");
-        try c.end();
-        return s.op;
+        return s.stop();
     }
 
     // --- evaluation --------------------------------------------------------------------------------------------------
@@ -1157,10 +1165,10 @@ pub const Model = struct {
         try self.ar.arm(rec.ops);
         try rec.cmd[0].submit();
         try rec.cmd[1].submit();
-        const relayed = self.ar.relay(self.io, rec.ops);
-        try rec.cmd[0].wait();
-        try rec.cmd[1].wait();
-        try relayed;
+        self.ar.relay(self.io, rec.ops) catch |e| {
+            for (&rec.cmd) |*c| try c.wait();
+            return e;
+        };
     }
 
     /// Appends tokens to the sequence. Afterwards `logits()` holds the prediction after the last one, if requested.
@@ -1234,7 +1242,8 @@ pub const Model = struct {
 
     /// The draft block's choice after token `id` at `pos`, given the row of `Work.hidden` for the token before.
     fn draftStep(self: *Model, id: u32, pos: usize, hidden_row: usize) !struct { id: u32, p: f32 } {
-        const rec = &self.recordings[3];
+        const rec = &self.recordings[if (self.turn == 0) 3 else self.recordings.len - 2];
+        self.turn ^= 1;
         try self.prepareRecording(rec, .{ .n = 1, .logits = .last, .kind = .draft });
         self.setParameters(pos, hidden_row);
         const row = pack.nativeBytes(self.embed_type, EMBD);
