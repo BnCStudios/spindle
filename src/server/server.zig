@@ -25,6 +25,8 @@ const MAX_CONNECTIONS = 128;
 const MAX_QUEUE = 64;
 /// A shorter shared prefix is cheaper to evaluate again than to split off.
 const MIN_MARK_GAP = 64;
+/// The usage chunk has an empty list here. An empty byte array would become a string.
+const NO_CHOICES = [0]u32{};
 
 const Server = struct {
     gpa: Allocator,
@@ -57,8 +59,18 @@ const Server = struct {
     }
 };
 
+/// The first use of each buffer and command recording is slow. This takes that time before the first request.
+fn warmUp(model: *engine.Model) !void {
+    var ids: [512]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i * 97 % model.n_vocab);
+    try model.eval(&ids, true);
+    for (ids[0..32]) |id| try model.eval(&.{id}, true);
+    try model.reset();
+}
+
 pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Writer) !void {
     var s = Server{ .gpa = gpa, .io = io, .model = model, .o = o, .controls = try .find(&model.tok), .log = log };
+    try warmUp(model);
     const address = try Io.net.IpAddress.parseIp4(o.host, o.port);
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
@@ -512,6 +524,12 @@ const Generation = struct {
             try m.eval(job.ids[m.position()..mark], false);
             try m.save();
         };
+        // The same prompt sent again needs a checkpoint before its end. Evaluation splits here anyway.
+        const whole = (job.ids.len - m.position() - 1) / engine.MAX_BATCH * engine.MAX_BATCH;
+        if (whole > 0) {
+            try m.eval(job.ids[m.position()..][0..whole], false);
+            try m.save();
+        }
         try m.eval(job.ids[m.position()..], true);
         try m.save();
         const t1 = Io.Timestamp.now(io, .awake);
@@ -586,7 +604,7 @@ const Generation = struct {
                 .object = if (g.job.chat) @as([]const u8, "chat.completion.chunk") else "text_completion",
                 .created = g.created,
                 .model = g.s.o.alias,
-                .choices = [0]u8{},
+                .choices = NO_CHOICES,
                 .usage = usage,
                 .timings = timings,
             }, .{}));
@@ -649,6 +667,12 @@ fn completeUtf8(s: []const u8) usize {
 fn validUtf8(arena: Allocator, s: []const u8) ![]const u8 {
     if (std.unicode.utf8ValidateSlice(s)) return arena.dupe(u8, s);
     return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(s)});
+}
+
+test "the usage chunk has an empty list of choices" {
+    const text = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .choices = NO_CHOICES }, .{});
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("{\"choices\":[]}", text);
 }
 
 test "partial characters are held back" {
