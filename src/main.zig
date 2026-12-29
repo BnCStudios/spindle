@@ -12,7 +12,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     var stdout_buf: [8192]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf); // also appends to a redirected log
     const out = &stdout_w.interface;
     defer out.flush() catch {};
 
