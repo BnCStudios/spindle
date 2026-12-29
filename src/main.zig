@@ -72,6 +72,27 @@ pub fn main(init: std.process.Init) !void {
         return gpu_test.allReduce(gpa, io, out, ids);
     }
 
+    if (std.mem.eql(u8, cmd, "tokenize")) {
+        if (args.len != 4) return error.InvalidArguments;
+        const buf = try gpa.alloc(u8, HEADER_READ_BYTES);
+        defer gpa.free(buf);
+        const file = try std.Io.Dir.cwd().openFile(io, args[2], .{});
+        defer file.close(io);
+        const bytes = buf[0..try file.readPositionalAll(io, buf, 0)];
+        const header = try gpa.create(gguf.Header);
+        defer gpa.destroy(header);
+        try gguf.parseInto(bytes, header);
+        var tok = try spindle.text.bpe.Tokenizer.loadFromGgufBytes(gpa, bytes, model_spec.tokenizerConfig(header));
+        defer tok.deinit();
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, args[3], gpa, .limited(16 << 20));
+        defer gpa.free(text);
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(gpa);
+        try tok.encodeWithControls(gpa, text, &ids);
+        for (ids.items) |id| try out.print("{d} ", .{id});
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "inspect")) {
         if (args.len < 3) {
             try out.print("usage: spindle inspect <path.gguf>\n", .{});

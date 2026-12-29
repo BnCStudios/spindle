@@ -1,5 +1,6 @@
 const std = @import("std");
 const gguf = @import("../format/gguf.zig");
+const bpe = @import("../text/bpe.zig");
 
 // Wire names used only for GGUF metadata matching.
 const dense_swa_key = "muse-glimmer";
@@ -118,8 +119,19 @@ pub const DeltaNetMoeSpec = struct {
     hc_count: u32,
     hc_low_rank: u32,
     indexer_top_k: u32,
+    /// Trailing prediction blocks that ordinary decoding does not use.
+    extra_blocks: u32,
+    rms_eps: f32,
     split_no: u32,
     split_count: u32,
+
+    /// Tokenizer rules that go with this architecture.
+    pub const tokenizer: bpe.Config = .{ .split = .unicode_words, .whole_chunks = true };
+
+    /// Blocks evaluated per token.
+    pub fn trunkBlocks(self: DeltaNetMoeSpec) u32 {
+        return self.block_count - self.extra_blocks;
+    }
 
     pub fn fromHeader(h: *const gguf.Header) ?DeltaNetMoeSpec {
         const arch = h.getString("general.architecture") orelse return null;
@@ -142,15 +154,86 @@ pub const DeltaNetMoeSpec = struct {
             .hc_count = count(h, deltanet_moe_key ++ ".hyper_connection.count", 0) catch return null,
             .hc_low_rank = count(h, deltanet_moe_key ++ ".hyper_connection.low_rank", 0) catch return null,
             .indexer_top_k = count(h, deltanet_moe_key ++ ".attention.indexer.top_k", 0) catch return null,
+            .extra_blocks = count(h, deltanet_moe_key ++ ".nextn_predict_layers", 0) catch return null,
+            .rms_eps = @floatCast(h.getF64(deltanet_moe_key ++ ".attention.layer_norm_rms_epsilon") orelse 1e-6),
             .split_no = count(h, "split.no", 0) catch return null,
             .split_count = count(h, "split.count", 1) catch return null,
         };
         if (result.full_attention_interval == 0 or !validHeads(result.n_head, result.n_head_kv) or
-            result.head_dim_k != 256 or result.head_dim_v != 256 or
+            result.head_dim_k != 256 or result.head_dim_v != 256 or result.extra_blocks >= result.block_count or
             result.rope_dim > 64 or result.rope_dim % 2 != 0) return null;
         return result;
     }
 };
+
+/// Hashed n-gram embeddings: every token looks up one table row per (n-gram length, head).
+pub const NgramSpec = struct {
+    pub const ORDERS = 3;
+    pub const MAX_HEADS = 32;
+
+    layer: u32,
+    heads_per_order: u32,
+    dim: u32,
+    /// Resets the n-gram context.
+    boundary_token: u32,
+    multipliers: [ORDERS]u64,
+    /// Hash modulus and first table row per head.
+    sizes: [MAX_HEADS]u64,
+    offsets: [MAX_HEADS]u64,
+
+    /// `bytes` is the buffer `h` was parsed from.
+    pub fn fromHeader(h: *const gguf.Header, bytes: []const u8) !NgramSpec {
+        const key = deltanet_moe_key ++ ".ple.";
+        var s: NgramSpec = .{
+            .layer = undefined,
+            .heads_per_order = try count(h, key ++ "heads_per_ngram", null),
+            .dim = try count(h, deltanet_moe_key ++ ".embedding_length_per_layer_input", null),
+            .boundary_token = try count(h, key ++ "eos_token_id", null),
+            .multipliers = undefined,
+            .sizes = @splat(0),
+            .offsets = @splat(0),
+        };
+        if (try count(h, key ++ "ngram_size", null) != ORDERS or try count(h, key ++ "conv_kernel", null) != 4) return error.UnsupportedShape;
+        var layers: [1]u64 = undefined;
+        if ((try h.readIntArray(bytes, key ++ "layers", &layers) orelse return error.MissingMetadata).len != 1) return error.UnsupportedShape;
+        s.layer = std.math.cast(u32, layers[0]) orelse return error.UnsupportedShape;
+        const n = std.math.mul(u32, s.heads_per_order, ORDERS - 1) catch return error.UnsupportedShape;
+        if (n == 0 or n > MAX_HEADS) return error.UnsupportedShape;
+        const m = try h.readIntArray(bytes, key ++ "layer_multipliers", &s.multipliers) orelse return error.MissingMetadata;
+        const v = try h.readIntArray(bytes, key ++ "head_vocab_sizes", &s.sizes) orelse return error.MissingMetadata;
+        const o = try h.readIntArray(bytes, key ++ "head_offsets", &s.offsets) orelse return error.MissingMetadata;
+        if (m.len != ORDERS or v.len != n or o.len != n) return error.UnsupportedShape;
+        for (v) |x| if (x == 0) return error.UnsupportedShape;
+        return s;
+    }
+
+    pub fn heads(s: *const NgramSpec) usize {
+        return s.heads_per_order * (ORDERS - 1);
+    }
+
+    /// Table rows of the token `ctx[0]`, preceded by `ctx[1]`, `ctx[2]` (null before the start of the text).
+    pub fn rows(s: *const NgramSpec, ctx: [ORDERS]?u32, out: []u64) void {
+        var seen: [ORDERS]u64 = undefined;
+        var cut = false;
+        for (ctx, &seen, 0..) |c, *o, i| {
+            if (i > 0 and (c == null or c.? == s.boundary_token)) cut = true;
+            o.* = if (cut) s.boundary_token else c.?;
+        }
+        var mixed = seen[0] *% s.multipliers[0];
+        for (1..ORDERS) |n| {
+            mixed ^= seen[n] *% s.multipliers[n];
+            for (0..s.heads_per_order) |g| {
+                const h = (n - 1) * s.heads_per_order + g;
+                out[h] = mixed % s.sizes[h] + s.offsets[h];
+            }
+        }
+    }
+};
+
+/// Tokenizer rules of the architecture named in the header.
+pub fn tokenizerConfig(h: *const gguf.Header) bpe.Config {
+    return if (detectArch(h) == .deltanet_moe) DeltaNetMoeSpec.tokenizer else .{};
+}
 
 pub const DeltaNetGqaSpec = struct {
     n_layer: usize,
@@ -267,6 +350,20 @@ test "Dense SWA 64K FP16 KV budget equals 910 MiB" {
     try std.testing.expectEqual(@as(u64, 832 * 1024 * 1024), kv.global_bytes);
     try std.testing.expectEqual(@as(u64, 78 * 1024 * 1024), kv.swa_bytes);
     try std.testing.expectEqual(@as(u64, 910 * 1024 * 1024), kv.total_bytes);
+}
+
+test "n-gram rows reset at the boundary token" {
+    var s = NgramSpec{ .layer = 1, .heads_per_order = 1, .dim = 128, .boundary_token = 9, .multipliers = .{ 3, 5, 7 }, .sizes = @splat(0), .offsets = @splat(0) };
+    s.sizes[0..2].* = .{ 100, 101 };
+    s.offsets[1] = 1000;
+    var a: [2]u64 = undefined;
+    s.rows(.{ 4, 6, 8 }, &a);
+    try std.testing.expectEqual([2]u64{ (12 ^ 30) % 100, (12 ^ 30 ^ 56) % 101 + 1000 }, a);
+    s.rows(.{ 9, 9, 8 }, &a);
+    try std.testing.expectEqual([2]u64{ (27 ^ 45) % 100, (27 ^ 45 ^ 63) % 101 + 1000 }, a);
+    var b: [2]u64 = undefined;
+    s.rows(.{ 9, null, null }, &b);
+    try std.testing.expectEqual(a, b);
 }
 
 test "detect hybrid DeltaNet and GQA from GGUF architecture metadata" {

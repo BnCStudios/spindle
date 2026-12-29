@@ -6,6 +6,7 @@ pub const format = struct {
     pub const quant = @import("format/quant.zig");
     pub const quant_pack = @import("format/quant_pack.zig");
     pub const quant_tables = @import("format/quant_tables.zig");
+    pub const shards = @import("format/shards.zig");
 };
 pub const text = struct {
     pub const bpe = @import("text/bpe.zig");
@@ -48,6 +49,7 @@ test {
     _ = format.ggml_asr;
     _ = format.quant;
     _ = format.quant_pack;
+    _ = format.shards;
     _ = text.bpe;
     _ = text.unicode_class;
     _ = audio.log_mel;
