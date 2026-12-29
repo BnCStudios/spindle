@@ -17,10 +17,10 @@ pub const gate =
     \\buffer(5) vec4 pn[];
     \\void main() {
     \\  const uint t = wid.x;
-    \\  const uint at = sg_lid * NV;
+    \\  const uint at = sg_lid;
     \\  float vv = 0.0;
     \\#rep i NV
-    \\  const vec4 v$i = val[t * 512 + at + $i];
+    \\  const vec4 v$i = val[t * 512 + at + $i * SG];
     \\  vv += dot(v$i, v$i);
     \\#end
     \\  vv = subgroupAdd(vv) / 2048.0;
@@ -31,11 +31,11 @@ pub const gate =
     \\    float rr = 0.0;
     \\    float kr = 0.0;
     \\#rep i NV
-    \\    const vec4 k$i = key[b + $i];
-    \\    const vec4 r$i = res[b + $i];
+    \\    const vec4 k$i = key[b + $i * SG];
+    \\    const vec4 r$i = res[b + $i * SG];
     \\    kk += dot(k$i, k$i);
     \\    rr += dot(r$i, r$i);
-    \\    kr += dot(k$i * nw[w + $i], r$i * nw[2048 + w + $i]);
+    \\    kr += dot(k$i * nw[w + $i * SG], r$i * nw[2048 + w + $i * SG]);
     \\#end
     \\    const vec3 e = subgroupAdd(vec3(kk, rr, kr));
     \\    const float m = e.z * inversesqrt(e.x / 2048.0 + eps) * inversesqrt(e.y / 2048.0 + eps) * 0.022097086912079608;
@@ -43,7 +43,7 @@ pub const gate =
     \\    const float n = gt * inversesqrt(gt * gt * vv + eps);
     \\    if (sg_lid == 0) { g[t * 4 + s] = gt; }
     \\#rep i NV
-    \\    pn[b + $i] = v$i * n * nw[4096 + w + $i];
+    \\    pn[b + $i * SG] = v$i * n * nw[4096 + w + $i * SG];
     \\#end
     \\  }
     \\}

@@ -99,7 +99,7 @@ pub const mix =
     \\  const float w$r = wt[t * 8 + $r];
     \\#end
     \\#rep i NV
-    \\  const uint d$i = sg_lid * NV + $i;
+    \\  const uint d$i = sg_lid + $i * SG;
     \\  vec4 a$i = g * sh[t * 512 + d$i];
     \\#rep r 8
     \\  a$i += w$r * o[(t * 8 + $r) * 512 + d$i];

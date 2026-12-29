@@ -27,22 +27,23 @@ pub const source =
     \\vec4 half4(uvec2 w) { return vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y); }
     \\void main() {
     \\  const uint t = t0 + wid.x;
-    \\  const uint at = sg_lid * NV;
+    // Consecutive lanes read consecutive vectors, so one load instruction touches few cache lines.
+    \\  const uint at = sg_lid;
     \\#if INIT
     \\#rep i NV
-    \\  const vec4 o$i = mine[t * 512 + at + $i];
+    \\  const vec4 o$i = mine[t * 512 + at + $i * SG];
     \\#end
     \\#endif
     \\#if COMBINE
     \\#rep i NV
     \\#if PEER
     \\#if HALF
-    \\  const vec4 o$i = half4(pack4(clamp(mine[t * 512 + at + $i], vec4(-65504.0), vec4(65504.0)))) + half4(peer[t * 512 + at + $i]);
+    \\  const vec4 o$i = half4(pack4(clamp(mine[t * 512 + at + $i * SG], vec4(-65504.0), vec4(65504.0)))) + half4(peer[t * 512 + at + $i * SG]);
     \\#else
-    \\  const vec4 o$i = mine[t * 512 + at + $i] + peer[t * 512 + at + $i];
+    \\  const vec4 o$i = mine[t * 512 + at + $i * SG] + peer[t * 512 + at + $i * SG];
     \\#endif
     \\#else
-    \\  const vec4 o$i = mine[t * 512 + at + $i];
+    \\  const vec4 o$i = mine[t * 512 + at + $i * SG];
     \\#endif
     \\#end
     \\#endif
@@ -55,14 +56,14 @@ pub const source =
     \\#rep i NV
     \\#if INIT
     \\  const vec4 r$s_$i = o$i;
-    \\  res[b$s + $i] = r$s_$i;
+    \\  res[b$s + $i * SG] = r$s_$i;
     \\#endif
     \\#if COMBINE
-    \\  const vec4 r$s_$i = res[b$s + $i] + o$i * w$s;
-    \\  res[b$s + $i] = r$s_$i;
+    \\  const vec4 r$s_$i = res[b$s + $i * SG] + o$i * w$s;
+    \\  res[b$s + $i * SG] = r$s_$i;
     \\#endif
     \\#if PLAIN
-    \\  const vec4 r$s_$i = res[b$s + $i];
+    \\  const vec4 r$s_$i = res[b$s + $i * SG];
     \\#endif
     \\#end
     \\#if NORM
@@ -72,7 +73,7 @@ pub const source =
     \\#end
     \\  const float k$s = inversesqrt(subgroupAdd(e$s) / 2048.0 + eps);
     \\#rep i NV
-    \\  xn[(wid.x * 4 + $s) * 512 + at + $i] = r$s_$i * k$s * gamma[$s * 512 + at + $i];
+    \\  xn[(wid.x * 4 + $s) * 512 + at + $i * SG] = r$s_$i * k$s * gamma[$s * 512 + at + $i * SG];
     \\#end
     \\#endif
     \\#end
