@@ -170,9 +170,9 @@ pub const source =
     \\void main() {
     \\#if LUT
     // Bytes of the shared 16-entry codebook, biased by 127.
-    \\  if (sg_lid < 16) {
-    \\    const uint lw = sg_lid < 8 ? (sg_lid < 4 ? 0x3e2c1700 : 0x75695c4e) : (sg_lid < 12 ? 0xa5988c80 : 0xf0d8c4b4);
-    \\    lut[sg_lid] = float((lw >> (8 * (sg_lid & 3))) & 255) - 127.0;
+    \\  if (lidx < 16) {
+    \\    const uint lw = lidx < 8 ? (lidx < 4 ? 0x3e2c1700 : 0x75695c4e) : (lidx < 12 ? 0xa5988c80 : 0xf0d8c4b4);
+    \\    lut[lidx] = float((lw >> (8 * (lidx & 3))) & 255) - 127.0;
     \\  }
     \\  barrier();
     \\#endif
@@ -262,7 +262,8 @@ pub const source =
     \\  for (uint i = 0; i < RPW; i += RP) {
     \\    const uint r = wid.x * RPW + i + rsub;
     \\#rep m M
-    \\    const uint row$m = base + r + $m * rows;
+    // The last workgroup may have more places than there are rows left. Their results are dropped.
+    \\    const uint row$m = base + min(r, rows - 1) + $m * rows;
     \\#rep k K
     \\    float a$k_$m = 0.0;
     \\#end

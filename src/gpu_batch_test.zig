@@ -246,11 +246,11 @@ fn products(t: *T, ty: Type) !void {
 /// Speculative decoding relies on it: the products of a token do not depend on the other tokens of its batch.
 fn sameBits(t: *T) !void {
     const n = 7;
-    const rows = 24;
-    for (pack.all_types) |ty| for ([_]mm.Mode{ .plain, .expert_in, .stream_down, .mix_streams }) |mode| {
+    // The second number of rows leaves places in the last workgroup free.
+    for ([_]u32{ 24, 28 }, [_]u32{ 8, 12 }) |rows, rows_per_wg| for (pack.all_types) |ty| for ([_]mm.Mode{ .plain, .expert_in, .stream_down, .mix_streams }) |mode| {
         const streams_in: u32 = if (mode == .stream_down) 4 else 1;
         const cols: u32 = if (mode == .mix_streams) 256 else 2048;
-        const o = mm.Options{ .ty = ty, .mode = mode, .cols = cols, .k = 4, .rows_per_wg = 8, .group = .dense };
+        const o = mm.Options{ .ty = ty, .mode = mode, .cols = cols, .k = 4, .rows_per_wg = rows_per_wg, .group = .dense };
         const p = try t.matmul(o);
         const m = try t.matrix(ty, 4 * rows, cols);
         const width = streams_in * cols;
