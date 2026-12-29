@@ -3,9 +3,9 @@
 //! The share is `HK` key heads and `2 HK` value heads of 128 dimensions; value head `h` uses key head `h % HK`.
 //! `proj` holds `[q | k | v | z]` per token.
 //!
-//! State and history exist in several versions, `stride` vectors apart. A batch starts from version `prm[1]`. With
-//! `TRACK` it leaves the state after its token `t` in version `t`, so that a tail of the batch can be taken back;
-//! otherwise it leaves only the final state, in version 0.
+//! State and history exist in several versions, `stride` vectors apart. `prm` (see `batch_rows`) tells which one a run of
+//! tokens starts from. With `TRACK` a batch may have several runs and keeps the state after each token, so that the last
+//! tokens of a run can be taken back; otherwise it keeps only the final state.
 pub const ConvPush = extern struct { n_tok: u32, stride: u32 };
 pub const StatePush = extern struct { n_tok: u32, eps: f32, stride: u32 };
 pub const GatePush = extern struct { eps: f32 };
@@ -26,11 +26,19 @@ pub const conv =
     \\  const vec4 w1 = w[c * 4 + 1];
     \\  const vec4 w2 = w[c * 4 + 2];
     \\  const vec4 w3 = w[c * 4 + 3];
-    \\  const uint from = prm[1] * stride + c;
+    \\  const uint from = prm[2] * stride + c;
     \\  vec4 p0 = hist[from];
     \\  vec4 p1 = hist[HK * 128 + from];
     \\  vec4 p2 = hist[HK * 256 + from];
     \\  for (uint t = 0; t < n_tok; t++) {
+    \\#if TRACK
+    \\    const uint load = prm[t * 8 + 2];
+    \\    if (t > 0 && load != 0xffffffff) {
+    \\      p0 = hist[load * stride + c];
+    \\      p1 = hist[load * stride + HK * 128 + c];
+    \\      p2 = hist[load * stride + HK * 256 + c];
+    \\    }
+    \\#endif
     \\    const vec4 x = a[t * (HK * 192) + c];
     \\    const vec4 y = w0 * p0 + w1 * p1 + w2 * p2 + w3 * x;
     \\    o[t * (HK * 128) + c] = y / (vec4(1.0) + exp(-y));
@@ -38,15 +46,17 @@ pub const conv =
     \\    p1 = p2;
     \\    p2 = x;
     \\#if TRACK
-    \\    hist[t * stride + c] = p0;
-    \\    hist[t * stride + HK * 128 + c] = p1;
-    \\    hist[t * stride + HK * 256 + c] = p2;
+    \\    const uint to = prm[t * 8 + 3] * stride + c;
+    \\    hist[to] = p0;
+    \\    hist[to + HK * 128] = p1;
+    \\    hist[to + HK * 256] = p2;
     \\#endif
     \\  }
     \\#if TRACK == 0
-    \\  hist[c] = p0;
-    \\  hist[HK * 128 + c] = p1;
-    \\  hist[HK * 256 + c] = p2;
+    \\  const uint to = prm[(n_tok - 1) * 8 + 3] * stride + c;
+    \\  hist[to] = p0;
+    \\  hist[to + HK * 128] = p1;
+    \\  hist[to + HK * 256] = p2;
     \\#endif
     \\}
 ;
@@ -70,11 +80,19 @@ pub const state =
     \\  const uint kh = head % HK;
     \\  const float a = ad[head];
     \\  const float dt = ad[HK * 2 + head];
-    \\  const uint from = prm[1] * stride + row * 32 + side;
+    \\  const uint from = prm[2] * stride + row * 32 + side;
     \\#rep i 16
     \\  vec4 s$i = st[from + $i];
     \\#end
     \\  for (uint t = 0; t < n_tok; t++) {
+    \\#if TRACK
+    \\    const uint load = prm[t * 8 + 2];
+    \\    if (t > 0 && load != 0xffffffff) {
+    \\#rep i 16
+    \\      s$i = st[load * stride + row * 32 + side + $i];
+    \\#end
+    \\    }
+    \\#endif
     \\    const float beta = 1.0 / (1.0 + exp(-ba[t * (HK * 4) + head]));
     \\    const float al = ba[t * (HK * 4) + HK * 2 + head] + dt;
     \\    const float decay = exp(a * (al > 20.0 ? al : log(1.0 + exp(al))));
@@ -106,13 +124,13 @@ pub const state =
     \\    if (side == 0) { o[t * (HK * 256) + row] = sq * inversesqrt(e.z + eps) * 0.08838834764831845; }
     \\#if TRACK
     \\#rep i 16
-    \\    st[t * stride + row * 32 + side + $i] = s$i;
+    \\    st[prm[t * 8 + 3] * stride + row * 32 + side + $i] = s$i;
     \\#end
     \\#endif
     \\  }
     \\#if TRACK == 0
     \\#rep i 16
-    \\  st[row * 32 + side + $i] = s$i;
+    \\  st[prm[(n_tok - 1) * 8 + 3] * stride + row * 32 + side + $i] = s$i;
     \\#end
     \\#endif
     \\}

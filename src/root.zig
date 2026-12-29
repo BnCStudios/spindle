@@ -35,6 +35,7 @@ pub const kernels = struct {
     pub const attention = @import("kernels/attention.zig");
     pub const deltanet = @import("kernels/deltanet.zig");
     pub const deltanet_batch = @import("kernels/deltanet_batch.zig");
+    pub const batch_rows = @import("kernels/batch_rows.zig");
     pub const hyper_conn = @import("kernels/hyper_conn.zig");
     pub const moe = @import("kernels/moe.zig");
     pub const draft_head = @import("kernels/draft_head.zig");
@@ -78,6 +79,7 @@ test {
     _ = kernels.attention;
     _ = kernels.deltanet;
     _ = kernels.deltanet_batch;
+    _ = kernels.batch_rows;
     _ = kernels.draft_head;
     _ = kernels.hyper_conn;
     _ = kernels.moe;

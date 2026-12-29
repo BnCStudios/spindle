@@ -5,8 +5,8 @@
 //! causal attention.
 //!
 //! Head width 256, 8 query heads per key/value head, index width 128 with 4 heads, rotary on the first 64 dimensions
-//! (pairs `i`, `i+32`) with precomputed `[cos x32 | sin x32]` rows. `prm[0]` is the position of the batch's first token,
-//! `prm[2]` the first row of its sequence in the key, value and (divided by 4) pool caches.
+//! (pairs `i`, `i+32`) with precomputed `[cos x32 | sin x32]` rows. `prm` (see `batch_rows`) holds the position of each
+//! token and the first row of its sequence in the key, value and (divided by 4) pool caches.
 pub const BLOCK = 4;
 pub const PROJ = 4608; // 8 x (query 256 | gate 256), key 256, value 256
 pub const INDEX = 640; // 4 x query 128, key 128
@@ -14,7 +14,6 @@ pub const INDEX = 640; // 4 x query 128, key 128
 pub const TAIL = 16;
 
 pub const EpsPush = extern struct { eps: f32 };
-pub const PoolPush = extern struct { n_tok: u32, eps: f32 };
 pub const TokPush = extern struct { n_tok: u32 };
 pub const SelectPush = extern struct { cap: u32 };
 
@@ -35,7 +34,7 @@ pub const prep = "local SG;\n" ++ rope ++
     \\buffer(5) uvec2 kc[];
     \\buffer(6) uvec2 vc[];
     \\void main() {
-    \\  const uint pos = prm[0] + wid.y;
+    \\  const uint pos = prm[wid.y * 8];
     \\#if KEYS
     \\  const uint item = 8;
     \\#else
@@ -59,9 +58,9 @@ pub const prep = "local SG;\n" ++ rope ++
     \\    r$i = rot(r$i, p$i, cs[pos * 16 + (j$i & 7)], cs[pos * 16 + 8 + (j$i & 7)], j$i < 8);
     \\  }
     \\  if (key) {
-    \\    kc[(prm[2] + pos) * 64 + j$i] = uvec2(packHalf2x16(r$i.xy), packHalf2x16(r$i.zw));
+    \\    kc[(prm[wid.y * 8 + 1] + pos) * 64 + j$i] = uvec2(packHalf2x16(r$i.xy), packHalf2x16(r$i.zw));
     \\    const vec4 u$i = a[wid.y * 1152 + 1088 + j$i];
-    \\    vc[(prm[2] + pos) * 64 + j$i] = uvec2(packHalf2x16(u$i.xy), packHalf2x16(u$i.zw));
+    \\    vc[(prm[wid.y * 8 + 1] + pos) * 64 + j$i] = uvec2(packHalf2x16(u$i.xy), packHalf2x16(u$i.zw));
     \\  } else {
     \\    q[(wid.y * 8 + item) * 64 + j$i] = r$i;
     \\  }
@@ -79,7 +78,7 @@ pub const index_query = "local 32;\n" ++ rope ++
     \\buffer(3) readonly uint prm[];
     \\buffer(4) vec4 q[];
     \\void main() {
-    \\  const uint pos = prm[0] + wid.y;
+    \\  const uint pos = prm[wid.y * 8];
     \\  const uint src = wid.y * 160 + wid.x * 32;
     \\  const uint j = lidx;
     \\  const vec4 v = r[src + j];
@@ -90,32 +89,33 @@ pub const index_query = "local 32;\n" ++ rope ++
     \\}
 ;
 
-/// One workgroup per block the batch may complete: mean of the raw keys, RMS norm, rotation to the first member.
-/// `tail[p % TAIL]` holds the raw keys of the last positions before the batch.
+/// One workgroup per token. Those that complete a block do: mean of the raw keys, RMS norm, rotation to the first member.
+/// `tail[p % TAIL]`, from the row of the sequence on, holds the raw keys of the last positions before the batch.
 pub const index_pool = "local 32;\n" ++ rope ++
     \\
-    \\push { uint n_tok; float eps; };
+    \\push { float eps; };
     \\buffer(0) readonly vec4 r[];
     \\buffer(1) readonly vec4 wn[];
     \\buffer(2) readonly vec4 cs[];
     \\buffer(3) readonly uint prm[];
     \\buffer(4) readonly vec4 tail[];
     \\buffer(5) vec4 pool[];
-    \\vec4 raw(uint p, uint j) {
-    \\  const uint p0 = prm[0];
-    \\  if (p < p0) { return tail[(p & 15) * 32 + j]; }
-    \\  return r[(p - p0) * 160 + 128 + j];
+    // The key `back` positions before that of token `t`.
+    \\vec4 raw(uint t, uint back, uint j) {
+    \\  if (t - prm[t * 8 + 4] < back) { return tail[(prm[t * 8 + 5] + ((prm[t * 8] - back) & 15)) * 32 + j]; }
+    \\  return r[(t - back) * 160 + 128 + j];
     \\}
-    \\vec4 mean(uint b, uint j) { return 0.25 * (raw(b * 4, j) + raw(b * 4 + 1, j) + raw(b * 4 + 2, j) + raw(b * 4 + 3, j)); }
+    \\vec4 mean(uint t, uint j) { return 0.25 * (raw(t, 3, j) + raw(t, 2, j) + raw(t, 1, j) + raw(t, 0, j)); }
     \\void main() {
-    \\  const uint b = prm[0] / 4 + wid.x;
-    \\  if (b * 4 + 3 >= prm[0] + n_tok) { return; }
+    \\  const uint t = wid.x;
+    \\  if ((prm[t * 8] & 3) != 3) { return; }
+    \\  const uint b = prm[t * 8] / 4;
     \\  const uint j = lidx;
-    \\  const vec4 v = mean(b, j);
+    \\  const vec4 v = mean(t, j);
     \\  const float k = inversesqrt(subgroupAdd(dot(v, v)) / 128.0 + eps);
     \\  vec4 o = v * k * wn[32 + j];
-    \\  if (j < 16) { o = rot(o, mean(b, j ^ 8) * k * wn[32 + (j ^ 8)], cs[b * 64 + (j & 7)], cs[b * 64 + 8 + (j & 7)], j < 8); }
-    \\  pool[(prm[2] / 4 + b) * 32 + j] = o;
+    \\  if (j < 16) { o = rot(o, mean(t, j ^ 8) * k * wn[32 + (j ^ 8)], cs[b * 64 + (j & 7)], cs[b * 64 + 8 + (j & 7)], j < 8); }
+    \\  pool[(prm[t * 8 + 1] / 4 + b) * 32 + j] = o;
     \\}
 ;
 
@@ -128,7 +128,7 @@ pub const index_tail =
     \\buffer(2) vec4 tail[];
     \\void main() {
     \\  for (uint i = n_tok > 16 ? n_tok - 16 : 0; i < n_tok; i++) {
-    \\    tail[((prm[0] + i) & 15) * 32 + lidx] = r[i * 160 + 128 + lidx];
+    \\    tail[(prm[i * 8 + 5] + (prm[i * 8] & 15)) * 32 + lidx] = r[i * 160 + 128 + lidx];
     \\  }
     \\}
 ;
@@ -147,10 +147,10 @@ pub const score =
     \\shared vec4 qs[128];
     \\void main() {
     \\  const uint t = wid.y;
-    \\  const uint nb = (prm[0] + t + 1) / 4;
+    \\  const uint nb = (prm[t * 8] + 1) / 4;
     \\  const uint b0 = wid.x * 128;
     \\  if (nb <= TOPK || b0 >= nb) { return; }
-    \\  const uint first = prm[2] / 4;
+    \\  const uint first = prm[t * 8 + 1] / 4;
     \\  for (uint i = sg_lid; i < 128; i += SG) { qs[i] = q[t * 128 + i]; }
     \\  barrier();
     \\  for (uint b = b0 + sg_lid; b < min(nb, b0 + 128); b += SG) {
@@ -182,7 +182,7 @@ pub const select =
     \\shared uint bins[SG];
     \\void main() {
     \\  const uint t = wid.x;
-    \\  const uint nb = (prm[0] + t + 1) / 4;
+    \\  const uint nb = (prm[t * 8] + 1) / 4;
     \\  if (nb <= TOPK) { return; }
     \\  const uint row = t * cap;
     \\  uint least = 0xffffffff;
@@ -272,7 +272,7 @@ pub const attend =
     \\vec4 half4(uvec2 w) { return vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y); }
     \\void main() {
     \\  const uint t = wid.y;
-    \\  const uint seen = prm[0] + t + 1;
+    \\  const uint seen = prm[t * 8] + 1;
     \\  const uint nb = seen / 4;
     \\  const uint used = min(nb, TOPK);
     \\  const uint all = used * 4 + (seen & 3);
@@ -287,7 +287,7 @@ pub const attend =
     \\    const uint i = i0 + c;
     \\    uint pos = i;
     \\    if (nb > TOPK) { if (i < used * 4) { pos = sel[t * TOPK + i / 4] * 4 + (i & 3); } else { pos = nb * 4 + i - used * 4; } }
-    \\    pos += prm[2];
+    \\    pos += prm[t * 8 + 1];
     \\    float s = 0.0;
     \\#rep j 32
     \\    const uvec4 k$j = kc[pos * 32 + $j];
@@ -393,7 +393,7 @@ pub const attend_batch =
     \\vec4 half4(uvec2 w) { return vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y); }
     \\void main() {
     \\  const uint t = wid.x;
-    \\  const uint seen = prm[0] + t + 1;
+    \\  const uint seen = prm[t * 8] + 1;
     \\  const uint nb = seen / 4;
     \\  const uint used = min(nb, TOPK);
     \\  const uint n = used * 4 + (seen & 3);
@@ -417,7 +417,7 @@ pub const attend_batch =
     \\      uint pos = i;
     \\      if (c < m) {
     \\        if (nb > TOPK) { if (i < used * 4) { pos = sel[t * TOPK + i / 4] * 4 + (i & 3); } else { pos = nb * 4 + i - used * 4; } }
-    \\        pos += prm[2];
+    \\        pos += prm[t * 8 + 1];
     \\#rep h 8
     \\        float s$h = 0.0;
     \\#end
@@ -438,7 +438,7 @@ pub const attend_batch =
     \\#end
     \\      } else {
     // Padding of the last chunk.
-    \\        ps[c] = prm[2];
+    \\        ps[c] = prm[t * 8 + 1];
     \\#rep h 8
     \\        p[c * 8 + $h] = -1e30;
     \\#end

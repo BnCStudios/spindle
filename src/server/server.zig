@@ -1,7 +1,8 @@
 //! OpenAI-compatible HTTP server for one loaded model.
 //!
-//! Each connection has its own thread. Requests are generated one at a time in arrival order; `/health` and
-//! `/v1/models` answer immediately. Prompt prefixes shared with earlier requests are reused through state checkpoints.
+//! Each connection has its own thread. Up to `Model.places` requests are generated at the same time, others wait in arrival
+//! order; `/health` and `/v1/models` answer immediately. Prompt prefixes shared with earlier requests are reused through
+//! state checkpoints.
 const std = @import("std");
 const engine = @import("../models/deltanet_moe.zig");
 const sampler = @import("../text/sampler.zig");
@@ -16,7 +17,7 @@ pub const Options = struct {
     alias: []const u8 = "local",
     /// Reasoning tokens after which the answer is forced to begin. A request can lower it with `reasoning_budget`.
     reasoning_budget: usize = std.math.maxInt(usize),
-    /// Generation stops after this long, so that an abandoned request cannot block the queue.
+    /// Generation stops after this long, so that an abandoned request cannot keep its place.
     max_seconds: u32 = 600,
 };
 
@@ -39,22 +40,23 @@ const Server = struct {
     lock: Io.Mutex = .init,
     turn: Io.Condition = .init,
     tickets: u64 = 0,
-    serving: u64 = 0,
+    finished: u64 = 0,
+    /// One request at a time, under `lock`.
     log: *Io.Writer,
 
-    /// Waits for this request's turn with the model.
+    /// Waits until the model has a place for this request.
     fn acquire(s: *Server) !void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        if (s.tickets - s.serving >= MAX_QUEUE) return error.Busy;
+        if (s.tickets - s.finished >= MAX_QUEUE) return error.Busy;
         const mine = s.tickets;
         s.tickets += 1;
-        while (s.serving != mine) s.turn.waitUncancelable(s.io, &s.lock);
+        while (mine >= s.finished + s.model.places) s.turn.waitUncancelable(s.io, &s.lock);
     }
     fn release(s: *Server) void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        s.serving += 1;
+        s.finished += 1;
         s.turn.broadcast(s.io);
     }
 };
@@ -169,7 +171,7 @@ fn route(s: *Server, req: *std.http.Server.Request) !void {
     g.generate() catch |e| {
         if (e == error.WriteFailed) return e; // the client is gone
         std.debug.print("generation failed: {s}\n", .{@errorName(e)});
-        if (g.model().dirty) g.model().reset() catch std.process.exit(1);
+        if (e == error.DeviceLost) std.process.exit(1);
         const text = try std.fmt.allocPrint(arena, "generation failed: {s}", .{@errorName(e)});
         if (!job.stream) return replyError(arena, req, .internal_server_error, text);
         try g.event(try errorBody(arena, .internal_server_error, text));
@@ -393,6 +395,7 @@ const Generation = struct {
     produced: usize = 0,
     prompt_ms: f64 = 0,
     predicted_ms: f64 = 0,
+    guesses: engine.Model.Stats = .{},
 
     fn model(g: *Generation) *engine.Model {
         return g.s.model;
@@ -526,11 +529,12 @@ const Generation = struct {
     }
 
     fn generate(g: *Generation) !void {
-        const m = g.model();
         const io = g.s.io;
         const job = g.job;
         const t0 = Io.Timestamp.now(io, .awake);
-        g.cached = try m.rewind(job.ids);
+        const m = try g.model().open(job.ids);
+        defer m.close();
+        g.cached = m.position();
         for (job.marks) |mark| if (mark > m.position() + MIN_MARK_GAP and mark + MIN_MARK_GAP < job.ids.len) {
             try m.eval(job.ids[m.position()..mark], false);
             try m.save(false);
@@ -550,13 +554,12 @@ const Generation = struct {
         defer g.predicted_ms = millis(t1, Io.Timestamp.now(io, .awake));
 
         g.thinking = job.thinking;
-        m.stats = .{};
         m.prior = job.prior;
-        defer m.prior = &.{};
+        defer g.guesses = m.stats;
         var pick = sampler.Sampler.init(job.sampling, @truncate(@as(u96, @bitCast(Io.Timestamp.now(io, .real).nanoseconds))));
         var counts: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
         var reasoned: usize = 0;
-        const room = m.opts.context - job.ids.len;
+        const room = g.model().opts.context - job.ids.len;
         const limit = if (job.max_tokens == 0) 0 else @min(job.max_tokens, room);
         while (g.produced < limit) {
             const logits = m.logits();
@@ -591,10 +594,19 @@ const Generation = struct {
         try g.probs.append(g.arena, .{ .id = id, .logprob = own, .top_logprobs = list });
     }
 
+    fn report(g: *Generation, t: Timings) void {
+        const s = g.s;
+        const x = g.guesses;
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.log.print("request {d}: prompt {d} ({d} cached) {d:.0} ms {d:.1} tok/s, generated {d} {d:.0} ms {d:.1} tok/s, draft {d}/{d}, lookup {d}/{d}, {s}\n", .{ g.id, g.job.ids.len, g.cached, t.prompt_ms, t.prompt_per_second, g.produced, t.predicted_ms, t.predicted_per_second, x.draft.right, x.draft.guessed, x.lookup.right, x.lookup.guessed, g.finish_reason }) catch {};
+        s.log.flush() catch {};
+    }
+
     fn finish(g: *Generation) !void {
         const n = g.job.ids.len;
         const usage = Usage{ .prompt_tokens = n, .completion_tokens = g.produced, .total_tokens = n + g.produced, .prompt_tokens_details = .{ .cached_tokens = g.cached } };
-        const guesses = g.model().stats;
+        const guesses = g.guesses;
         // The first token comes from the prompt's own logits.
         const timings = Timings{
             .cache_n = g.cached,
@@ -607,8 +619,7 @@ const Generation = struct {
             .draft_n = guesses.draft.guessed + guesses.lookup.guessed,
             .draft_n_accepted = guesses.draft.right + guesses.lookup.right,
         };
-        g.s.log.print("request {d}: prompt {d} ({d} cached) {d:.0} ms {d:.1} tok/s, generated {d} {d:.0} ms {d:.1} tok/s, draft {d}/{d}, lookup {d}/{d}, {s}\n", .{ g.id, n, g.cached, g.prompt_ms, timings.prompt_per_second, g.produced, g.predicted_ms, timings.predicted_per_second, guesses.draft.right, guesses.draft.guessed, guesses.lookup.right, guesses.lookup.guessed, g.finish_reason }) catch {};
-        g.s.log.flush() catch {};
+        g.report(timings);
         const id = try g.name();
         if (g.job.stream) {
             if (g.job.chat) try g.chunk(struct {}{}, g.finish_reason) else try g.event(try std.json.Stringify.valueAlloc(g.arena, .{

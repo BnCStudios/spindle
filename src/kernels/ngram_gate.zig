@@ -1,7 +1,7 @@
 //! Injection of hashed n-gram embeddings into four residual streams of 2048 values: a per-stream gate from the match
 //! between key and residual, then a causal depthwise convolution (4 taps, dilation 3) of the gated value.
 pub const GatePush = extern struct { eps: f32 };
-/// `stride`, `prm[1]` and `TRACK` select history versions as in `deltanet_batch`.
+/// `stride`, `prm` and `TRACK` select history versions as in `deltanet_batch`.
 pub const ConvPush = extern struct { n_tok: u32, stride: u32 };
 /// Tokens of convolution history.
 pub const HISTORY = 9;
@@ -65,13 +65,21 @@ pub const conv =
     \\void main() {
     \\  const uint c = gid.x;
     \\#rep i 9
-    \\  vec4 p$i = hist[prm[1] * stride + $i * 2048 + c];
+    \\  vec4 p$i = hist[prm[2] * stride + $i * 2048 + c];
     \\#end
     \\  const vec4 w0 = w[c * 4];
     \\  const vec4 w1 = w[c * 4 + 1];
     \\  const vec4 w2 = w[c * 4 + 2];
     \\  const vec4 w3 = w[c * 4 + 3];
     \\  for (uint t = 0; t < n_tok; t++) {
+    \\#if TRACK
+    \\    const uint load = prm[t * 8 + 2];
+    \\    if (t > 0 && load != 0xffffffff) {
+    \\#rep i 9
+    \\      p$i = hist[load * stride + $i * 2048 + c];
+    \\#end
+    \\    }
+    \\#endif
     \\    const vec4 x = pn[t * 2048 + c];
     \\    const vec4 y = w0 * p0 + w1 * p3 + w2 * p6 + w3 * x;
     \\    res[t * 2048 + c] = res[t * 2048 + c] + val[t * 512 + (c & 511)] * g[t * 4 + c / 512] + y / (vec4(1.0) + exp(-y));
@@ -86,13 +94,13 @@ pub const conv =
     \\    p8 = x;
     \\#if TRACK
     \\#rep i 9
-    \\    hist[t * stride + $i * 2048 + c] = p$i;
+    \\    hist[prm[t * 8 + 3] * stride + $i * 2048 + c] = p$i;
     \\#end
     \\#endif
     \\  }
     \\#if TRACK == 0
     \\#rep i 9
-    \\  hist[$i * 2048 + c] = p$i;
+    \\  hist[prm[(n_tok - 1) * 8 + 3] * stride + $i * 2048 + c] = p$i;
     \\#end
     \\#endif
     \\}

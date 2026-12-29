@@ -15,6 +15,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     var reps: usize = 3;
     var verify = false;
     var parity = false;
+    var parallel = false;
     var sizes: std.ArrayList(usize) = .empty;
     defer sizes.deinit(gpa);
     var i: usize = 0;
@@ -31,6 +32,10 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         }
         if (std.mem.eql(u8, a, "--verify")) {
             verify = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--parallel")) {
+            parallel = true;
             continue;
         }
         if (std.mem.eql(u8, a, "--parity")) {
@@ -68,6 +73,10 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         } else return error.InvalidArguments;
     }
     if (sizes.items.len == 0 and (!bench or files.items.len == 0)) try sizes.appendSlice(gpa, &.{ 512, 4096 });
+    if (parallel) {
+        if (!bench or files.items.len == 0 or files.items.len > engine.MAX_STREAMS) return error.InvalidArguments;
+        opts.sequences = @intCast(files.items.len);
+    }
     const m = try engine.Model.load(gpa, io, path orelse return error.InvalidArguments, opts, out);
     defer m.deinit();
 
@@ -79,17 +88,19 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             break :blk ids;
         };
         defer ids.deinit(gpa);
-        try m.eval(ids.items, true);
+        const s = try m.open(&.{});
+        defer s.close();
+        try s.eval(ids.items, true);
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
         for (0..n_gen) |_| {
-            const id = (try sampler.best(m.logits())).id;
+            const id = (try sampler.best(s.logits())).id;
             if (id == m.tok.eos_token_id) break;
             bytes.clearRetainingCapacity();
             try m.tok.appendBytes(gpa, id, &bytes);
             try out.writeAll(bytes.items);
             try out.flush();
-            try m.advance(id);
+            try s.advance(id);
         }
         try out.writeAll("\n");
         return;
@@ -104,10 +115,12 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     try m.warmUp();
     for (sizes.items) |n| {
         if (n > opts.context) return error.InvalidArguments;
+        const s = try m.open(&.{});
+        defer s.close();
         for (0..reps) |r| {
-            try m.reset();
+            try s.restart();
             const t0 = Io.Timestamp.now(io, .awake);
-            try m.eval(toks[0..n], true);
+            try s.eval(toks[0..n], true);
             const ms = elapsed(io, t0);
             try out.print("pp{d} run {d}: {d:.1} ms, {d:.1} tok/s\n", .{ n, r + 1, ms, @as(f64, @floatFromInt(n)) * 1000 / ms });
             try out.flush();
@@ -115,14 +128,15 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         if (opts.profile) try m.report(1, out);
         for (0..reps) |r| {
             const t0 = Io.Timestamp.now(io, .awake);
-            for (0..n_gen) |_| try m.eval(&.{(try sampler.best(m.logits())).id}, true);
+            for (0..n_gen) |_| try s.eval(&.{(try sampler.best(s.logits())).id}, true);
             const ms = elapsed(io, t0);
-            try out.print("tg{d} at {d} run {d}: {d:.1} ms, {d:.1} tok/s\n", .{ n_gen, m.position() - n_gen, r + 1, ms, @as(f64, @floatFromInt(n_gen)) * 1000 / ms });
+            try out.print("tg{d} at {d} run {d}: {d:.1} ms, {d:.1} tok/s\n", .{ n_gen, s.position() - n_gen, r + 1, ms, @as(f64, @floatFromInt(n_gen)) * 1000 / ms });
             try out.flush();
         }
         if (opts.profile) try m.report(0, out);
     }
     if (files.items.len > 0 and !parity) try m.timeBatches(out);
+    if (parallel) return together(gpa, io, m, files.items, n_gen, out);
     for (files.items) |f| {
         var ids = try encodeFile(gpa, io, m, f);
         defer ids.deinit(gpa);
@@ -150,37 +164,118 @@ fn compare(gpa: std.mem.Allocator, io: Io, m: *engine.Model, ids: []const u32, n
     const tops = try gpa.alloc(f32, n_gen);
     defer gpa.free(tops);
     var drift: f32 = 0;
+    const s = try m.open(&.{});
+    defer s.close();
     for (0..2) |pass| {
-        try m.reset();
+        try s.restart();
         const p0 = Io.Timestamp.now(io, .awake);
-        try m.eval(ids, true);
+        try s.eval(ids, true);
         if (pass == 0) try out.print("{s}: prompt {d} {d:.1} tok/s", .{ std.fs.path.basename(name), ids.len, @as(f64, @floatFromInt(ids.len)) * 1000 / elapsed(io, p0) });
-        m.stats = .{};
+        s.stats = .{};
         const t0 = Io.Timestamp.now(io, .awake);
         for (want, 0..) |*w, i| {
-            const top = try sampler.best(m.logits());
+            const top = try sampler.best(s.logits());
             const id = top.id;
             if (pass == 0) tops[i] = top.logit else drift = @max(drift, @abs(top.logit - tops[i]));
             if (pass == 0) w.* = id else if (id != w.* and same == n_gen) {
                 same = i;
-                margin = @abs(m.logits()[id] - m.logits()[w.*]);
+                margin = @abs(s.logits()[id] - s.logits()[w.*]);
             }
             // After a difference the texts are no longer comparable: follow the reference.
-            if (pass == 0) try m.eval(&.{id}, true) else try m.advance(w.*);
+            if (pass == 0) try s.eval(&.{id}, true) else try s.advance(w.*);
         }
         ms[pass] = elapsed(io, t0);
     }
     const per_s = @as(f64, @floatFromInt(n_gen)) * 1000;
-    const s = m.stats;
+    const x = s.stats;
     // Of the reference tokens and their logits, to compare builds.
     var hash: std.hash.Crc32 = .init();
     hash.update(std.mem.sliceAsBytes(want));
     hash.update(std.mem.sliceAsBytes(tops));
     try out.print(", decode {d:.1} -> {d:.1} tok/s, {d:.2} tokens per batch, draft {d}/{d}, lookup {d}/{d}, logit drift {d:.5}, hash {x:0>8}, ", .{
-        per_s / ms[0], per_s / ms[1], @as(f64, @floatFromInt(n_gen)) / @as(f64, @floatFromInt(@max(1, s.batches))), s.draft.right, s.draft.guessed, s.lookup.right, s.lookup.guessed, drift, hash.final(),
+        per_s / ms[0], per_s / ms[1], @as(f64, @floatFromInt(n_gen)) / @as(f64, @floatFromInt(@max(1, x.batches))), x.draft.right, x.draft.guessed, x.lookup.right, x.lookup.guessed, drift, hash.final(),
     });
     if (same == n_gen) try out.writeAll("identical\n") else try out.print("first difference at {d} (logit margin {d:.4})\n", .{ same, margin });
     try out.flush();
+}
+
+/// A text that a thread of its own continues greedily.
+const Writer = struct {
+    m: *engine.Model,
+    ids: std.ArrayList(u32),
+    toks: []u32,
+    tops: []f32,
+    stats: engine.Model.Stats = .{},
+    /// Counts down to the end of all prompts, so that generation can be timed on its own.
+    busy: *std.atomic.Value(usize),
+    failed: ?anyerror = null,
+
+    fn run(w: *Writer) void {
+        w.write() catch |e| {
+            w.failed = e;
+        };
+    }
+
+    fn write(w: *Writer) !void {
+        const s = blk: {
+            defer _ = w.busy.fetchSub(1, .acq_rel);
+            const s = try w.m.open(&.{});
+            errdefer s.close();
+            try s.eval(w.ids.items, true);
+            break :blk s;
+        };
+        defer s.close();
+        while (w.busy.load(.acquire) > 0) std.Thread.yield() catch {};
+        for (w.toks, w.tops) |*t, *top| {
+            const best = try sampler.best(s.logits());
+            t.* = best.id;
+            top.* = best.logit;
+            try s.advance(best.id);
+        }
+        w.stats = s.stats;
+    }
+};
+
+/// Continues texts one after the other and then all at the same time, and checks that both give the same tokens and logits.
+fn together(gpa: std.mem.Allocator, io: Io, m: *engine.Model, paths: []const []const u8, n_gen: usize, out: *Io.Writer) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const alone = try arena.alloc(Writer, paths.len);
+    const shared = try arena.alloc(Writer, paths.len);
+    var busy: std.atomic.Value(usize) = .init(0);
+    var sum: f64 = 0;
+    for (alone, shared, paths) |*a, *b, path| {
+        a.* = .{ .m = m, .ids = try encodeFile(arena, io, m, path), .toks = try arena.alloc(u32, n_gen), .tops = try arena.alloc(f32, n_gen), .busy = &busy };
+        b.* = .{ .m = m, .ids = a.ids, .toks = try arena.alloc(u32, n_gen), .tops = try arena.alloc(f32, n_gen), .busy = &busy };
+        busy.store(1, .release);
+        const t = try std.Thread.spawn(.{}, Writer.run, .{a});
+        while (busy.load(.acquire) > 0) std.Thread.yield() catch {};
+        const t0 = Io.Timestamp.now(io, .awake);
+        t.join();
+        if (a.failed) |e| return e;
+        sum += elapsed(io, t0);
+    }
+    const per_s = @as(f64, @floatFromInt(n_gen * paths.len)) * 1000;
+    try out.print("{d} texts of {d} tokens one after the other: {d:.1} tok/s\n", .{ paths.len, n_gen, per_s / sum });
+    try out.flush();
+    for (0..3) |_| {
+        const threads = try arena.alloc(std.Thread, paths.len);
+        busy.store(paths.len, .release);
+        for (threads, shared) |*t, *w| t.* = try std.Thread.spawn(.{}, Writer.run, .{w});
+        while (busy.load(.acquire) > 0) std.Thread.yield() catch {};
+        const t0 = Io.Timestamp.now(io, .awake);
+        for (threads) |t| t.join();
+        const ms = elapsed(io, t0);
+        try out.print("at the same time: {d:.1} tok/s;", .{per_s / ms});
+        for (alone, shared, paths) |*a, *b, path| {
+            if (b.failed) |e| return e;
+            const same = std.mem.eql(u32, a.toks, b.toks) and std.mem.eql(f32, a.tops, b.tops);
+            try out.print(" {s} {s} ({d:.2} per batch, draft {d}/{d}, lookup {d}/{d})", .{ std.fs.path.basename(path), if (same) "identical" else "DIFFERENT", @as(f64, @floatFromInt(n_gen)) / @as(f64, @floatFromInt(@max(1, b.stats.batches))), b.stats.draft.right, b.stats.draft.guessed, b.stats.lookup.right, b.stats.lookup.guessed });
+        }
+        try out.writeAll("\n");
+        try out.flush();
+    }
 }
 
 /// Compares the greedy continuation after a prompt evaluated token by token with that after batches, with and without
@@ -192,19 +287,21 @@ fn prefillParity(gpa: std.mem.Allocator, m: *engine.Model, ids: []const u32, n_g
     defer gpa.free(reference);
     const tiles = m.tiles;
     defer m.useTiles(tiles);
+    const s = try m.open(&.{});
+    defer s.close();
     for ([_]enum { single, full, tiled }{ .single, .full, .tiled }) |mode| {
         if (mode == .tiled and !tiles) continue;
         m.useTiles(mode == .tiled);
-        try m.reset();
+        try s.restart();
         if (mode == .single) {
-            for (ids) |id| try m.eval(&.{id}, true);
-        } else try m.eval(ids, true);
+            for (ids) |id| try s.eval(&.{id}, true);
+        } else try s.eval(ids, true);
         var other: usize = 0;
         var margin: f32 = 0;
         var kl: f64 = 0;
         var worst: f64 = 0;
         for (want, 0..) |*w, i| {
-            const got = m.logits();
+            const got = s.logits();
             const ref = reference[i * m.n_vocab ..][0..m.n_vocab];
             const id = (try sampler.best(got)).id;
             if (mode == .single) {
@@ -219,7 +316,7 @@ fn prefillParity(gpa: std.mem.Allocator, m: *engine.Model, ids: []const u32, n_g
                 kl += d;
                 worst = @max(worst, d);
             }
-            try m.eval(&.{w.*}, true);
+            try s.eval(&.{w.*}, true);
         }
         if (mode != .single) {
             try out.print("{s}, {d} tokens, {t} batches: {d} of {d} choices differ (largest margin {d:.3}), KL divergence {e:.2} mean, {e:.2} max\n", .{ std.fs.path.basename(name), ids.len, mode, other, n_gen, margin, kl / @as(f64, @floatFromInt(n_gen)), worst });

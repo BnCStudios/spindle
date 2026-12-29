@@ -12,10 +12,14 @@
 //! Command buffers are recorded once per batch shape. Positions come from a small input buffer, so the decode buffer is
 //! resubmitted unchanged for every token.
 //!
-//! Speculative decoding: `advance` evaluates a token together with a few guessed successors, taken from an earlier
+//! Speculative decoding: `Stream.advance` evaluates a token together with a few guessed successors, taken from an earlier
 //! occurrence of the same text or from the model's own next-token draft block. Predictions of the wrong guesses are
 //! dropped, so results equal those of token-by-token evaluation. Caches are indexed by position and recurrent state is
 //! kept after each token of such a batch, so taking tokens back only changes an index.
+//!
+//! Several threads can each continue a text of their own (`Model.open`). They take turns with the GPUs for batches of a
+//! prompt, and their next tokens share one batch, which loads the weights once for all of them. Kernels treat a token the
+//! same wherever it is in a batch, so the results do not depend on what else runs.
 const std = @import("std");
 const builtin = @import("builtin");
 const gguf = @import("../format/gguf.zig");
@@ -35,6 +39,7 @@ const dn = @import("../kernels/deltanet_batch.zig");
 const sa = @import("../kernels/sparse_attn.zig");
 const ng = @import("../kernels/ngram_gate.zig");
 const dh = @import("../kernels/draft_head.zig");
+const batch_rows = @import("../kernels/batch_rows.zig");
 const Allocator = std.mem.Allocator;
 const Type = gguf.GgmlType;
 const Span = tp.Span;
@@ -50,18 +55,25 @@ const TOPK = 512; // attention blocks
 const HID = 256; // hidden units per GPU of every expert
 /// Largest batch evaluated token by token as far as state and predictions are concerned.
 pub const MAX_TRACK = 8;
-/// Row of `Work.hidden` for the draft block's own output.
-const DRAFT_ROW = MAX_TRACK;
+/// Most texts continued at the same time.
+pub const MAX_STREAMS = 4;
+/// Versions of the recurrent state: a stream keeps one for each token of its last batch that it may still go on from, and
+/// each other stream needs one.
+const MAX_SLOTS = MAX_TRACK + MAX_STREAMS - 1;
+/// First row of `Work.hidden` for the draft block's own output, one for each stream.
+const DRAFT_ROW = MAX_SLOTS;
 /// The draft block only proposes tokens below this ID: rarer ones are not worth the bandwidth of their output rows.
 const DRAFT_VOCAB = 65536;
-const PICK_STRIDE = 64;
+const PICK_BYTES = dh.PICK * 4;
+const Row = batch_rows.Row;
 
 pub const Options = struct {
     /// Adapter indices, which must differ: each GPU waits inside its command buffer for the other's results.
     gpus: [2]usize = .{ 0, 1 },
     /// Positions of each sequence.
     context: u32 = 16384,
-    /// Sequences whose attention caches are kept, fewer if memory is short.
+    /// Sequences whose attention caches are kept, fewer if memory is short. Up to `MAX_STREAMS` of them can be continued at
+    /// the same time.
     sequences: u32 = 4,
     /// Saved recurrent states, shared by all sequences.
     checkpoints: u32 = 12,
@@ -105,6 +117,8 @@ const Fixed = struct {
     draft_join: tp.Pipeline,
     draft_keys: tp.Pipeline,
     draft_pick: tp.Pipeline,
+    keep: tp.Pipeline,
+    emit: tp.Pipeline,
     conv_track: tp.Pipeline,
     state_track: tp.Pipeline,
     ngram_conv_track: tp.Pipeline,
@@ -178,7 +192,7 @@ const Work = struct {
     ngate: Span,
     npart: Span,
     vocab: Span,
-    /// Residual streams after the last block for the tokens of a tracked batch, then the draft block's own.
+    /// Residual streams after the last block that go with each version of the recurrent state, then the draft block's own.
     hidden: Span,
     draft_embed: Span,
     draft_hidden: Span,
@@ -192,8 +206,9 @@ const Rank = struct {
     output: Matrix = undefined,
     rope: Span = undefined,
     draft: ?Draft = null,
-    /// `MAX_TRACK` versions of the recurrent state.
+    /// `Model.n_slot` versions of the recurrent state.
     recurrent: Span = undefined,
+    /// Raw index keys of all blocks, one sequence after the other.
     tails: Span = .{},
     work: Work = undefined,
     pipes: Fixed = undefined,
@@ -252,21 +267,32 @@ pub const Model = struct {
     host_logits: tp.HostMem,
     embeddings: Mapped,
     table: Mapped,
-    /// Decode, full prefill batch, the most recent other shape, draft block, tracked batches of 2 and more, draft block again.
-    recordings: [4 + MAX_TRACK]Recording,
+    /// Decode, full prefill batch, the most recent other shape, tracked batches of 2 and more, then from `DRAFTS` on two of
+    /// the draft block for each number of streams.
+    recordings: [DRAFTS + 2 * MAX_STREAMS]Recording,
     /// Which of the two recordings of a draft step comes next: the last one may not be known to have finished yet.
     turn: u1 = 0,
     host_picks: tp.HostMem,
-    /// Tokens of the last tracked batch and the row of the last one that belongs to the sequence.
-    ahead: struct { toks: [MAX_TRACK]u32 = undefined, n: usize = 0, row: usize = 0 } = .{},
-    /// Text that the next tokens may resemble, for example an earlier answer to a similar prompt. The caller owns it.
-    prior: []const u32 = &.{},
-    policy: guess_policy.Policy(MAX_TRACK) = .init(@splat(1), 1),
-    /// Where the guesses of the last batch came from: the draft block's stated probabilities, and its steps.
-    guesses: struct { from: enum { none, draft, lookup } = .none, stated: [MAX_TRACK - 1]f32 = undefined, steps: usize = 0 } = .{},
+    policy: Policy = .init(@splat(1), @splat(1)),
     /// Bytes of one version of the recurrent state.
     version_bytes: u64 = 0,
-    stats: Stats = .{},
+    n_slot: usize,
+
+    // Threads share what follows and the streams, under `gate`. The device belongs to one thread at a time, in the order
+    // of `enter`, and with it everything above. Only a thread that has the device starts or saves sequences or takes slots.
+    gate: Io.Mutex = .init,
+    changed: Io.Condition = .init,
+    tickets: u64 = 0,
+    serving: u64 = 0,
+    /// A waiting stream is about to evaluate a batch for all of them.
+    led: bool = false,
+    /// Streams that it waits for.
+    missing: std.atomic.Value(usize) = .init(0),
+    streams: [MAX_STREAMS]Stream = @splat(.{}),
+    /// Streams that can be open at the same time.
+    places: usize,
+    /// Versions of the recurrent state in use. The prediction and the residual streams of a token have the same index.
+    slots: [MAX_SLOTS]bool = @splat(false),
     cache: prefix_cache.Cache,
     /// Predictions that belong to the saved states, a row for each.
     saved_logits: []f32 = &.{},
@@ -279,6 +305,8 @@ pub const Model = struct {
     /// Ends command buffers after this many reductions (see `verify`).
     trace_ops: ?u32 = null,
 
+    const DRAFTS = 2 + MAX_TRACK;
+    const Policy = guess_policy.Policy(MAX_TRACK, MAX_STREAMS);
     pub const Source = struct { guessed: u64 = 0, right: u64 = 0 };
     pub const Stats = struct { batches: u64 = 0, draft: Source = .{}, lookup: Source = .{} };
 
@@ -297,6 +325,8 @@ pub const Model = struct {
         if (opts.gpus[0] == opts.gpus[1]) return error.NeedsTwoAdapters;
         if (opts.draft >= MAX_TRACK or opts.lookup >= MAX_TRACK) return error.InvalidArguments;
 
+        const wanted = @max(1, if (opts.checkpoints < 2) 1 else opts.sequences);
+        const places: usize = @min(wanted, MAX_STREAMS);
         const self = try gpa.create(Model);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -317,6 +347,8 @@ pub const Model = struct {
             .embeddings = undefined,
             .table = undefined,
             .recordings = undefined,
+            .n_slot = MAX_TRACK + places - 1,
+            .places = places,
             .cache = undefined,
         };
         errdefer self.arena.deinit();
@@ -347,9 +379,9 @@ pub const Model = struct {
         errdefer self.ar.deinit();
         self.input = try tp.HostMem.alloc(INPUT_BYTES);
         errdefer self.input.free();
-        self.host_logits = try tp.HostMem.alloc(MAX_TRACK * self.n_vocab * 4);
+        self.host_logits = try tp.HostMem.alloc(self.n_slot * self.n_vocab * 4);
         errdefer self.host_logits.free();
-        self.host_picks = try tp.HostMem.alloc(2 * PICK_STRIDE);
+        self.host_picks = try tp.HostMem.alloc(2 * MAX_STREAMS * PICK_BYTES);
         errdefer self.host_picks.free();
         self.embeddings = try .open(io, &files, emb_t);
         errdefer self.embeddings.map.destroy(io);
@@ -368,21 +400,21 @@ pub const Model = struct {
         try loader.resident(emb_t, self.embeddings.bytes);
         try loader.resident(table_t, self.table.bytes);
         for (0..2) |g| try self.prepare(g);
-        const wanted = @max(1, if (opts.checkpoints < 2) 1 else opts.sequences);
         for (&self.gpus) |*g| g.freeStage();
         self.saved_logits = try gpa.alloc(f32, opts.checkpoints * self.n_vocab);
         errdefer gpa.free(self.saved_logits);
         const spare = tp.commitAvailable();
         const n_seq: u32 = if (spare) |s| @intCast(@min(wanted, 1 + (s -| (COMMIT_RESERVE + self.sequenceBytes())) / self.sequenceBytes())) else wanted;
         for (0..2) |g| try self.prepareCaches(g, n_seq);
+        self.places = @min(places, n_seq);
         self.cache = try .init(gpa, n_seq, opts.checkpoints);
         errdefer self.cache.deinit(gpa);
         try loader.run(opts.loaders);
         for (&self.gpus) |*g| g.freeStage();
-        for (&self.recordings) |*r| {
+        for (&self.recordings, 0..) |*r, i| {
             r.* = .{ .cmd = undefined };
             for (&r.cmd, &self.gpus) |*c, *g| {
-                c.* = try tp.Cmd.init(g, .{ .max_sets = 4096, .profile = opts.profile });
+                c.* = try tp.Cmd.init(g, .{ .max_sets = if (i < DRAFTS) 4096 else 256, .profile = opts.profile });
                 c.how = opts.sync;
             }
         }
@@ -426,8 +458,8 @@ pub const Model = struct {
         gpa.destroy(self);
     }
 
-    // Input layout: 256 bytes of parameters (position, state version, first cache row, row of `Work.hidden`), token embeddings, n-gram embeddings.
-    const EMB_AT = 256;
+    // Input layout: a `Row`, a token embedding and n-gram embeddings for each token.
+    const EMB_AT = MAX_BATCH * @sizeOf(Row);
     const NGRAM_AT = EMB_AT + MAX_BATCH * EMBD * 4;
     const INPUT_BYTES = NGRAM_AT + MAX_BATCH * EMBD * 4;
 
@@ -458,7 +490,7 @@ pub const Model = struct {
             }
         }.f;
         r.work = .{
-            .prm = try gpu.alloc(16),
+            .prm = try gpu.alloc(MAX_BATCH * @sizeOf(Row)),
             .emb = try scratch.per(EMBD),
             .ngram = try scratch.per(EMBD),
             .res = try scratch.per(STREAMS),
@@ -490,7 +522,7 @@ pub const Model = struct {
             .ngate = try scratch.per(4),
             .npart = part(shared, STREAMS, STREAMS),
             .vocab = try gpu.alloc(MAX_TRACK * self.n_vocab / 2 * 4),
-            .hidden = try gpu.alloc((DRAFT_ROW + 1) * STREAMS * 4),
+            .hidden = try gpu.alloc((DRAFT_ROW + MAX_STREAMS) * STREAMS * 4),
             .draft_embed = part(shared, STREAMS, 2 * EMBD),
             .draft_hidden = part(shared, 0, STREAMS),
         };
@@ -530,11 +562,11 @@ pub const Model = struct {
                 if (b.ngram) |*n| n.hist = take(r.recurrent, &at, ng.HISTORY * STREAMS, pass == 1);
             }
             total = at;
-            if (pass == 0) r.recurrent = try gpu.alloc(MAX_TRACK * total);
+            if (pass == 0) r.recurrent = try gpu.alloc(self.n_slot * total);
         }
         self.version_bytes = total;
         // Kernels address the other versions relative to the first.
-        const reach = (MAX_TRACK - 1) * total;
+        const reach = (self.n_slot - 1) * total;
         for (r.blocks) |*b| {
             if (b.mixer == .recurrent) {
                 b.mixer.recurrent.state.len += reach;
@@ -542,11 +574,6 @@ pub const Model = struct {
             }
             if (b.ngram) |*n| n.hist.len += reach;
         }
-        const TAIL_BYTES = sa.TAIL * 128 * 4;
-        r.tails = try gpu.alloc((r.blocks.len + 1) * TAIL_BYTES);
-        for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| {
-            a.tail = r.tails.sub(i * TAIL_BYTES, TAIL_BYTES);
-        };
         if (self.opts.checkpoints > 0) r.checkpoints = try gpu.alloc(self.savedBytes(r) * self.opts.checkpoints);
 
         const s = mm.Shape{ .subgroup = sg, .topk = TOPK, .key_heads = HK };
@@ -571,6 +598,8 @@ pub const Model = struct {
             .draft_join = try one(gpu, "draft_join", hyper.source, s, &.{ "JOIN", "NORM" }),
             .draft_keys = try one(gpu, "draft_keys", sa.prep, s, &.{"KEYS"}),
             .draft_pick = try one(gpu, "draft_pick", dh.pick, s, &.{}),
+            .keep = try one(gpu, "keep", batch_rows.keep, s, &.{}),
+            .emit = try one(gpu, "emit", batch_rows.emit, s, &.{}),
             .conv_track = try one(gpu, "conv_track", dn.conv, s, &.{"TRACK"}),
             .state_track = try one(gpu, "state_track", dn.state, s, &.{"TRACK"}),
             .ngram_conv_track = try one(gpu, "ngram_conv_track", ng.conv, s, &.{"TRACK"}),
@@ -605,6 +634,8 @@ pub const Model = struct {
         };
     }
 
+    /// Bytes of the raw index keys of one block and sequence.
+    const TAIL_BYTES = sa.TAIL * 128 * 4;
     /// Attention cache bytes per position and block.
     const CACHE_ROW = .{ .keys = 512, .values = 512, .pool = 512 / sa.BLOCK };
     /// Memory that stays available to the rest of the system.
@@ -623,6 +654,15 @@ pub const Model = struct {
         for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| inline for (.{ "keys", "values", "pool" }) |name| {
             @field(a, name) = try self.gpus[g].alloc(rows * @field(CACHE_ROW, name));
         };
+        r.tails = try self.gpus[g].alloc(sequences * tailBytes(r));
+        for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| {
+            a.tail = r.tails.sub(i * TAIL_BYTES, r.tails.len - i * TAIL_BYTES);
+        };
+    }
+
+    /// Bytes of the raw index keys of one sequence.
+    fn tailBytes(r: *const Rank) u64 {
+        return (r.blocks.len + 1) * TAIL_BYTES;
     }
 
     // --- recording ---------------------------------------------------------------------------------------------------
@@ -890,7 +930,7 @@ pub const Model = struct {
             try s.begin(.{ .attention = a }, "attn in");
             try s.c.dispatch(&p.prep, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, eps, .{ 9, s.n, 1 });
             try s.c.dispatch(&p.index_query, &.{ w.index, a.index_norm, s.r.rope, w.prm, w.index_query }, eps, .{ 4, s.n, 1 });
-            try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.PoolPush{ .n_tok = s.n, .eps = s.m.spec.rms_eps }), .{ s.n / 4 + 1, 1, 1 });
+            try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, eps, .{ s.n, 1, 1 });
             try s.sync("attn prep");
             const cap = s.m.opts.context / sa.BLOCK;
             try s.c.dispatch(&p.score, &.{ w.index_query, a.pool, w.prm, w.scores }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ std.math.divCeil(u32, cap, sa.PART) catch unreachable, s.n, 1 });
@@ -965,9 +1005,8 @@ pub const Model = struct {
             try s.c.dispatch(&p.draft_input, &.{ w.emb, w.hidden, w.res, d.norms, w.prm, w.draft_embed, w.draft_hidden }, bytesOf(&dh.InputPush{ .eps = s.m.spec.rms_eps, .t0 = s.at }), .{ s.own, 1, 1 });
             s.c.barrier();
             if (keep) {
-                const rows = if (s.track) s.n else 1;
-                s.c.copy(w.res.sub((s.n - rows) * STREAMS * 4, rows * STREAMS * 4), w.hidden);
-                s.c.barrier();
+                try s.keepStreams(if (s.track) s.n else 1);
+                s.c.sync();
             }
             try s.product(2048, d.embed, s.part(w.draft_embed, EMBD), s.part(joined, EMBD), .{ .n_tok = s.own, .rows = EMBD }, 1);
             try s.product(2048, d.hidden, s.part(w.draft_hidden, STREAMS), s.part(w.res, STREAMS), .{ .n_tok = s.own, .rows = EMBD, .x_stride = STREAMS, .y_stride = STREAMS, .z_x = EMBD, .z_y = EMBD }, 4);
@@ -975,6 +1014,11 @@ pub const Model = struct {
             s.peer = .{};
             try s.streams(&p.draft_join, joined, d.block.mix.gamma, 0, s.own);
             try s.mixStreams(&d.block.mix, hyper.LOW, s.own);
+        }
+
+        /// Saves the residual streams of the last `n` tokens.
+        fn keepStreams(s: *Recorder, n: u32) !void {
+            try s.c.dispatch(&s.r.pipes.keep, &.{ s.w.res, s.w.hidden, s.w.prm }, bytesOf(&@as(u32, s.n - n)), .{ batch_rows.KEEP_GROUPS, n, 1 });
         }
 
         /// Fills the draft block's attention caches for the tokens of a trunk batch.
@@ -986,7 +1030,7 @@ pub const Model = struct {
             try s.draftInput(d, true);
             try s.begin(.{ .draft_keys = a }, "draft");
             try s.c.dispatch(&p.draft_keys, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 1, s.n, 1 });
-            try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.PoolPush{ .n_tok = s.n, .eps = eps }), .{ s.n / 4 + 1, 1, 1 });
+            try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ s.n, 1, 1 });
             try s.sync("draft");
             try s.c.dispatch(&p.index_tail, &.{ w.index, w.prm, a.tail }, bytesOf(&sa.TokPush{ .n_tok = s.n }), .{ 1, 1, 1 });
             try s.sync("draft");
@@ -1014,7 +1058,7 @@ pub const Model = struct {
         var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .own = n, .track = shape.tracked(), .tiled = n >= TILED and self.tiles };
         try c.begin();
         if (shape.kind == .draft) return self.recordDraft(&s);
-        c.copy(r.input.sub(0, 16), w.prm);
+        c.copy(r.input.sub(0, n * @sizeOf(Row)), w.prm);
         c.copy(r.input.sub(EMB_AT, n * EMBD * 4), w.emb);
         c.copy(r.input.sub(NGRAM_AT, n * EMBD * 4), w.ngram);
         c.barrier();
@@ -1064,15 +1108,10 @@ pub const Model = struct {
         if (rows > 0) {
             try s.mixStreams(&r.head, LOW, rows);
             const half = self.n_vocab / 2;
-            const lead = self.leadRows();
             try s.product(2048, r.output, w.x, w.vocab, .{ .n_tok = rows, .rows = half, .y_stride = half }, 1);
-            c.barrier();
-            for (0..rows) |i| {
-                const from = w.vocab.sub(i * half * 4, half * 4);
-                const to = r.logits.sub(i * self.n_vocab * 4, self.n_vocab * 4);
-                c.copy(from.sub(0, lead * 4), to.sub(g * lead * 4, lead * 4));
-                c.copy(from.sub(lead * 4, (half - lead) * 4), to.sub((2 * lead + g * (half - lead)) * 4, (half - lead) * 4));
-            }
+            c.sync();
+            const push = batch_rows.EmitPush{ .t0 = n - rows, .half = half, .lead = self.leadRows(), .me = @intCast(g) };
+            try c.dispatch(&r.pipes.emit, &.{ w.vocab, r.logits, w.prm }, bytesOf(&push), .{ std.math.divCeil(u32, half, 4 * 64) catch unreachable, rows, 1 });
             // What follows is only for the next batch, which will wait for it on the GPU.
             if (!split) s.signal() else c.barrier();
             try c.mark("output");
@@ -1091,69 +1130,40 @@ pub const Model = struct {
         return @min(DRAFT_VOCAB, self.n_vocab / 512 * 512) / 2;
     }
 
-    /// One token through the draft block: its input is row `prm[3]` of `Work.hidden` and one embedding.
+    /// One token of each of some streams through the draft block: its input is a row of `Work.hidden` and an embedding.
     fn recordDraft(self: *Model, s: *Recorder) !u32 {
         const r = s.r;
         const c = s.c;
         const w = s.w;
+        const n = s.n;
         const d = &r.draft.?;
-        c.copy(r.input.sub(0, 16), w.prm);
-        c.copy(r.input.sub(EMB_AT, EMBD * 4), w.emb);
+        c.copy(r.input.sub(0, n * @sizeOf(Row)), w.prm);
+        c.copy(r.input.sub(EMB_AT, n * EMBD * 4), w.emb);
         c.barrier();
         try s.draftInput(d, false);
         try s.attention(&d.block.mixer.attention);
-        try s.streams(&r.pipes.combine_norm, w.out, d.block.ffn.gamma, 0, 1);
-        try s.mixStreams(&d.block.ffn, hyper.LOW, 1);
+        try s.streams(&r.pipes.combine_norm, w.out, d.block.ffn.gamma, 0, n);
+        try s.mixStreams(&d.block.ffn, hyper.LOW, n);
         try s.experts(&d.block);
-        try s.streams(&r.pipes.combine_norm, w.out, d.head.gamma, 0, 1);
-        c.barrier();
-        c.copy(w.res.sub(0, STREAMS * 4), w.hidden.sub(DRAFT_ROW * STREAMS * 4, STREAMS * 4));
-        try s.mixStreams(&d.head, LOW, 1);
+        try s.streams(&r.pipes.combine_norm, w.out, d.head.gamma, 0, n);
+        try s.keepStreams(n);
+        try s.mixStreams(&d.head, LOW, n);
         const lead = self.leadRows();
-        try s.product(2048, r.output, w.x, w.vocab, .{ .n_tok = 1, .rows = lead }, 1);
+        try s.product(2048, r.output, w.x, w.vocab, .{ .n_tok = n, .rows = lead, .y_stride = lead }, 1);
         try s.sync("output");
-        try c.dispatch(&r.pipes.draft_pick, &.{ w.vocab, r.picks.sub(s.g * PICK_STRIDE, PICK_STRIDE) }, bytesOf(&dh.PickPush{ .rows = lead }), .{ 1, 1, 1 });
+        try c.dispatch(&r.pipes.draft_pick, &.{ w.vocab, r.picks.sub(s.g * MAX_STREAMS * PICK_BYTES, n * PICK_BYTES) }, bytesOf(&dh.PickPush{ .rows = lead }), .{ n, 1, 1 });
         try c.mark("output");
         return s.stop();
     }
 
     // --- evaluation --------------------------------------------------------------------------------------------------
 
-    pub fn position(self: *const Model) usize {
-        return self.cache.tokens().items.len;
+    fn prediction(self: *const Model, slot: usize) []f32 {
+        return self.host_logits.slice(f32, slot * self.n_vocab * 4, self.n_vocab);
     }
 
-    pub fn logits(self: *const Model) []f32 {
-        return self.host_logits.slice(f32, self.ahead.row * self.n_vocab * 4, self.n_vocab);
-    }
-
-    fn setParameters(self: *Model, pos: usize, hidden_row: usize) void {
-        self.input.slice(u32, 0, 4)[0..4].* = .{ @intCast(pos), @intCast(self.ahead.row), @as(u32, @intCast(self.cache.current)) * self.opts.context, @intCast(hidden_row) };
-    }
-
-    fn fillInput(self: *Model, toks: []const u32) !void {
-        const pos = self.position();
-        self.setParameters(pos, self.ahead.row);
-        const emb = self.input.slice(f32, EMB_AT, toks.len * EMBD);
-        const ngr = self.input.slice(f32, NGRAM_AT, toks.len * EMBD);
-        const row = pack.nativeBytes(self.embed_type, EMBD);
-        const dim: usize = self.ngrams.dim;
-        const cell = pack.nativeBytes(self.table_type, dim);
-        const list = self.cache.tokens();
-        try list.appendSlice(self.gpa, toks);
-        errdefer list.shrinkRetainingCapacity(pos);
-        const all = list.items;
-        var cells: [spec.NgramSpec.MAX_HEADS]u64 = undefined;
-        const heads = self.ngrams.heads();
-        for (toks, 0..) |t, i| {
-            if (t >= self.n_vocab) return error.InvalidToken;
-            try quant.dequantRow(self.embed_type, self.embeddings.bytes[t * row ..][0..row], emb[i * EMBD ..][0..EMBD]);
-            const p = pos + i;
-            self.ngrams.rows(.{ t, if (p > 0) all[p - 1] else null, if (p > 1) all[p - 2] else null }, &cells);
-            for (cells[0..heads], 0..) |c, h| {
-                try quant.dequantRow(self.table_type, self.table.bytes[@as(usize, @intCast(c)) * cell ..][0..cell], ngr[i * EMBD + h * dim ..][0..dim]);
-            }
-        }
+    fn tokens(self: *const Model, seq: usize) *std.ArrayList(u32) {
+        return &self.cache.sequences[seq].tokens;
     }
 
     /// Turns cooperative matrices on or off, if the GPUs have them.
@@ -1162,14 +1172,84 @@ pub const Model = struct {
         for (&self.recordings) |*r| r.shape = null;
     }
 
-    fn step(self: *Model, toks: []const u32, want: @FieldType(Shape, "logits")) !void {
-        std.debug.assert(self.position() + toks.len <= self.opts.context);
-        const shape = Shape{ .n = @intCast(toks.len), .logits = if (toks.len == 1 and want == .last) .each else want };
-        const rec = &self.recordings[if (shape.tracked()) 2 + toks.len else if (shape.logits == .each) 0 else if (want != .none) 2 else if (toks.len == MAX_BATCH) 1 else 2];
+    /// Waits until the device belongs to this thread. The caller holds `gate`.
+    fn enter(self: *Model) void {
+        const mine = self.tickets;
+        self.tickets += 1;
+        while (self.serving != mine) self.changed.waitUncancelable(self.io, &self.gate);
+    }
+
+    fn leave(self: *Model) void {
+        self.serving += 1;
+        self.changed.broadcast(self.io);
+    }
+
+    /// Consecutive tokens that continue a sequence.
+    const Run = struct {
+        seq: usize,
+        toks: []const u32,
+        /// The state before the first token is in the first of these slots. The state after each token goes to its own, or if
+        /// there is only one slot, the last state goes there.
+        slots: []const u8,
+    };
+
+    /// Evaluates one batch. The caller has the device and adds the tokens to their sequences.
+    fn step(self: *Model, runs: []const Run, want: @FieldType(Shape, "logits")) !void {
+        var n: usize = 0;
+        for (runs) |r| {
+            for (r.toks, 0..) |_, i| {
+                self.input.slice(Row, 0, MAX_BATCH)[n + i] = self.rowOf(r.seq, self.tokens(r.seq).items.len + i, .{
+                    .store = r.slots[@min(i, r.slots.len - 1)],
+                    .load = if (i == 0) r.slots[0] else batch_rows.NONE,
+                    .before = if (i == 0) r.slots[0] else batch_rows.NONE,
+                    .first = @intCast(n),
+                });
+            }
+            try self.embed(r, n);
+            n += r.toks.len;
+        }
+        const shape = Shape{ .n = @intCast(n), .logits = if (n == 1 and want == .last) .each else want };
+        const rec = &self.recordings[if (shape.tracked()) 1 + n else if (shape.logits == .each) 0 else if (want != .none) 2 else if (n == MAX_BATCH) 1 else 2];
         try self.prepareRecording(rec, shape);
-        try self.fillInput(toks);
         try self.submit(rec);
-        self.ahead = .{};
+    }
+
+    const Slots = struct { store: u32, load: u32 = batch_rows.NONE, before: u32, first: u32 };
+
+    fn rowOf(self: *const Model, seq: usize, pos: usize, s: Slots) Row {
+        std.debug.assert(pos < self.opts.context);
+        return .{
+            .pos = @intCast(pos),
+            .cache = @intCast(seq * self.opts.context),
+            .tail = @intCast(seq * (tailBytes(&self.ranks[0]) / 512)),
+            .load = s.load,
+            .store = s.store,
+            .before = s.before,
+            .first = s.first,
+        };
+    }
+
+    /// Host-side embeddings of a run whose first token is number `at` of the batch.
+    fn embed(self: *Model, r: Run, at: usize) !void {
+        const emb = self.input.slice(f32, EMB_AT + at * EMBD * 4, r.toks.len * EMBD);
+        const ngr = self.input.slice(f32, NGRAM_AT + at * EMBD * 4, r.toks.len * EMBD);
+        const row = pack.nativeBytes(self.embed_type, EMBD);
+        const dim: usize = self.ngrams.dim;
+        const cell = pack.nativeBytes(self.table_type, dim);
+        var cells: [spec.NgramSpec.MAX_HEADS]u64 = undefined;
+        const heads = self.ngrams.heads();
+        const seen = self.tokens(r.seq).items;
+        var last = [2]?u32{ if (seen.len > 0) seen[seen.len - 1] else null, if (seen.len > 1) seen[seen.len - 2] else null };
+        for (r.toks, 0..) |t, i| {
+            if (t >= self.n_vocab) return error.InvalidToken;
+            try quant.dequantRow(self.embed_type, self.embeddings.bytes[t * row ..][0..row], emb[i * EMBD ..][0..EMBD]);
+            self.ngrams.rows(.{ t, last[0], last[1] }, &cells);
+            last[1] = last[0];
+            last[0] = t;
+            for (cells[0..heads], 0..) |c, h| {
+                try quant.dequantRow(self.table_type, self.table.bytes[@as(usize, @intCast(c)) * cell ..][0..cell], ngr[i * EMBD + h * dim ..][0..dim]);
+            }
+        }
     }
 
     fn prepareRecording(self: *Model, rec: *Recording, shape: Shape) !void {
@@ -1179,142 +1259,499 @@ pub const Model = struct {
         rec.shape = shape;
     }
 
+    /// After a failure, the states of all streams are unknown.
     fn submit(self: *Model, rec: *Recording) !void {
-        errdefer {
-            // The recurrent state is no longer known; start over on the next request.
-            self.cache.clear();
-            self.ahead = .{};
-            self.dirty = true;
-        }
-        try self.ar.run(self.io, .{ &rec.cmd[0], &rec.cmd[1] }, rec.ops);
+        self.ar.run(self.io, .{ &rec.cmd[0], &rec.cmd[1] }, rec.ops) catch |e| {
+            self.fail();
+            return e;
+        };
     }
 
-    /// Appends tokens to the sequence. Afterwards `logits()` holds the prediction after the last one, if requested.
-    pub fn eval(self: *Model, toks: []const u32, want_logits: bool) !void {
-        if (toks.len == 0) return error.EmptyBatch;
-        if (self.position() + toks.len > self.opts.context) return error.ContextFull;
-        if (self.dirty) return error.StateLost;
-        var at: usize = 0;
-        while (at < toks.len) {
-            const n = @min(toks.len - at, MAX_BATCH);
-            try self.step(toks[at..][0..n], if (want_logits and at + n == toks.len) .last else .none);
-            at += n;
-        }
+    fn fail(self: *Model) void {
+        self.gate.lockUncancelable(self.io);
+        defer self.gate.unlock(self.io);
+        self.dirty = true;
     }
 
-    /// Appends one token, like `eval(&.{id}, true)`, and also evaluates guesses of the tokens after it. If the caller
-    /// goes on with a guessed token, its prediction is already there.
-    pub fn advance(self: *Model, id: u32) !void {
-        const a = &self.ahead;
-        if (a.row + 1 < a.n and a.toks[a.row + 1] == id) {
-            try self.cache.tokens().append(self.gpa, id);
-            a.row += 1;
-            switch (self.guesses.from) {
-                .draft => self.stats.draft.right += 1,
-                .lookup => self.stats.lookup.right += 1,
+    /// A text that one thread continues.
+    pub const Stream = struct {
+        m: *Model = undefined,
+        /// `decoding` ones need another batch soon, `waiting` ones now.
+        phase: enum { closed, idle, decoding, waiting, taken } = .closed,
+        /// The next batch waits for this stream.
+        awaited: bool = false,
+        /// Did not come back in time for the last batch: do not wait for it again.
+        late: bool = false,
+        failed: ?anyerror = null,
+        seq: usize = undefined,
+        /// Its tokens in the last batch, and where the state and the prediction after each are.
+        toks: [MAX_TRACK]u32 = undefined,
+        slots: [MAX_TRACK]u8 = undefined,
+        n: usize = 1,
+        /// The last of them that belongs to the text.
+        row: usize = 0,
+        guesses: Guesses = .{},
+        /// Text that the next tokens may resemble, for example an earlier answer to a similar prompt. The caller owns it.
+        prior: []const u32 = &.{},
+        stats: Stats = .{},
+
+        pub fn position(s: *const Stream) usize {
+            return s.m.tokens(s.seq).items.len;
+        }
+
+        pub fn logits(s: *const Stream) []f32 {
+            return s.m.prediction(s.slots[s.row]);
+        }
+
+        /// The stream stops decoding, or wants another batch.
+        fn arrive(s: *Stream, phase: @FieldType(Stream, "phase")) void {
+            s.phase = phase;
+            if (s.awaited) _ = s.m.missing.fetchSub(1, .acq_rel);
+            s.awaited = false;
+        }
+
+        /// Gives up the states of guesses that were not taken.
+        fn settle(s: *Stream) void {
+            for (s.slots[s.row + 1 .. s.n]) |x| s.m.slots[x] = false;
+            s.slots[0] = s.slots[s.row];
+            s.n = 1;
+            s.row = 0;
+        }
+
+        fn run(s: *const Stream, toks: []const u32) Run {
+            return .{ .seq = s.seq, .toks = toks, .slots = s.slots[0..s.n] };
+        }
+
+        /// Appends tokens to the text. Afterwards `logits()` holds the prediction after the last one, if requested.
+        pub fn eval(s: *Stream, toks: []const u32, want_logits: bool) !void {
+            const m = s.m;
+            if (toks.len == 0) return error.EmptyBatch;
+            if (s.position() + toks.len > m.opts.context) return error.ContextFull;
+            m.gate.lockUncancelable(m.io);
+            defer m.gate.unlock(m.io);
+            s.arrive(.idle);
+            s.settle();
+            s.guesses = .{};
+            var at: usize = 0;
+            while (at < toks.len) {
+                const part = toks[at..][0..@min(toks.len - at, MAX_BATCH)];
+                at += part.len;
+                m.enter(); // others get their turn between the batches
+                defer m.leave();
+                if (m.dirty) return error.StateLost;
+                try m.tokens(s.seq).ensureUnusedCapacity(m.gpa, part.len);
+                {
+                    m.gate.unlock(m.io);
+                    defer m.gate.lockUncancelable(m.io);
+                    try m.step(&.{s.run(part)}, if (want_logits and at == toks.len) .last else .none);
+                }
+                m.tokens(s.seq).appendSliceAssumeCapacity(part);
+            }
+        }
+
+        /// Appends one token, like `eval(&.{id}, true)`, and also evaluates guesses of the tokens after it. If the caller
+        /// goes on with a guessed token, its prediction is already there. Streams that need a batch at about the same time
+        /// share one.
+        pub fn advance(s: *Stream, id: u32) !void {
+            const m = s.m;
+            m.gate.lockUncancelable(m.io);
+            defer m.gate.unlock(m.io);
+            if (m.dirty) return error.StateLost;
+            if (s.row + 1 < s.n and s.toks[s.row + 1] == id) {
+                try m.tokens(s.seq).append(m.gpa, id);
+                m.slots[s.slots[s.row]] = false;
+                s.row += 1;
+                switch (s.guesses.from) {
+                    .draft => s.stats.draft.right += 1,
+                    .lookup => s.stats.lookup.right += 1,
+                    .none => {},
+                }
+                return;
+            }
+            if (s.position() + 1 > m.opts.context) return error.ContextFull;
+            if (id >= m.n_vocab) return error.InvalidToken;
+            s.guesses.made = s.n - 1;
+            s.guesses.right = s.row;
+            s.settle();
+            s.toks[0] = id;
+            s.failed = null;
+            s.late = false;
+            s.arrive(.waiting);
+            if (m.led) {
+                while (s.phase != .decoding) m.changed.waitUncancelable(m.io, &m.gate);
+            } else m.serveWaiting();
+            if (s.failed) |e| return e;
+        }
+
+        /// Remembers the state at the current position, replacing one that is unlikely to be needed. `with_logits`:
+        /// `logits()` holds the unchanged prediction for this position, which is kept too.
+        pub fn save(s: *Stream, with_logits: bool) !void {
+            const m = s.m;
+            m.gate.lockUncancelable(m.io);
+            defer m.gate.unlock(m.io);
+            m.enter();
+            defer m.leave();
+            if (m.dirty) return error.StateLost;
+            try s.saveNow(with_logits);
+        }
+
+        /// The caller has the device and holds `gate`.
+        fn saveNow(s: *Stream, with_logits: bool) !void {
+            const m = s.m;
+            const i = m.cache.slotToSave(s.seq) orelse return;
+            m.cache.saved[i] = null;
+            {
+                m.gate.unlock(m.io);
+                defer m.gate.lockUncancelable(m.io);
+                errdefer m.fail();
+                try m.copyState(i, s, false);
+                if (with_logits) @memcpy(m.savedLogits(i), s.logits());
+            }
+            m.cache.noteSaved(i, s.seq, with_logits);
+        }
+
+        /// Goes back to an empty text and forgets the present one.
+        pub fn restart(s: *Stream) !void {
+            const m = s.m;
+            m.gate.lockUncancelable(m.io);
+            defer m.gate.unlock(m.io);
+            s.arrive(.idle);
+            s.settle();
+            s.guesses = .{};
+            m.enter();
+            defer m.leave();
+            m.cache.restart(s.seq);
+            m.gate.unlock(m.io);
+            defer m.gate.lockUncancelable(m.io);
+            errdefer m.fail();
+            try m.clearState(s.slots[0]);
+        }
+
+        /// Ends the use of the stream. Later texts can still continue this one.
+        pub fn close(s: *Stream) void {
+            const m = s.m;
+            m.gate.lockUncancelable(m.io);
+            defer m.gate.unlock(m.io);
+            s.arrive(.idle);
+            if (!m.dirty) {
+                m.enter();
+                defer m.leave();
+                if (!m.dirty) s.saveNow(false) catch {};
+            }
+            s.settle();
+            s.release();
+        }
+
+        fn release(s: *Stream) void {
+            const m = s.m;
+            m.slots[s.slots[0]] = false;
+            m.cache.sequences[s.seq].busy = false;
+            s.phase = .closed;
+            m.changed.broadcast(m.io);
+        }
+    };
+
+    /// Where the guesses of a stream's last batch came from and what became of them.
+    const Guesses = struct {
+        from: enum { none, draft, lookup } = .none,
+        /// The draft block's probabilities.
+        stated: [MAX_TRACK - 1]f32 = undefined,
+        made: usize = 0,
+        right: usize = 0,
+        /// Streams in the batch, and what it took for each of them.
+        texts: usize = 1,
+        ms: f32 = 0,
+    };
+
+    /// Starts a stream with the text that shares the most reusable tokens with `want`, or an empty one in place of the least
+    /// recently used. Its `position()` is the number of tokens that need no evaluation. If that is all of them, `logits()`
+    /// holds the prediction after the last one.
+    /// Attention caches only grow, so a saved state is valid while its sequence still starts with the same tokens.
+    pub fn open(self: *Model, want: []const u32) !*Stream {
+        self.gate.lockUncancelable(self.io);
+        defer self.gate.unlock(self.io);
+        while (true) {
+            self.enter();
+            if (!self.dirty) break;
+            // Start over once the streams that lost their state are gone.
+            if (for (&self.streams) |*s| {
+                if (s.phase != .closed) break false;
+            } else true) {
+                errdefer self.leave();
+                self.reset() catch return error.DeviceLost;
+                break;
+            }
+            self.leave();
+            self.changed.waitUncancelable(self.io, &self.gate);
+        }
+        defer self.leave();
+        const s = for (self.streams[0..self.places]) |*s| {
+            if (s.phase == .closed) break s;
+        } else return error.Busy;
+        const plan = self.cache.find(want);
+        s.* = .{ .m = self, .phase = .idle, .seq = plan.seq };
+        s.slots[0] = self.takeSlot();
+        errdefer s.release();
+        {
+            self.gate.unlock(self.io);
+            defer self.gate.lockUncancelable(self.io);
+            errdefer self.fail();
+            if (plan.fork) |from| try self.copyCaches(from, plan.seq, plan.len);
+            if (plan.saved) |i| {
+                try self.copyState(i, s, true);
+                if (plan.len == want.len) @memcpy(s.logits(), self.savedLogits(i));
+            } else try self.clearState(s.slots[0]);
+        }
+        errdefer self.dirty = true;
+        try self.cache.apply(self.gpa, plan, want);
+        if (plan.fork != null) try s.saveNow(plan.len == want.len);
+        return s;
+    }
+
+    /// There is always one: see `MAX_SLOTS` and `freeRows`.
+    fn takeSlot(self: *Model) u8 {
+        const i = std.mem.indexOfScalar(bool, self.slots[0..self.n_slot], false).?;
+        self.slots[i] = true;
+        return @intCast(i);
+    }
+
+    /// Most tokens in the next batch of `texts` streams. It leaves a slot for each stream that may still be opened.
+    fn freeRows(self: *const Model, texts: usize) usize {
+        var unopened: usize = 0;
+        for (self.streams[0..self.places]) |*s| unopened += @intFromBool(s.phase == .closed);
+        const free = std.mem.count(bool, self.slots[0..self.n_slot], &.{false});
+        return @min(MAX_TRACK, texts + (free -| unopened));
+    }
+
+    /// Evaluates a batch for all waiting streams. The caller holds `gate`.
+    fn serveWaiting(self: *Model) void {
+        self.led = true;
+        self.enter();
+        self.gather();
+        self.led = false;
+        var set: [MAX_STREAMS]*Stream = undefined;
+        var n: usize = 0;
+        for (&self.streams) |*s| if (s.phase == .waiting) {
+            s.phase = .taken;
+            set[n] = s;
+            n += 1;
+        };
+        const limit = self.freeRows(n);
+        const lost = self.dirty;
+        self.gate.unlock(self.io);
+        const failed: ?anyerror = if (lost) error.StateLost else if (self.decode(set[0..n], limit)) null else |e| e;
+        self.gate.lockUncancelable(self.io);
+        for (set[0..n]) |s| {
+            if (failed == null) {
+                s.phase = .decoding;
+                self.tokens(s.seq).appendAssumeCapacity(s.toks[0]);
+            } else {
+                self.dirty = true;
+                s.failed = failed;
+                s.phase = .decoding;
+            }
+        }
+        self.leave();
+    }
+
+    /// Waits for the streams that are about to need a batch, but for no longer than half of the time of one: a batch of their
+    /// own would take longer.
+    fn gather(self: *Model) void {
+        var n: usize = 0;
+        for (&self.streams) |*s| if (s.phase == .decoding and !s.late) {
+            s.awaited = true;
+            n += 1;
+        };
+        if (n == 0) return;
+        self.missing.store(n, .release);
+        self.gate.unlock(self.io);
+        const t0 = Io.Timestamp.now(self.io, .awake);
+        while (self.missing.load(.acquire) > 0 and millis(t0, Io.Timestamp.now(self.io, .awake)) < self.policy.batch[1] / 2) std.atomic.spinLoopHint();
+        self.gate.lockUncancelable(self.io);
+        for (&self.streams) |*s| if (s.awaited) {
+            s.awaited = false;
+            s.late = true;
+        };
+    }
+
+    /// The next token of each stream, with guesses for up to `limit` tokens in total. The caller has the device.
+    fn decode(self: *Model, set: []const *Stream, limit: usize) !void {
+        for (set) |s| {
+            const g = &s.guesses;
+            switch (g.from) {
+                .draft => self.policy.learnDraft(g.texts, g.ms, g.stated[0..g.made], g.right),
+                .lookup => self.policy.learnRepeat(g.texts, g.ms, g.made, g.right),
                 .none => {},
             }
-            return;
+            g.* = .{};
         }
-        if (self.position() + 1 > self.opts.context) return error.ContextFull;
-        if (self.dirty) return error.StateLost;
-        if (id >= self.n_vocab) return error.InvalidToken;
-        if (a.n > 0) switch (self.guesses.from) {
-            .draft => self.policy.learnDraft(self.guesses.stated[0 .. a.n - 1], a.row, self.guesses.steps),
-            .lookup => self.policy.learnRepeat(a.n - 1, a.row),
-            .none => {},
-        };
-        var batch: [MAX_TRACK]u32 = undefined;
-        batch[0] = id;
-        const n = 1 + try self.guess(id, batch[1..]);
-        self.stats.batches += 1;
-        if (n == 1) {
-            try self.step(batch[0..1], .last);
-        } else try self.step(batch[0..n], .each);
-        self.cache.tokens().shrinkRetainingCapacity(self.position() + 1 - n);
-        self.ahead = .{ .toks = batch, .n = n };
+        const drafts = try self.guess(set, limit);
+        var runs: [MAX_STREAMS]Run = undefined;
+        var total: usize = 0;
+        {
+            self.gate.lockUncancelable(self.io);
+            defer self.gate.unlock(self.io);
+            for (set, runs[0..set.len]) |s, *r| {
+                for (s.slots[1..s.n]) |*x| x.* = self.takeSlot();
+                r.* = s.run(s.toks[0..s.n]);
+                total += s.n;
+                // Appending cannot fail once the batch is done.
+                try self.tokens(s.seq).ensureUnusedCapacity(self.gpa, 1);
+            }
+        }
+        try self.step(runs[0..set.len], .each);
+        for (set) |s| {
+            s.guesses.texts = set.len;
+            s.guesses.ms = self.policy.cost(set.len, total, drafts);
+            s.stats.batches += 1;
+        }
     }
 
-    /// Likely successors of the sequence followed by `id`.
-    fn guess(self: *Model, id: u32, out: []u32) !usize {
-        const room = @min(out.len, self.opts.context - self.position() - 1);
-        const g = &self.guesses;
-        g.* = .{};
-        const found = self.policy.repeat(lookup(self.cache.tokens().items, self.prior, id, out[0..@min(room, self.opts.lookup)]));
-        if (found > 0) {
-            g.from = .lookup;
-            self.stats.lookup.guessed += found;
-            return found;
+    /// Adds likely successors to the tokens of each stream. Returns how long the draft block usually takes for that.
+    fn guess(self: *Model, set: []const *Stream, limit: usize) !f32 {
+        const policy = &self.policy;
+        var total = set.len;
+        // Most guesses for each stream, and how many of them come from repeated text.
+        var most: [MAX_STREAMS]usize = undefined;
+        var found: [MAX_STREAMS]usize = undefined;
+        for (set, most[0..set.len], found[0..set.len]) |s, *m, *f| {
+            const room = @min(limit - total, self.opts.context - s.position() - 1);
+            const seen = self.tokens(s.seq).items;
+            f.* = policy.repeat(set.len, total, limit, lookup(seen, s.prior, s.toks[0], s.toks[1..][0..@min(room, self.opts.lookup)]));
+            m.* = if (f.* > 0) f.* else @min(room, self.opts.draft);
         }
+        // Places go to the guesses that are usually the most likely.
+        var part: [MAX_STREAMS]usize = @splat(0);
+        for (total..limit) |_| {
+            var pick: ?usize = null;
+            var top: f32 = 0;
+            for (0..set.len) |i| {
+                const p = std.math.pow(f32, if (found[i] > 0) policy.repeated else policy.next, @floatFromInt(part[i] + 1));
+                if (part[i] < most[i] and p > top) {
+                    top = p;
+                    pick = i;
+                }
+            }
+            part[pick orelse break] += 1;
+        }
+        // Texts for which the draft block goes on, those with the most certain guesses first.
+        var going: [MAX_STREAMS]usize = undefined;
+        var sure: [MAX_STREAMS]f32 = @splat(1);
         var n: usize = 0;
-        var sure: f32 = 1;
-        const most = @min(room, self.opts.draft);
-        if (most > 0) g.from = .draft;
-        while (n < most and self.policy.goOn(n, sure)) : (n += 1) {
-            const pick = try self.draftStep(if (n == 0) id else out[n - 1], self.position() + n, if (n == 0) self.ahead.row else DRAFT_ROW);
-            g.steps += 1;
-            sure *= self.policy.chance(pick.p);
-            if (!self.policy.keep(n + 1, sure)) break;
-            g.stated[n] = pick.p;
-            out[n] = pick.id;
+        for (set, 0..) |s, i| {
+            if (found[i] > 0) {
+                s.guesses.from = .lookup;
+                s.n += part[i];
+                total += part[i];
+                s.stats.lookup.guessed += part[i];
+            } else if (most[i] > 0) {
+                s.guesses.from = .draft;
+                going[n] = i;
+                n += 1;
+            }
         }
-        self.stats.draft.guessed += n;
-        return n;
+        var ms: f32 = 0;
+        while (true) {
+            n = policy.draftFor(set.len, total, limit, sure[0..n]).n;
+            if (n == 0) break;
+            var in: [MAX_STREAMS]DraftInput = undefined;
+            for (in[0..n], going[0..n]) |*x, i| {
+                const s = set[i];
+                x.* = .{ .id = s.toks[s.n - 1], .seq = s.seq, .pos = s.position() + s.n - 1, .before = if (s.n == 1) s.slots[0] else DRAFT_ROW + i, .store = DRAFT_ROW + i };
+            }
+            var picks: [MAX_STREAMS]Pick = undefined;
+            try self.draftStep(in[0..n], picks[0..n]);
+            ms += policy.draft[n];
+            for (0..n) |k| {
+                const next = .{ sure[k] * policy.chance(picks[k].p), going[k], picks[k] };
+                var j = k;
+                while (j > 0 and sure[j - 1] < next[0]) : (j -= 1) {
+                    sure[j] = sure[j - 1];
+                    going[j] = going[j - 1];
+                    picks[j] = picks[j - 1];
+                }
+                sure[j] = next[0];
+                going[j] = next[1];
+                picks[j] = next[2];
+            }
+            const kept = policy.keep(set.len, total, limit, sure[0..n]);
+            n = 0;
+            for (0..kept) |k| {
+                const s = set[going[k]];
+                s.guesses.stated[s.n - 1] = picks[k].p;
+                s.toks[s.n] = picks[k].id;
+                s.n += 1;
+                s.stats.draft.guessed += 1;
+                total += 1;
+                if (s.n > most[going[k]]) continue;
+                going[n] = going[k];
+                sure[n] = sure[k];
+                n += 1;
+            }
+        }
+        return ms;
     }
 
-    /// The draft block's choice after token `id` at `pos`, given the row of `Work.hidden` for the token before.
-    fn draftStep(self: *Model, id: u32, pos: usize, hidden_row: usize) !struct { id: u32, p: f32 } {
-        const rec = &self.recordings[if (self.turn == 0) 3 else self.recordings.len - 1];
+    /// A token at `pos` of a sequence. `before` and `store` are rows of `Work.hidden`: for the token before and the result.
+    const DraftInput = struct { id: u32, seq: usize, pos: usize, before: usize, store: usize };
+    const Pick = struct { id: u32, p: f32 };
+
+    /// The draft block's choices after some tokens.
+    fn draftStep(self: *Model, in: []const DraftInput, out: []Pick) !void {
+        const rec = &self.recordings[DRAFTS + self.turn * @as(usize, MAX_STREAMS) + in.len - 1];
         self.turn ^= 1;
-        try self.prepareRecording(rec, .{ .n = 1, .logits = .last, .kind = .draft });
-        self.setParameters(pos, hidden_row);
+        try self.prepareRecording(rec, .{ .n = @intCast(in.len), .logits = .last, .kind = .draft });
         const row = pack.nativeBytes(self.embed_type, EMBD);
-        try quant.dequantRow(self.embed_type, self.embeddings.bytes[id * row ..][0..row], self.input.slice(f32, EMB_AT, EMBD));
-        try self.submit(rec);
-        var best: struct { id: u32, logit: f32, sum: f32 } = .{ .id = 0, .logit = -std.math.inf(f32), .sum = 0 };
-        for (0..2) |g| {
-            const o = self.host_picks.slice(u32, g * PICK_STRIDE, 3);
-            const v: f32 = @bitCast(o[0]);
-            const sum: f32 = @bitCast(o[2]);
-            if (o[1] >= self.leadRows()) return error.NonFiniteLogits;
-            if (v > best.logit) {
-                best = .{ .id = o[1] + @as(u32, @intCast(g)) * self.leadRows(), .logit = v, .sum = sum + best.sum * @exp(best.logit - v) };
-            } else best.sum += sum * @exp(v - best.logit);
+        for (in, 0..) |x, i| {
+            self.input.slice(Row, 0, MAX_STREAMS)[i] = self.rowOf(x.seq, x.pos, .{ .before = @intCast(x.before), .store = @intCast(x.store), .first = @intCast(i) });
+            try quant.dequantRow(self.embed_type, self.embeddings.bytes[x.id * row ..][0..row], self.input.slice(f32, EMB_AT + i * EMBD * 4, EMBD));
         }
-        return .{ .id = best.id, .p = 1 / best.sum };
+        try self.submit(rec);
+        for (out, 0..) |*o, i| {
+            var best: struct { id: u32, logit: f32, sum: f32 } = .{ .id = 0, .logit = -std.math.inf(f32), .sum = 0 };
+            for (0..2) |g| {
+                const x = self.host_picks.slice(u32, (g * MAX_STREAMS + i) * PICK_BYTES, 3);
+                const v: f32 = @bitCast(x[0]);
+                const sum: f32 = @bitCast(x[2]);
+                if (x[1] >= self.leadRows()) return error.NonFiniteLogits;
+                if (v > best.logit) {
+                    best = .{ .id = x[1] + @as(u32, @intCast(g)) * self.leadRows(), .logit = v, .sum = sum + best.sum * @exp(best.logit - v) };
+                } else best.sum += sum * @exp(v - best.logit);
+            }
+            o.* = .{ .id = best.id, .p = 1 / best.sum };
+        }
     }
 
-    /// Forgets all sequences.
-    pub fn reset(self: *Model) !void {
-        try self.clearState();
+    /// Forgets all sequences. No stream may be open.
+    fn reset(self: *Model) !void {
+        for (&self.gpus, &self.ranks) |*g, *r| try g.clear(r.work.count);
         self.cache.clear();
         self.dirty = false;
     }
 
-    fn clearState(self: *Model) !void {
+    fn clearState(self: *Model, slot: usize) !void {
         for (&self.gpus, &self.ranks) |*g, *r| {
-            try g.clear(r.recurrent.sub(0, self.version_bytes));
-            try g.clear(r.work.hidden);
-            try g.clear(r.work.count);
+            try g.clear(r.recurrent.sub(slot * self.version_bytes, self.version_bytes));
+            try g.clear(r.work.hidden.sub(slot * STREAMS * 4, STREAMS * 4));
         }
-        self.ahead = .{};
     }
 
     fn savedBytes(self: *const Model, r: *const Rank) u64 {
-        return self.version_bytes + r.tails.len + STREAMS * 4;
+        return self.version_bytes + tailBytes(r) + STREAMS * 4;
     }
 
-    fn copyState(self: *Model, slot: usize, restore: bool) !void {
-        const row = self.ahead.row;
+    /// Copies the last state of a stream to saved state `i`, or back.
+    fn copyState(self: *Model, i: usize, s: *const Stream, restore: bool) !void {
+        const slot = s.slots[s.row];
         for (&self.gpus, &self.ranks) |*g, *r| {
-            const there = r.checkpoints.sub(slot * self.savedBytes(r), self.savedBytes(r));
-            const live = [_]Span{ r.recurrent.sub(row * self.version_bytes, self.version_bytes), r.tails, r.work.hidden.sub(row * STREAMS * 4, STREAMS * 4) };
+            const there = r.checkpoints.sub(i * self.savedBytes(r), self.savedBytes(r));
+            const live = [_]Span{ r.recurrent.sub(slot * self.version_bytes, self.version_bytes), r.tails.sub(s.seq * tailBytes(r), tailBytes(r)), r.work.hidden.sub(@as(u64, slot) * STREAMS * 4, STREAMS * 4) };
             var pairs: [live.len][2]Span = undefined;
             var at: u64 = 0;
-            for (live, &pairs) |s, *p| {
-                const x = there.sub(at, s.len);
-                p.* = if (restore) .{ x, s } else .{ s, x };
-                at += s.len;
+            for (live, &pairs) |x, *p| {
+                const y = there.sub(at, x.len);
+                p.* = if (restore) .{ y, x } else .{ x, y };
+                at += x.len;
             }
             try g.copyNow(&pairs);
         }
@@ -1322,38 +1759,6 @@ pub const Model = struct {
 
     fn savedLogits(self: *Model, slot: usize) []f32 {
         return self.saved_logits[slot * self.n_vocab ..][0..self.n_vocab];
-    }
-
-    /// Remembers the state at the current position, replacing one that is unlikely to be needed. `with_logits`: `logits()`
-    /// holds the unchanged prediction for this position, which is kept too.
-    pub fn save(self: *Model, with_logits: bool) !void {
-        const slot = self.cache.slotToSave() orelse return;
-        self.cache.saved[slot] = null;
-        try self.copyState(slot, false);
-        if (with_logits) @memcpy(self.savedLogits(slot), self.logits());
-        self.cache.noteSaved(slot, with_logits);
-    }
-
-    /// Continues the sequence that shares the most reusable tokens with `want`, or starts a new one in place of the least
-    /// recently used. Returns the number of tokens that need no evaluation. If that is all of them, `logits()` holds the
-    /// prediction after the last one.
-    /// Attention caches only grow, so a saved state is valid while its sequence still starts with the same tokens.
-    pub fn rewind(self: *Model, want: []const u32) !usize {
-        if (self.dirty) try self.reset();
-        const plan = self.cache.find(want, true);
-        if (plan.seq != self.cache.current) {
-            if (plan.saved) |i| self.cache.touch(i);
-            try self.save(false);
-        }
-        if (plan.fork) |from| try self.copyCaches(from, plan.seq, plan.len);
-        if (plan.saved) |i| {
-            self.ahead = .{};
-            try self.copyState(i, true);
-            if (plan.len == want.len) @memcpy(self.logits(), self.savedLogits(i));
-        } else if (plan.len == 0) try self.clearState();
-        try self.cache.apply(self.gpa, plan, want);
-        if (plan.fork != null) try self.save(plan.len == want.len);
-        return plan.len;
     }
 
     /// Copies the attention caches of the first `len` positions of a sequence.
@@ -1381,6 +1786,8 @@ pub const Model = struct {
             for (sizes) |x| n += x;
             break :blk n;
         };
+        const s = try self.open(&.{});
+        defer s.close();
         const seen = try self.gpa.alloc([2][total]f32, 2);
         defer self.gpa.free(seen);
         defer {
@@ -1391,8 +1798,8 @@ pub const Model = struct {
             self.trace_ops = @intCast(op);
             for (0..2) |pass| {
                 for (&self.recordings) |*r| r.shape = null;
-                try self.reset();
-                if (pass == 0) try self.step(toks, .none) else for (toks) |t| try self.step(&.{t}, .none);
+                try s.restart();
+                if (pass == 0) try s.eval(toks, false) else for (toks) |t| try s.eval(&.{t}, false);
                 const last = if (pass == 0) toks.len - 1 else 0;
                 for (&self.gpus, &self.ranks, &seen[pass]) |*g, *r, *to| {
                     var at: usize = 0;
@@ -1427,53 +1834,78 @@ pub const Model = struct {
     /// The first use of each buffer and command recording is slow. This takes that time in advance, then measures how long
     /// batches take, on which the number of guesses depends.
     pub fn warmUp(self: *Model) !void {
+        const s = try self.open(&.{});
+        defer s.close();
         var toks: [MAX_BATCH]u32 = undefined;
         for (&toks, 0..) |*t, i| t.* = @intCast(i * 97 % self.n_vocab);
-        try self.warmStep(&toks, .last);
-        try self.warmStep(&toks, .none);
+        try s.eval(&toks, true);
+        try s.eval(&toks, false);
         // One batch for each choice of kernels.
-        for ([_]usize{ TILED, MAX_TRACK + 1 }) |n| try self.warmStep(toks[0..n], .last);
-        try self.reset(); // batches take a little longer further on
-        var took: [MAX_TRACK + 1]f32 = undefined; // the draft step first
-        const sizes = @max(self.opts.draft, self.opts.lookup) + 2;
-        for (took[0..sizes], 0..) |*ms, n| {
-            var runs: [8]f32 = undefined;
-            for (&runs) |*r| {
-                const t0 = Io.Timestamp.now(self.io, .awake);
-                if (n > 0) try self.warmStep(toks[0..n], .each) else if (self.opts.draft > 0) _ = try self.draftStep(toks[0], 0, 0);
-                r.* = @as(f32, @floatFromInt(t0.durationTo(Io.Timestamp.now(self.io, .awake)).toMicroseconds())) / 1000;
-            }
-            const steady = runs[3..]; // the first ones record
-            std.mem.sort(f32, steady, {}, std.sort.asc(f32));
-            ms.* = steady[steady.len / 2];
+        for ([_]usize{ TILED, MAX_TRACK + 1 }) |n| {
+            if (s.position() + n > self.opts.context) try s.restart();
+            try s.eval(toks[0..n], true);
         }
-        for (took[sizes..], sizes..) |*ms, n| ms.* = took[n - 1];
-        self.policy = .init(took, took[0]);
-        try self.reset();
+        try s.restart(); // batches take a little longer further on
+        var policy = Policy.init(@splat(1), @splat(1));
+        const largest = @max(self.opts.draft, self.opts.lookup) + 1;
+        const sizes = @min(MAX_TRACK, if (self.places > 1) @max(largest, self.places) else largest);
+        for (policy.batch[1..], 1..) |*ms, n| ms.* = if (n <= sizes) try self.typical(s, toks[0..n], true) else policy.batch[n - 1];
+        for (policy.draft[1..], 1..) |*ms, n| ms.* = if (self.opts.draft == 0) 0 else if (n <= self.places) try self.typical(s, toks[0..n], false) else policy.draft[n - 1];
+        self.policy = .init(policy.batch, policy.draft);
+        try s.restart();
     }
 
-    /// Evaluates tokens whose text does not matter, from the beginning again when the context is full.
-    fn warmStep(self: *Model, toks: []const u32, want: @FieldType(Shape, "logits")) !void {
-        if (self.position() + toks.len > self.opts.context) try self.reset();
-        try self.step(toks, want);
+    /// Usual milliseconds of a tracked batch or a draft step with these tokens.
+    fn typical(self: *Model, s: *Stream, toks: []const u32, trunk: bool) !f32 {
+        var runs: [8]f32 = undefined;
+        for (&runs) |*r| {
+            const t0 = Io.Timestamp.now(self.io, .awake);
+            try self.trial(s, toks, trunk);
+            r.* = millis(t0, Io.Timestamp.now(self.io, .awake));
+        }
+        const steady = runs[3..]; // the first ones record
+        std.mem.sort(f32, steady, {}, std.sort.asc(f32));
+        return steady[steady.len / 2];
     }
 
-    /// Prints how long a draft step and batches of each tracked size take.
+    /// One tracked batch or draft step. The text does not matter, and no other stream may be open.
+    fn trial(self: *Model, s: *Stream, toks: []const u32, trunk: bool) !void {
+        if (trunk) {
+            if (s.position() + toks.len > self.opts.context) try s.restart();
+            s.settle();
+            for (s.slots[1..toks.len]) |*x| x.* = self.takeSlot();
+            s.n = toks.len;
+            try self.step(&.{s.run(toks)}, .each);
+            try self.tokens(s.seq).appendSlice(self.gpa, toks);
+            for (s.slots[0 .. s.n - 1]) |x| self.slots[x] = false;
+            s.row = s.n - 1;
+            return;
+        }
+        var in: [MAX_STREAMS]DraftInput = undefined;
+        for (in[0..toks.len], toks, 0..) |*x, t, i| x.* = .{ .id = t, .seq = s.seq, .pos = i, .before = s.slots[s.row], .store = DRAFT_ROW + i };
+        var picks: [MAX_STREAMS]Pick = undefined;
+        try self.draftStep(in[0..toks.len], picks[0..toks.len]);
+    }
+
+    /// Prints how long draft steps and batches of each tracked size take.
     pub fn timeBatches(self: *Model, w: *Io.Writer) !void {
-        try w.print("measured by warmUp: draft step {d:.2} ms, batches {any:.2}\n", .{ self.policy.draft, self.policy.batch[1..] });
+        try w.print("measured by warmUp: draft steps {any:.2} ms, batches {any:.2}\n", .{ self.policy.draft[1..][0..self.places], self.policy.batch[1..] });
+        const s = try self.open(&.{});
+        defer s.close();
         const reps = 12;
-        try self.reset();
         var toks: [MAX_TRACK]u32 = undefined;
-        for (0..MAX_TRACK + 1) |n| {
-            if (n == 0 and self.opts.draft == 0) continue;
-            var t0 = Io.Timestamp.now(self.io, .awake);
-            for (0..reps + 1) |r| {
-                if (r == 1) t0 = Io.Timestamp.now(self.io, .awake); // the first one records
-                for (&toks, 0..) |*t, i| t.* = @intCast((r * 1009 + i * 7919 + n * 131) % 60_000);
-                if (n == 0) _ = try self.draftStep(toks[0], 0, 0) else try self.step(toks[0..n], .each);
+        for ([_]bool{ false, true }) |trunk| {
+            if (!trunk and self.opts.draft == 0) continue;
+            try w.writeAll(if (trunk) ", batches" else "draft steps");
+            for (1..(if (trunk) MAX_TRACK else self.places) + 1) |n| {
+                var t0 = Io.Timestamp.now(self.io, .awake);
+                for (0..reps + 1) |r| {
+                    if (r == 1) t0 = Io.Timestamp.now(self.io, .awake); // the first one records
+                    for (&toks, 0..) |*t, i| t.* = @intCast((r * 1009 + i * 7919 + n * 131) % 60_000);
+                    try self.trial(s, toks[0..n], trunk);
+                }
+                try w.print(" {d:.2}", .{millis(t0, Io.Timestamp.now(self.io, .awake)) / reps});
             }
-            const ms = @as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(self.io, .awake)).toMicroseconds())) / 1000 / reps;
-            if (n == 0) try w.print("draft step {d:.2} ms, batches of 1..{d}:", .{ ms, MAX_TRACK }) else try w.print(" {d:.2}", .{ms});
         }
         try w.writeAll(" ms\n");
         try w.flush();
@@ -1508,6 +1940,10 @@ pub const Model = struct {
         }
     }
 };
+
+fn millis(from: Io.Timestamp, to: Io.Timestamp) f32 {
+    return @as(f32, @floatFromInt(from.durationTo(to).toMicroseconds())) / 1000;
+}
 
 /// Where the longest suffix of `seen ++ id`, of at least `least` tokens, last occurs before the end of `text`: its length
 /// and the position after it.
