@@ -2,9 +2,11 @@
 //!
 //! Kernels are written as text and compiled in memory at startup (no glslc/shaderc/SDK). Supported:
 //!   - `local N;`, `push { type name; ... };`, `buffer(B) [readonly] [coherent] type name[];`, `shared type name[N];`, `private type name[N];`
-//!   - scalar/vector `bool int uint float` types, fixed-size local arrays, user functions (value params)
+//!   - scalar/vector `bool int uint float` types, 16-bit floats (`half hvec2 hvec4`, converted explicitly), fixed-size local arrays, user functions (value params)
 //!   - `if/else`, `for`, `while`, `break`, `continue`, `return`, `unroll for`
 //!   - GLSL.std.450 math, half packing, bitfield ops, subgroup reductions, atomics and barriers
+//!   - 16x16 cooperative matrices of the subgroup: `mat_a` and `mat_b` hold halves, `mat_c` floats. `loadA(array[i], stride)`
+//!     reads rows, `loadB` columns; `matZero()`, `matMulAdd(a, b, c)` and `storeC(array[i], stride, c)`, which writes columns
 //!   - `#if NAME [==|!=|>|< N]`, `#else`, `#endif`, and caller-supplied token defines
 //!   - `#rep v N` ... `#end`: repeats the lines N times with `$v` replaced by 0..N-1, also inside identifiers
 //! Differences from GLSL: `&&`, `||` and `?:` evaluate every operand.
@@ -15,7 +17,7 @@ const Id = u32;
 pub const Def = struct { []const u8, []const u8 };
 pub const Error = error{ OutOfMemory, ShaderCompile };
 
-const Base = enum(u8) { void, bool, int, uint, float };
+const Base = enum(u8) { void, bool, int, uint, float, half, mat_a, mat_b, mat_c };
 const Ty = struct {
     b: Base = .void,
     n: u8 = 1,
@@ -70,6 +72,8 @@ const Compiler = struct {
     cont: Id = 0,
     n_bindings: u32 = 0,
     clustered: bool = false,
+    matrices: bool = false,
+    halves: bool = false,
 
     fn fail(c: *Compiler, comptime fmt: []const u8, args: anytype) Error {
         const t = if (c.p < c.toks.items.len) c.toks.items[c.p] else Tok{ .k = .eof, .s = "", .line = 0 };
@@ -286,6 +290,21 @@ const Compiler = struct {
             .int => try c.put(&c.types, 21, &.{ id, 32, 1 }),
             .uint => try c.put(&c.types, 21, &.{ id, 32, 0 }),
             .float => try c.put(&c.types, 22, &.{ id, 32 }),
+            .half => {
+                c.halves = true;
+                try c.put(&c.types, 22, &.{ id, 16 });
+            },
+            .mat_a, .mat_b, .mat_c => {
+                c.matrices = true;
+                const elem = try c.typeId(.{ .b = if (ty.b == .mat_c) .float else .half });
+                const size = try c.cu(16);
+                const use = try c.cu(@backingInt(ty.b) - @backingInt(Base.mat_a));
+                // The parts must be declared first.
+                const real = c.fresh();
+                try c.put(&c.types, 4456, &.{ real, elem, try c.cu(3), size, size, use });
+                (try c.cached("t{d}.{d}", .{ @backingInt(ty.b), ty.n })).gop.* = real;
+                return real;
+            },
         }
         return id;
     }
@@ -328,6 +347,7 @@ const Compiler = struct {
         const bits: u32 = switch (b) {
             .int, .uint => @truncate(@as(u64, @bitCast(n))),
             .float => @bitCast(@as(f32, @floatFromInt(n))),
+            .half => @as(u16, @bitCast(@as(f16, @floatFromInt(n)))),
             else => return c.fail("integer literal in bool/void context", .{}),
         };
         return .{ .id = try c.constBits(b, bits), .ty = .{ .b = b } };
@@ -379,9 +399,13 @@ const Compiler = struct {
             .{ "int", Ty{ .b = .int } },
             .{ "uint", Ty{ .b = .uint } },
             .{ "float", Ty{ .b = .float } },
+            .{ "half", Ty{ .b = .half } },
+            .{ "mat_a", Ty{ .b = .mat_a } },
+            .{ "mat_b", Ty{ .b = .mat_b } },
+            .{ "mat_c", Ty{ .b = .mat_c } },
         };
         inline for (map) |m| if (std.mem.eql(u8, s, m[0])) return m[1];
-        const pre = .{ .{ "vec", Base.float }, .{ "uvec", Base.uint }, .{ "ivec", Base.int }, .{ "bvec", Base.bool } };
+        const pre = .{ .{ "vec", Base.float }, .{ "uvec", Base.uint }, .{ "ivec", Base.int }, .{ "bvec", Base.bool }, .{ "hvec", Base.half } };
         inline for (pre) |m| {
             if (s.len == m[0].len + 1 and std.mem.startsWith(u8, s, m[0]) and s[s.len - 1] >= '2' and s[s.len - 1] <= '4')
                 return .{ .b = m[1], .n = s[s.len - 1] - '0' };
@@ -446,11 +470,11 @@ const Compiler = struct {
         };
         for (table) |t| if (std.mem.eql(u8, t[0], op)) {
             const code = switch (b) {
-                .float => t[1],
+                .float, .half => t[1],
                 .uint => t[2],
                 .int => t[3],
                 .bool => t[4],
-                .void => 0,
+                else => 0,
             };
             if (code == 0) return c.fail("operator {s} not defined for {s}", .{ op, @tagName(b) });
             return c.res(code, .{ .b = if (t[5]) .bool else b, .n = n }, &.{ xy[0].id, xy[1].id });
@@ -462,7 +486,7 @@ const Compiler = struct {
         if (c.accept("-")) {
             const v = try c.unary();
             if (v.lit) |n| return litV(-n);
-            return c.res(if (v.ty.b == .float) 127 else 126, v.ty, &.{v.id});
+            return c.res(if (v.ty.b == .float or v.ty.b == .half) 127 else 126, v.ty, &.{v.id});
         }
         if (c.accept("!")) {
             const v = try c.unary();
@@ -616,7 +640,9 @@ const Compiler = struct {
             const zero = try c.splat(try c.litAs(0, b), v.ty.n);
             return c.res(169, to, &.{ v.id, one.id, zero.id });
         }
-        const op: u16 = if (b == .float) (if (v.ty.b == .int) 111 else 112) else if (v.ty.b == .float) (if (b == .int) 110 else 109) else 124;
+        const real = b == .float or b == .half;
+        const was_real = v.ty.b == .float or v.ty.b == .half;
+        const op: u16 = if (real and was_real) 115 else if (real) (if (v.ty.b == .int) 111 else 112) else if (was_real) (if (b == .int) 110 else 109) else 124;
         return c.res(op, to, &.{v.id});
     }
 
@@ -660,6 +686,25 @@ const Compiler = struct {
             return c.res(op, q.ty, &.{ q.id, scope, try c.cu(mem | 8), v.id });
         }
 
+        const is_store = eq(name, "storeC");
+        if (is_store or eq(name, "loadA") or eq(name, "loadB")) {
+            const q = switch (try c.postfix()) {
+                .ptr => |q| q,
+                else => return c.fail("{s} needs an array element", .{name}),
+            };
+            try c.expect(",");
+            const stride = try c.coerce(try c.expr(), .{ .b = .uint });
+            const by_rows = try c.cu(@intFromBool(!eq(name, "loadA")));
+            const v = if (is_store) blk: {
+                try c.expect(",");
+                const v = try c.coerce(try c.expr(), .{ .b = .mat_c });
+                try c.ins(4458, &.{ q.id, v.id, by_rows, stride.id });
+                break :blk V{};
+            } else try c.res(4457, .{ .b = if (eq(name, "loadA")) .mat_a else .mat_b }, &.{ q.id, by_rows, stride.id });
+            try c.expect(")");
+            return v;
+        }
+
         var args: [16]V = undefined;
         var n: usize = 0;
         if (!c.is(")")) while (true) {
@@ -668,7 +713,6 @@ const Compiler = struct {
             if (!c.accept(",")) break;
         };
         try c.expect(")");
-        const f32t: Ty = .{ .b = .float };
         const u32t: Ty = .{ .b = .uint };
 
         if (c.find(name)) |s| switch (s) {
@@ -693,6 +737,20 @@ const Compiler = struct {
             for (args[0..n], 0..) |x, i| ids[i] = (try c.convert(x, ty.b)).id;
             return c.res(80, ty, ids[0..n]);
         }
+        if (eq(name, "matZero")) {
+            const ty: Ty = .{ .b = .mat_c };
+            const t = try c.typeId(ty);
+            const e = try c.cached("null{d}", .{t});
+            if (e.new) {
+                e.gop.* = c.fresh();
+                try c.put(&c.types, 46, &.{ t, e.gop.* });
+            }
+            return .{ .id = e.gop.*, .ty = ty };
+        }
+        if (eq(name, "matMulAdd")) {
+            if (n != 3 or args[0].ty.b != .mat_a or args[1].ty.b != .mat_b or args[2].ty.b != .mat_c) return c.fail("matMulAdd needs (mat_a, mat_b, mat_c)", .{});
+            return c.res(4459, args[2].ty, &.{ args[0].id, args[1].id, args[2].id });
+        }
         if (eq(name, "barrier")) {
             const wg = try c.cu(2);
             try c.ins(224, &.{ wg, wg, try c.cu(0x108) });
@@ -713,7 +771,7 @@ const Compiler = struct {
             for (args[1..n]) |x| acc = (try c.unify(acc, x))[0];
             for (args[0..n]) |*x| x.* = try c.coerce(x.*, acc.ty);
             const code = switch (acc.ty.b) {
-                .float => g[1],
+                .float, .half => g[1],
                 .uint => g[2],
                 .int => g[3],
                 else => 0,
@@ -732,7 +790,7 @@ const Compiler = struct {
         if (eq(name, "floatBitsToUint")) return c.res(124, .{ .b = .uint, .n = args[0].ty.n }, &.{args[0].id});
         if (eq(name, "uintBitsToFloat")) return c.res(124, .{ .b = .float, .n = args[0].ty.n }, &.{args[0].id});
         if (eq(name, "bitCount")) return c.res(205, args[0].ty, &.{args[0].id});
-        if (eq(name, "dot")) return c.res(148, f32t, &.{ args[0].id, args[1].id });
+        if (eq(name, "dot")) return c.res(148, args[0].ty.scalar(), &.{ args[0].id, args[1].id });
         if (eq(name, "isinf")) return c.res(157, .{ .b = .bool, .n = args[0].ty.n }, &.{args[0].id});
         if (eq(name, "isnan")) return c.res(156, .{ .b = .bool, .n = args[0].ty.n }, &.{args[0].id});
         if (eq(name, "bitfieldExtract")) {
@@ -917,11 +975,8 @@ const Compiler = struct {
 
     // ------------------------------------------------------------ top level
     fn elemStride(ty: Ty) u32 {
-        return switch (ty.n) {
-            1 => 4,
-            2 => 8,
-            else => 16,
-        };
+        const size: u32 = if (ty.b == .half) 2 else 4;
+        return size * @as(u32, if (ty.n == 3) 4 else ty.n);
     }
 
     fn bufferDecl(c: *Compiler) Error!void {
@@ -1079,6 +1134,13 @@ const Compiler = struct {
         try o.appendSlice(c.a, &.{ 0x07230203, 0x00010500, 0, 0, 0 });
         for ([_]u32{ 1, 61, 63 }) |cap| try c.put(&o, 17, &.{cap}); // Shader, GroupNonUniform, GroupNonUniformArithmetic
         if (c.clustered) try c.put(&o, 17, &.{67}); // GroupNonUniformClustered
+        if (c.halves) for ([_]u32{ 9, 4433 }) |cap| try c.put(&o, 17, &.{cap}); // Float16, StorageBuffer16BitAccess
+        if (c.matrices) {
+            try c.put(&o, 17, &.{6022}); // CooperativeMatrixKHR
+            var e: std.ArrayList(u32) = .empty;
+            try c.str(&e, "SPV_KHR_cooperative_matrix");
+            try c.put(&o, 10, e.items);
+        }
         var w: std.ArrayList(u32) = .empty;
         try w.append(c.a, c.glsl);
         try c.str(&w, "GLSL.std.450");
@@ -1116,6 +1178,27 @@ pub fn compile(gpa: Allocator, name: []const u8, src: []const u8, defs: []const 
     var c: Compiler = .{ .a = arena.allocator(), .name = name };
     try c.lex(src, defs);
     return c.run(gpa);
+}
+
+test "sl compiles halves and cooperative matrices" {
+    const src =
+        \\local 64;
+        \\buffer(0) readonly half x[];
+        \\buffer(1) float y[];
+        \\buffer(2) hvec4 z[];
+        \\shared half w[256];
+        \\void main() {
+        \\  w[lidx] = x[lidx] * half(2.0) + half(1);
+        \\  barrier();
+        \\  mat_c c = matZero();
+        \\  c = matMulAdd(loadA(w[0], 16), loadB(x[wid.x * 256], 2048), c);
+        \\  storeC(y[0], 16, c);
+        \\  z[lidx] = hvec4(vec4(z[lidx + 1]) * 0.5);
+        \\}
+    ;
+    var s = try compile(std.testing.allocator, "matrices", src, &.{});
+    defer s.deinit(std.testing.allocator);
+    try std.testing.expectEqual(3, s.bindings);
 }
 
 test "sl compiles control flow, functions, vectors and subgroups" {

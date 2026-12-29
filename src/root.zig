@@ -41,6 +41,7 @@ pub const kernels = struct {
     pub const ngram_gate = @import("kernels/ngram_gate.zig");
     pub const sparse_attn = @import("kernels/sparse_attn.zig");
     pub const packed_matmul = @import("kernels/packed_matmul.zig");
+    pub const tile_matmul = @import("kernels/tile_matmul.zig");
 };
 pub const models = struct {
     pub const spec = @import("models/spec.zig");
@@ -82,6 +83,7 @@ test {
     _ = kernels.ngram_gate;
     _ = kernels.sparse_attn;
     _ = kernels.packed_matmul;
+    _ = kernels.tile_matmul;
     _ = models.spec;
     _ = models.encdec_asr;
     _ = models.deltanet_gqa;

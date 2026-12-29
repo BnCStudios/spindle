@@ -100,6 +100,22 @@ pub fn flagDefs(d: *Defs, on: []const []const u8) void {
     }
 }
 
+/// `TY` in the shaders.
+pub fn typeCode(ty: Type) u32 {
+    return switch (ty) {
+        .q4_k => 1,
+        .iq3_s => 2,
+        .iq4_xs => 3,
+        .iq4_nl => 4,
+        .q6_k => 5,
+        .q8_0 => 6,
+        .f32 => 7,
+        .f16 => 8,
+        .bf16 => 9,
+        else => unreachable,
+    };
+}
+
 pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
     std.debug.assert(subgroup == 32 or subgroup == 64);
     const subs = o.cols / 32;
@@ -118,18 +134,7 @@ pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
     });
     d.add("GROUPED", @intFromBool(o.mode == .expert_in or o.mode == .expert_out));
     d.add("GRP", @backingInt(o.group));
-    d.add("TY", switch (o.ty) {
-        .q4_k => 1,
-        .iq3_s => 2,
-        .iq4_xs => 3,
-        .iq4_nl => 4,
-        .q6_k => 5,
-        .q8_0 => 6,
-        .f32 => 7,
-        .f16 => 8,
-        .bf16 => 9,
-        else => unreachable,
-    });
+    d.add("TY", typeCode(o.ty));
     d.add("LUT", @intFromBool(o.ty == .iq4_xs or o.ty == .iq4_nl));
 }
 

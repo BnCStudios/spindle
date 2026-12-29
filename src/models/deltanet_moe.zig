@@ -27,6 +27,7 @@ const spec = @import("spec.zig");
 const prefix_cache = @import("prefix_cache.zig");
 const tp = @import("../vk/tp.zig");
 const mm = @import("../kernels/packed_matmul.zig");
+const tm = @import("../kernels/tile_matmul.zig");
 const hyper = @import("../kernels/hyper_conn.zig");
 const moe = @import("../kernels/moe.zig");
 const dn = @import("../kernels/deltanet_batch.zig");
@@ -72,6 +73,8 @@ pub const Options = struct {
     lookup: u32 = MAX_TRACK - 1,
     /// The draft block goes on guessing while its guesses are at least this likely to be right.
     draft_confidence: f32 = 0.4,
+    /// Evaluate prompts with cooperative matrices, which round inputs and weights to FP16.
+    matrices: bool = true,
 };
 
 const Matrix = struct { data: Span = .{}, head: Span = .{}, ty: Type = .f32 };
@@ -124,6 +127,7 @@ const Fixed = struct {
     attend: tp.Pipeline,
     ngram_gate: tp.Pipeline,
     ngram_conv: tp.Pipeline,
+    low: tp.Pipeline,
 };
 
 /// Per-batch scratch, sized for `MAX_BATCH` tokens.
@@ -134,6 +138,7 @@ const Work = struct {
     res: Span,
     xn: Span,
     part: Span,
+    low: Span,
     x: Span,
     out: Span,
     proj: Span,
@@ -165,6 +170,8 @@ const Work = struct {
     draft_hidden: Span,
 };
 
+const Product = union(enum) { packed_: mm.Options, tiled: tm.Options };
+
 const Rank = struct {
     blocks: []Block,
     head: Hyper = undefined,
@@ -176,7 +183,7 @@ const Rank = struct {
     tails: Span = .{},
     work: Work = undefined,
     pipes: Fixed = undefined,
-    products: std.ArrayList(struct { o: mm.Options, p: *tp.Pipeline }) = .empty,
+    products: std.ArrayList(struct { o: Product, p: *tp.Pipeline }) = .empty,
     input: Span = undefined,
     logits: Span = undefined,
     picks: Span = undefined,
@@ -231,6 +238,8 @@ pub const Model = struct {
     table_type: Type = undefined,
     /// A failed submission left the recurrent state undefined.
     dirty: bool = false,
+    /// Use cooperative matrices for large batches.
+    tiles: bool = false,
     /// Ends command buffers after this many reductions (see `verify`).
     trace_ops: ?u32 = null,
 
@@ -296,6 +305,7 @@ pub const Model = struct {
         errdefer self.gpus[0].deinit();
         self.gpus[1] = try tp.Gpu.init(gpa, opts.gpus[1]);
         errdefer self.gpus[1].deinit();
+        self.tiles = opts.matrices and self.gpus[0].ctx.matrices and self.gpus[1].ctx.matrices;
         const n_blocks = @min(opts.blocks orelse sp.trunkBlocks(), sp.trunkBlocks());
         self.ar = try tp.AllReduce.init(gpa, &self.gpus, MAX_BATCH * EMBD, 2 * n_blocks + 2);
         errdefer self.ar.deinit();
@@ -400,6 +410,7 @@ pub const Model = struct {
             .res = try scratch.per(STREAMS),
             .xn = try scratch.per(STREAMS),
             .part = try scratch.per(4 * hyper.LOW),
+            .low = try scratch.per(LOW),
             .x = try scratch.per(EMBD),
             .out = try scratch.per(EMBD),
             .proj = try scratch.per(HK * 768),
@@ -524,6 +535,7 @@ pub const Model = struct {
             .attend = try one(gpu, "attend", sa.attend, s, &.{}),
             .ngram_gate = try one(gpu, "ngram_gate", ng.gate, s, &.{}),
             .ngram_conv = try one(gpu, "ngram_conv", ng.conv, s, &.{}),
+            .low = try one(gpu, "low", tm.low, s, &.{}),
         };
     }
 
@@ -558,23 +570,35 @@ pub const Model = struct {
         n: u32,
         /// Keep the recurrent state after each token.
         track: bool,
+        /// Multiply with cooperative matrices.
+        tiled: bool,
         op: u32 = 0,
         peer: Span = undefined,
 
-        fn product(s: *Recorder, o: mm.Options, w: Matrix, x: Span, y: Span, p: mm.Push, z: u32) !void {
-            var opt = o;
-            opt.ty = w.ty;
-            const pipe = try s.pipeline(opt);
-            try s.c.dispatch(pipe, &.{ w.data, w.head, x, y }, bytesOf(&p), mm.groups(opt, p.rows, p.n_tok, z));
+        fn product(s: *Recorder, cols: u32, w: Matrix, x: Span, y: Span, p: mm.Push, z: u32) !void {
+            if (s.tiled) {
+                const pipe = try s.pipeline(.{ .tiled = .{ .ty = w.ty, .cols = cols } });
+                return s.c.dispatch(pipe, &.{ w.data, w.head, x, y }, bytesOf(&p), tm.groups(.plain, p.rows, p.n_tok, z));
+            }
+            const o = mm.Options{ .ty = w.ty, .cols = cols, .k = BATCH_K };
+            try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ w.data, w.head, x, y }, bytesOf(&p), mm.groups(o, p.rows, p.n_tok, z));
         }
 
-        fn pipeline(s: *Recorder, o: mm.Options) !*tp.Pipeline {
+        fn pipeline(s: *Recorder, o: Product) !*tp.Pipeline {
             for (s.r.products.items) |e| if (std.meta.eql(e.o, o)) return e.p;
             const gpu = &s.m.gpus[s.g];
             var d = mm.Defs{};
-            mm.defs(&d, o, gpu.ctx.subgroup_size);
             const p = try s.m.arena.allocator().create(tp.Pipeline);
-            p.* = try gpu.pipeline(@tagName(o.ty), mm.source, d.items());
+            switch (o) {
+                .packed_ => |x| {
+                    mm.defs(&d, x, gpu.ctx.subgroup_size);
+                    p.* = try gpu.pipeline(@tagName(x.ty), mm.source, d.items());
+                },
+                .tiled => |x| {
+                    tm.defs(&d, x);
+                    p.* = try gpu.pipeline(@tagName(x.ty), tm.source, d.items());
+                },
+            }
             try s.r.products.append(s.m.gpa, .{ .o = o, .p = p });
             return p;
         }
@@ -591,11 +615,19 @@ pub const Model = struct {
 
         /// Low-rank gates of `h` from the normalised streams, then the gated mean of the streams in `work.x`.
         fn mixStreams(s: *Recorder, h: *const Hyper, rows: u32, n: u32) !void {
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, h.down, s.w.xn, s.w.part, .{ .n_tok = n, .rows = rows, .x_stride = STREAMS, .y_stride = 4 * hyper.LOW, .z_rows = rows, .z_x = EMBD, .z_y = hyper.LOW }, 4);
+            try s.product(2048, h.down, s.w.xn, s.w.part, .{ .n_tok = n, .rows = rows, .x_stride = STREAMS, .y_stride = 4 * hyper.LOW, .z_rows = rows, .z_x = EMBD, .z_y = hyper.LOW }, 4);
             try s.sync("hc down");
-            const o = mm.Options{ .ty = h.up.ty, .mode = .mix_streams, .cols = 256, .k = BATCH_K, .rows_per_wg = 64 };
-            const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = 4 * hyper.LOW, .aux = hyper.LOW / 4 };
-            try s.c.dispatch(try s.pipeline(o), &.{ h.up.data, h.up.head, s.w.part, s.w.x, s.w.xn }, bytesOf(&push), mm.groups(o, EMBD, n, 1));
+            if (s.tiled) {
+                try s.c.dispatch(&s.r.pipes.low, &.{ s.w.part, s.w.low }, &.{}, .{ n, 1, 1 });
+                s.c.barrier();
+                const pipe = try s.pipeline(.{ .tiled = .{ .ty = h.up.ty, .mode = .mix_streams, .cols = LOW } });
+                const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = LOW };
+                try s.c.dispatch(pipe, &.{ h.up.data, h.up.head, s.w.low, s.w.x, s.w.xn }, bytesOf(&push), tm.groups(.mix_streams, EMBD, n, 1));
+            } else {
+                const o = mm.Options{ .ty = h.up.ty, .mode = .mix_streams, .cols = LOW, .k = BATCH_K, .rows_per_wg = 64 };
+                const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = 4 * hyper.LOW, .aux = hyper.LOW / 4 };
+                try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ h.up.data, h.up.head, s.w.part, s.w.x, s.w.xn }, bytesOf(&push), mm.groups(o, EMBD, n, 1));
+            }
             try s.sync("hc up");
         }
 
@@ -628,8 +660,8 @@ pub const Model = struct {
             const w = s.w;
             const eps = s.m.spec.rms_eps;
             const sg = s.m.gpus[s.g].ctx.subgroup_size;
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = HK * 768, .y_stride = HK * 768 }, 1);
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.rates, w.x, w.rates, .{ .n_tok = s.n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
+            try s.product(2048, d.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = HK * 768, .y_stride = HK * 768 }, 1);
+            try s.product(2048, d.rates, w.x, w.rates, .{ .n_tok = s.n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
             try s.sync("dn in");
             try s.c.dispatch(if (s.track) &s.r.pipes.conv_track else &s.r.pipes.conv, &.{ w.proj, d.taps, d.hist, w.conv, w.prm }, bytesOf(&dn.ConvPush{ .n_tok = s.n, .stride = s.stride() }), .{ HK * 128 / sg, 1, 1 });
             try s.sync("dn conv");
@@ -638,15 +670,15 @@ pub const Model = struct {
             // `query` doubles as the gated output here.
             try s.c.dispatch(&s.r.pipes.gate, &.{ w.heads, d.norm, w.proj, w.query }, bytesOf(&dn.GatePush{ .eps = eps }), .{ HK * 2, s.n, 1 });
             try s.sync("dn gate");
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.out, w.query, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.product(2048, d.out, w.query, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
         }
 
         fn attention(s: *Recorder, a: *const Attention) !void {
             const w = s.w;
             const p = &s.r.pipes;
             const eps = bytesOf(&sa.EpsPush{ .eps = s.m.spec.rms_eps });
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = sa.PROJ, .y_stride = sa.PROJ }, 1);
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
+            try s.product(2048, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = sa.PROJ, .y_stride = sa.PROJ }, 1);
+            try s.product(2048, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
             try s.sync("attn in");
             try s.c.dispatch(&p.prep, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, eps, .{ 9, s.n, 1 });
             try s.c.dispatch(&p.index_query, &.{ w.index, a.index_norm, s.r.rope, w.prm, w.index_query }, eps, .{ 4, s.n, 1 });
@@ -657,7 +689,7 @@ pub const Model = struct {
             try s.sync("attn select");
             try s.c.dispatch(&p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, .{ HK, s.n, 1 });
             try s.sync("attn");
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.out, w.heads, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.product(2048, a.out, w.heads, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
         }
 
         fn experts(s: *Recorder, b: *const Block) !void {
@@ -666,17 +698,23 @@ pub const Model = struct {
             // Few tokens rarely share experts, so grouping them would not pay.
             const single = s.n <= MAX_TRACK;
             const kx: u32 = if (single) 1 else BATCH_K_EXPERT;
-            const sh = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense };
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, b.router, w.x, w.logit, .{ .n_tok = s.n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
-            try s.c.dispatch(try s.pipeline(sh), &.{ b.shared_in.data, b.shared_in.head, w.x, w.shared_hidden, w.groups, w.list }, bytesOf(&mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID }), mm.groups(sh, HID, s.n, 1));
+            try s.product(2048, b.router, w.x, w.logit, .{ .n_tok = s.n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
+            const push_sh = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID };
+            if (s.tiled) {
+                const pipe = try s.pipeline(.{ .tiled = .{ .ty = b.shared_in.ty, .mode = .expert_in } });
+                try s.c.dispatch(pipe, &.{ b.shared_in.data, b.shared_in.head, w.x, w.shared_hidden }, bytesOf(&push_sh), tm.groups(.expert_in, HID, s.n, 1));
+            } else {
+                const o = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense };
+                try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ b.shared_in.data, b.shared_in.head, w.x, w.shared_hidden, w.groups, w.list }, bytesOf(&push_sh), mm.groups(o, HID, s.n, 1));
+            }
             try s.sync("router");
             try s.c.dispatch(if (single) &p.topk else &p.topk_lists, &.{ w.logit, w.list, w.weight, w.count }, bytesOf(&moe.TopKPush{ .cap = s.n }), .{ s.n, 1, 1 });
-            try s.product(.{ .ty = undefined, .cols = 256, .k = BATCH_K }, b.shared_out, w.shared_hidden, w.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
+            try s.product(256, b.shared_out, w.shared_hidden, w.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
             try s.sync("topk");
             const oi = mm.Options{ .ty = b.experts_in.ty, .mode = .expert_in, .k = kx, .group = if (single) .single else .lists };
             const oo = mm.Options{ .ty = b.experts_out.ty, .mode = .expert_out, .cols = 256, .k = kx, .rows_per_wg = 64, .group = oi.group };
-            const pin = try s.pipeline(oi);
-            const pout = try s.pipeline(oo);
+            const pin = try s.pipeline(.{ .packed_ = oi });
+            const pout = try s.pipeline(.{ .packed_ = oo });
             const gi = mm.groups(oi, HID, 1, 1)[0];
             const go = mm.groups(oo, EMBD, 1, 1)[0];
             const bi = [_]Span{ b.experts_in.data, b.experts_in.head, w.x, w.expert_hidden, w.groups, w.list };
@@ -702,8 +740,8 @@ pub const Model = struct {
 
         fn inject(s: *Recorder, x: *const Ngram) !void {
             const w = s.w;
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, x.key, w.ngram, w.key, .{ .n_tok = s.n, .rows = STREAMS, .y_stride = STREAMS }, 1);
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, x.value, w.ngram, w.value, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.product(2048, x.key, w.ngram, w.key, .{ .n_tok = s.n, .rows = STREAMS, .y_stride = STREAMS }, 1);
+            try s.product(2048, x.value, w.ngram, w.value, .{ .n_tok = s.n, .rows = EMBD }, 1);
             try s.sync("ngram");
             try s.c.dispatch(&s.r.pipes.ngram_gate, &.{ w.key, w.value, w.res, x.norms, w.ngate, w.npart }, bytesOf(&ng.GatePush{ .eps = s.m.spec.rms_eps }), .{ s.n, 1, 1 });
             try s.sync("ngram");
@@ -724,8 +762,8 @@ pub const Model = struct {
                 s.c.copy(w.res.sub((s.n - rows) * STREAMS * 4, rows * STREAMS * 4), w.hidden);
                 s.c.barrier();
             }
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.embed, w.draft_embed, joined, .{ .n_tok = s.n, .rows = EMBD }, 1);
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, d.hidden, w.draft_hidden, w.res, .{ .n_tok = s.n, .rows = EMBD, .x_stride = STREAMS, .y_stride = STREAMS, .z_x = EMBD, .z_y = EMBD }, 4);
+            try s.product(2048, d.embed, w.draft_embed, joined, .{ .n_tok = s.n, .rows = EMBD }, 1);
+            try s.product(2048, d.hidden, w.draft_hidden, w.res, .{ .n_tok = s.n, .rows = EMBD, .x_stride = STREAMS, .y_stride = STREAMS, .z_x = EMBD, .z_y = EMBD }, 4);
             try s.sync("draft");
             s.op = 0;
             try s.streams(&p.draft_join, joined, d.block.mix.gamma, 0, s.n);
@@ -739,8 +777,8 @@ pub const Model = struct {
             const a = &d.block.mixer.attention;
             const eps = s.m.spec.rms_eps;
             try s.draftInput(d, true);
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = 512, .row0 = sa.PROJ - 512, .y_off = sa.PROJ - 512, .y_stride = sa.PROJ }, 1);
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
+            try s.product(2048, a.proj, w.x, w.proj, .{ .n_tok = s.n, .rows = 512, .row0 = sa.PROJ - 512, .y_off = sa.PROJ - 512, .y_stride = sa.PROJ }, 1);
+            try s.product(2048, a.index, w.x, w.index, .{ .n_tok = s.n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
             try s.sync("draft");
             try s.c.dispatch(&p.draft_keys, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 1, s.n, 1 });
             try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.PoolPush{ .n_tok = s.n, .eps = eps }), .{ s.n / 4 + 1, 1, 1 });
@@ -759,7 +797,7 @@ pub const Model = struct {
         const r = &self.ranks[g];
         const w = &r.work;
         const n = shape.n;
-        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .track = shape.tracked() };
+        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .track = shape.tracked(), .tiled = n > MAX_TRACK and self.tiles };
         try c.begin();
         if (shape.kind == .draft) return self.recordDraft(&s);
         c.copy(r.input.sub(0, 16), w.prm);
@@ -809,7 +847,7 @@ pub const Model = struct {
             try s.mixStreams(&r.head, LOW, rows);
             const half = self.n_vocab / 2;
             const lead = self.leadRows();
-            try s.product(.{ .ty = undefined, .k = BATCH_K }, r.output, w.x, w.vocab, .{ .n_tok = rows, .rows = half, .y_stride = half }, 1);
+            try s.product(2048, r.output, w.x, w.vocab, .{ .n_tok = rows, .rows = half, .y_stride = half }, 1);
             c.barrier();
             for (0..rows) |i| {
                 const from = w.vocab.sub(i * half * 4, half * 4);
@@ -853,7 +891,7 @@ pub const Model = struct {
         c.copy(w.res.sub(0, STREAMS * 4), w.hidden.sub(DRAFT_ROW * STREAMS * 4, STREAMS * 4));
         try s.mixStreams(&d.head, LOW, 1);
         const lead = self.leadRows();
-        try s.product(.{ .ty = undefined, .k = 1 }, r.output, w.x, w.vocab, .{ .n_tok = 1, .rows = lead }, 1);
+        try s.product(2048, r.output, w.x, w.vocab, .{ .n_tok = 1, .rows = lead }, 1);
         try s.sync("output");
         try c.dispatch(&r.pipes.draft_pick, &.{ w.vocab, r.picks.sub(s.g * PICK_STRIDE, PICK_STRIDE) }, bytesOf(&dh.PickPush{ .rows = lead }), .{ 1, 1, 1 });
         c.barrier();
@@ -899,6 +937,12 @@ pub const Model = struct {
                 try quant.dequantRow(self.table_type, self.table[@as(usize, @intCast(c)) * cell ..][0..cell], ngr[i * EMBD + h * dim ..][0..dim]);
             }
         }
+    }
+
+    /// Turns cooperative matrices on or off, if the GPUs have them.
+    pub fn useTiles(self: *Model, on: bool) void {
+        self.tiles = on;
+        for (&self.recordings) |*r| r.shape = null;
     }
 
     fn step(self: *Model, toks: []const u32, want: @FieldType(Shape, "logits")) !void {

@@ -95,7 +95,7 @@ pub const Gpu = struct {
     vkGetQueryPoolResults: *const fn (rt.VkDevice, u64, u32, u32, usize, *anyopaque, u64, u32) callconv(.c) i32,
 
     pub fn init(gpa: Allocator, index: usize) !Gpu {
-        var ctx = try rt.Context.initOpts(gpa, .{ .device_index = index, .import_host_memory = true });
+        var ctx = try rt.Context.initOpts(gpa, .{ .device_index = index, .import_host_memory = true, .matrices = true });
         errdefer ctx.deinit();
         return .{
             .gpa = gpa,

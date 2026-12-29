@@ -7,6 +7,7 @@ const pack = spindle.format.quant_pack;
 const quant = spindle.format.quant;
 const Type = spindle.format.gguf.GgmlType;
 const mm = spindle.kernels.packed_matmul;
+const tm = spindle.kernels.tile_matmul;
 const hyper = spindle.kernels.hyper_conn;
 const moe = spindle.kernels.moe;
 const dn = spindle.kernels.deltanet_batch;
@@ -59,6 +60,28 @@ const T = struct {
             return err;
         };
         t.worst = @max(t.worst, e);
+        t.checks += 1;
+    }
+    fn tileProduct(t: *T, o: tm.Options) !tp.Pipeline {
+        var d = mm.Defs{};
+        tm.defs(&d, o);
+        return t.gpu.pipeline("tile_matmul", tm.source, d.items());
+    }
+    /// Compares results computed from 16-bit floats.
+    fn checkHalf(t: *T, s: tp.Span, want: []const f32, scale: []const f32) !void {
+        const got = try t.get(s, want.len);
+        var err2: f64 = 0;
+        var sum2: f64 = 0;
+        for (got, want, scale) |a, b, m| {
+            if (!(@abs(a - b) <= HALF_ERROR * m)) {
+                std.debug.print("  got {d} want {d}, magnitude {d}\n", .{ a, b, m });
+                return error.Mismatch;
+            }
+            err2 += @as(f64, a - b) * (a - b);
+            sum2 += @as(f64, b) * b;
+            t.worst = @max(t.worst, @abs(a - b));
+        }
+        if (!(@sqrt(err2 / sum2) <= 1e-3)) return error.Mismatch;
         t.checks += 1;
     }
     /// Compares against a per-element rounding bound of `rel` times the magnitude of the summed terms.
@@ -178,8 +201,14 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     t.r = prng.random();
     try out.print("batch kernels, subgroup {d}\n", .{t.gpu.ctx.subgroup_size});
     for (pack.all_types) |ty| try products(&t, ty);
-    try streams(&t, false);
-    try streams(&t, true);
+    if (t.gpu.ctx.matrices) {
+        for (pack.all_types) |ty| try tiles(&t, ty);
+        try t.done("tile_products");
+        try tiledExpert(&t);
+    }
+    try streams(&t, .full);
+    try streams(&t, .half);
+    if (t.gpu.ctx.matrices) try streams(&t, .tiled);
     try routing(&t, .iq3_s);
     try routing(&t, .iq4_xs);
     try mixing(&t);
@@ -210,8 +239,59 @@ fn products(t: *T, ty: Type) !void {
     try t.done(@tagName(ty));
 }
 
-fn streams(t: *T, half: bool) !void {
-    const n = 3;
+/// 16-bit inputs and weights bound the error relative to the summed magnitudes.
+const HALF_ERROR = 1.5 / 1024.0;
+
+fn tiles(t: *T, ty: Type) !void {
+    for ([_]u32{ 2048, 256 }) |cols| {
+        const rows = 84;
+        const n = 70;
+        const p = try t.tileProduct(.{ .ty = ty, .cols = cols });
+        const m = try t.matrix(ty, rows, cols);
+        const x = try t.randn(n * cols);
+        const want = try t.alloc(f32, n * rows);
+        const scale = try t.alloc(f32, n * rows);
+        for (0..n) |i| for (0..rows) |r| {
+            want[i * rows + r] = m.dot(r, x[i * cols ..]);
+            scale[i * rows + r] = m.mag(r, x[i * cols ..]);
+        };
+        const y = try t.zeros(n * rows);
+        try t.cmd.begin();
+        try t.cmd.dispatch(&p, &.{ m.data, m.head, try t.put(f32, x), y }, bytesOf(&mm.Push{ .n_tok = n, .rows = rows, .x_stride = cols, .y_stride = rows }), tm.groups(.plain, rows, n, 1));
+        try t.cmd.finishAndRun();
+        try t.checkHalf(y, want, scale);
+    }
+}
+
+fn tiledExpert(t: *T) !void {
+    const rows = 40;
+    const n = 70;
+    const p = try t.tileProduct(.{ .ty = .q4_k, .mode = .expert_in });
+    const m = try t.matrix(.q4_k, 2 * rows, 2048);
+    const x = try t.randn(n * 2048);
+    const y = try t.zeros(n * rows);
+    try t.cmd.begin();
+    try t.cmd.dispatch(&p, &.{ m.data, m.head, try t.put(f32, x), y }, bytesOf(&mm.Push{ .n_tok = n, .rows = rows, .y_stride = rows }), tm.groups(.expert_in, rows, n, 1));
+    try t.cmd.finishAndRun();
+    const want = try t.alloc(f32, n * rows);
+    const scale = try t.alloc(f32, n * rows);
+    for (0..n) |i| {
+        const xi = x[i * 2048 ..];
+        for (0..rows) |r| {
+            want[i * rows + r] = silu(m.dot(r, xi)) * m.dot(rows + r, xi);
+            scale[i * rows + r] = m.mag(r, xi) * m.mag(rows + r, xi);
+        }
+    }
+    try t.checkHalf(y, want, scale);
+    try t.done("tile_expert");
+}
+
+const Precision = enum { full, half, tiled };
+
+fn streams(t: *T, precision: Precision) !void {
+    const half = precision != .full;
+    const tiled = precision == .tiled;
+    const n: u32 = if (tiled) 18 else 3;
     const res = try t.randn(n * 8192);
     const mine = try t.randn(n * 2048);
     const peer = try t.randn(n * 2048);
@@ -245,7 +325,13 @@ fn streams(t: *T, half: bool) !void {
     try t.cmd.begin();
     try t.cmd.dispatch(&p, &.{ d_res, try t.put(f32, mine), if (half) try t.put(f16, packed_peer) else try t.put(f32, peer), d_part, xn, try t.put(f32, gamma) }, bytesOf(&hyper.Push{ .n_tok = n, .eps = eps }), .{ n, 1, 1 });
     t.cmd.sync();
-    try t.cmd.dispatch(&pm, &.{ up.data, up.head, d_part, mixed, xn }, bytesOf(&mm.Push{ .n_tok = n, .rows = 2048, .x_stride = 1040, .aux = 65 }), mm.groups(o, 2048, n, 1));
+    if (tiled) {
+        const low = try t.zeros(n * 256);
+        try t.cmd.dispatch(&try t.pipe("low", tm.low, .{ .subgroup = sg }, &.{}), &.{ d_part, low }, &.{}, .{ n, 1, 1 });
+        t.cmd.sync();
+        const pt = try t.tileProduct(.{ .ty = .q8_0, .mode = .mix_streams, .cols = 256 });
+        try t.cmd.dispatch(&pt, &.{ up.data, up.head, low, mixed, xn }, bytesOf(&mm.Push{ .n_tok = n, .rows = 2048, .x_stride = 256 }), tm.groups(.mix_streams, 2048, n, 1));
+    } else try t.cmd.dispatch(&pm, &.{ up.data, up.head, d_part, mixed, xn }, bytesOf(&mm.Push{ .n_tok = n, .rows = 2048, .x_stride = 1040, .aux = 65 }), mm.groups(o, 2048, n, 1));
     try t.cmd.finishAndRun();
     try t.check(d_res, res, 1e-5, 1e-5);
     try t.check(xn, want, 1e-4, 1e-4);
@@ -263,8 +349,13 @@ fn streams(t: *T, half: bool) !void {
             wm[i * 2048 + d] = 0.25 * s;
         }
     }
-    try t.check(mixed, wm, 1e-4, 1e-4);
-    try t.done(if (half) "hyper_conn_half" else "hyper_conn");
+    const tol: f32 = if (tiled) 5e-4 else 1e-4;
+    try t.check(mixed, wm, tol, tol);
+    try t.done(switch (precision) {
+        .full => "hyper_conn",
+        .half => "hyper_conn_half",
+        .tiled => "hyper_conn_tiled",
+    });
 }
 
 const Pick = struct { id: [8]usize, w: [8]f32 };

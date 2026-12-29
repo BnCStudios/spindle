@@ -14,6 +14,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     var n_gen: usize = 128;
     var reps: usize = 3;
     var verify = false;
+    var parity = false;
     var sizes: std.ArrayList(usize) = .empty;
     defer sizes.deinit(gpa);
     var i: usize = 0;
@@ -30,6 +31,10 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         }
         if (std.mem.eql(u8, a, "--verify")) {
             verify = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--parity")) {
+            parity = true;
             continue;
         }
         if (i + 1 >= args.len) return error.InvalidArguments;
@@ -53,6 +58,8 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             opts.draft = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--lookup")) {
             opts.lookup = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--matrices")) {
+            opts.matrices = try std.fmt.parseInt(u1, v, 10) != 0;
         } else if (std.mem.eql(u8, a, "--draft-confidence")) {
             opts.draft_confidence = try std.fmt.parseFloat(f32, v);
         } else if (std.mem.eql(u8, a, "--pp")) {
@@ -115,11 +122,11 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         }
         if (opts.profile) try m.report(0, out);
     }
-    if (files.items.len > 0) try m.timeBatches(out);
+    if (files.items.len > 0 and !parity) try m.timeBatches(out);
     for (files.items) |f| {
         var ids = try encodeFile(gpa, io, m, f);
         defer ids.deinit(gpa);
-        try compare(gpa, io, m, ids.items, n_gen, f, out);
+        if (parity) try prefillParity(gpa, m, ids.items, n_gen, f, out) else try compare(gpa, io, m, ids.items, n_gen, f, out);
     }
 }
 
@@ -170,6 +177,67 @@ fn compare(gpa: std.mem.Allocator, io: Io, m: *engine.Model, ids: []const u32, n
     });
     if (same == n_gen) try out.writeAll("identical\n") else try out.print("first difference at {d} (logit margin {d:.4})\n", .{ same, margin });
     try out.flush();
+}
+
+/// Compares the greedy continuation after a prompt evaluated token by token with that after batches, with and without
+/// cooperative matrices. Follows the reference text, so all steps are comparable.
+fn prefillParity(gpa: std.mem.Allocator, m: *engine.Model, ids: []const u32, n_gen: usize, name: []const u8, out: *Io.Writer) !void {
+    const want = try gpa.alloc(u32, n_gen);
+    defer gpa.free(want);
+    const reference = try gpa.alloc(f32, n_gen * m.n_vocab);
+    defer gpa.free(reference);
+    const tiles = m.tiles;
+    defer m.useTiles(tiles);
+    for ([_]enum { single, full, tiled }{ .single, .full, .tiled }) |mode| {
+        if (mode == .tiled and !tiles) continue;
+        m.useTiles(mode == .tiled);
+        try m.reset();
+        if (mode == .single) {
+            for (ids) |id| try m.eval(&.{id}, true);
+        } else try m.eval(ids, true);
+        var other: usize = 0;
+        var margin: f32 = 0;
+        var kl: f64 = 0;
+        var worst: f64 = 0;
+        for (want, 0..) |*w, i| {
+            const got = m.logits();
+            const ref = reference[i * m.n_vocab ..][0..m.n_vocab];
+            const id = (try sampler.best(got)).id;
+            if (mode == .single) {
+                @memcpy(ref, got);
+                w.* = id;
+            } else {
+                if (id != w.*) {
+                    other += 1;
+                    margin = @max(margin, ref[w.*] - ref[id]);
+                }
+                const d = divergence(ref, got);
+                kl += d;
+                worst = @max(worst, d);
+            }
+            try m.eval(&.{w.*}, true);
+        }
+        if (mode != .single) {
+            try out.print("{s}, {d} tokens, {t} batches: {d} of {d} choices differ (largest margin {d:.3}), KL divergence {e:.2} mean, {e:.2} max\n", .{ std.fs.path.basename(name), ids.len, mode, other, n_gen, margin, kl / @as(f64, @floatFromInt(n_gen)), worst });
+            try out.flush();
+        }
+    }
+}
+
+/// KL divergence of the distribution of logits `b` from that of `a`.
+fn divergence(a: []const f32, b: []const f32) f64 {
+    var sums: [2]f64 = @splat(0);
+    var tops: [2]f32 = @splat(-std.math.inf(f32));
+    for ([_][]const f32{ a, b }, &tops, &sums) |x, *top, *sum| {
+        for (x) |v| top.* = @max(top.*, v);
+        for (x) |v| sum.* += @exp(v - top.*);
+    }
+    var kl: f64 = 0;
+    for (a, b) |x, y| {
+        const p = @exp(x - tops[0]) / sums[0];
+        if (p > 0) kl += p * ((x - tops[0]) - (y - tops[1]) + @log(sums[1] / sums[0]));
+    }
+    return kl;
 }
 
 fn elapsed(io: Io, since: Io.Timestamp) f64 {

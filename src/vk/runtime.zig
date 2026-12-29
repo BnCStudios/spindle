@@ -74,6 +74,10 @@ const VkDeviceQueueCreateInfo = extern struct {
     pQueuePriorities: *const f32,
 };
 
+fn FeatureBits(comptime n: usize) type {
+    return extern struct { sType: u32, pNext: ?*const anyopaque = null, bits: [n]u32 };
+}
+
 const VkDeviceCreateInfo = extern struct {
     sType: u32 = 3,
     pNext: ?*const anyopaque = null,
@@ -341,7 +345,7 @@ const NativeLib = struct {
         if (builtin.os.tag == .windows) _ = WinLib.FreeLibrary(self.win) else self.dyn.close();
     }
 
-    fn lookup(self: *NativeLib, comptime T: type, comptime proc: [:0]const u8) ?T {
+    pub fn lookup(self: *NativeLib, comptime T: type, comptime proc: [:0]const u8) ?T {
         if (builtin.os.tag == .windows) {
             const raw = WinLib.GetProcAddress(self.win, proc.ptr) orelse return null;
             return @ptrCast(@alignCast(raw));
@@ -452,6 +456,8 @@ pub const Context = struct {
     device_name_buf: [256]u8 = @splat(0),
     device_name_len: usize = 0,
     subgroup_size: u32,
+    /// 16-bit floats and 16x16 cooperative matrices are enabled.
+    matrices: bool,
     /// Nanoseconds per timestamp tick.
     timestamp_period: f32,
     uuid: [16]u8,
@@ -539,6 +545,8 @@ pub const Context = struct {
         device_index: ?usize = null,
         /// Enables `VK_EXT_external_memory_host` so one host allocation can be shared by several devices.
         import_host_memory: bool = false,
+        /// Enables 16-bit floats and cooperative matrices if the device has those of `sl` (see `Context.matrices`).
+        matrices: bool = false,
     };
 
     pub fn initOpts(gpa: Allocator, opts: Options) Error!Context {
@@ -629,11 +637,27 @@ pub const Context = struct {
 
         const prio: f32 = 1.0;
         const qci = VkDeviceQueueCreateInfo{ .queueFamilyIndex = qfi, .pQueuePriorities = &prio };
-        const exts = [_][*:0]const u8{"VK_EXT_external_memory_host"};
+        var exts: [2][*:0]const u8 = undefined;
+        var n_ext: u32 = 0;
+        if (opts.import_host_memory) {
+            exts[n_ext] = "VK_EXT_external_memory_host";
+            n_ext += 1;
+        }
+        const matrices = opts.matrices and loader.hasMatrices(&lib, instance, get2, phys);
+        if (matrices) {
+            exts[n_ext] = "VK_KHR_cooperative_matrix";
+            n_ext += 1;
+        }
+        // `VkPhysicalDevice{16BitStorage, ShaderFloat16Int8, VulkanMemoryModel, CooperativeMatrix}Features`.
+        const matrix = FeatureBits(2){ .sType = 1000506000, .bits = .{ 1, 0 } };
+        const model = FeatureBits(3){ .sType = 1000211000, .pNext = &matrix, .bits = .{ 1, 0, 0 } };
+        const float16 = FeatureBits(2){ .sType = 1000082000, .pNext = &model, .bits = .{ 1, 0 } };
+        const storage16 = FeatureBits(4){ .sType = 1000083000, .pNext = &float16, .bits = .{ 1, 0, 0, 0 } };
         const dci = VkDeviceCreateInfo{
+            .pNext = if (matrices) &storage16 else null,
             .pQueueCreateInfos = &qci,
-            .enabledExtensionCount = if (opts.import_host_memory) exts.len else 0,
-            .ppEnabledExtensionNames = if (opts.import_host_memory) @ptrCast(&exts) else null,
+            .enabledExtensionCount = n_ext,
+            .ppEnabledExtensionNames = if (n_ext > 0) @ptrCast(&exts) else null,
         };
         var device: VkDevice = null;
         try check(vkCreateDevice(phys, &dci, null, &device));
@@ -660,6 +684,7 @@ pub const Context = struct {
             .phys = phys,
             .uuid = loader.physicalUuid(get2, phys),
             .subgroup_size = loader.subgroupSize(get2, phys),
+            .matrices = matrices,
             .timestamp_period = blk: {
                 const ns = loader.timestampPeriod(get2, phys);
                 break :blk if (ns > 0.1 and ns < 10_000) ns else return error.VulkanFailed;
