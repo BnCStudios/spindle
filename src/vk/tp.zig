@@ -10,6 +10,7 @@
 //! with `VK_AMD_device_coherent_memory`. Slots alternate between two copies: a slot is reused two reductions later, by
 //! which time the peer has finished reading it.
 const std = @import("std");
+const builtin = @import("builtin");
 const rt = @import("runtime.zig");
 const sl = @import("sl.zig");
 const Allocator = std.mem.Allocator;
@@ -27,6 +28,17 @@ const HostPointerProps = extern struct { sType: u32 = 1000178001, pNext: ?*anyop
 const EventInfo = extern struct { sType: u32 = 10, pNext: ?*const anyopaque = null, flags: u32 = 0 };
 const VkEvent = u64;
 const QueryPoolInfo = extern struct { sType: u32 = 11, pNext: ?*const anyopaque = null, flags: u32 = 0, queryType: u32 = 2, queryCount: u32, pipelineStatistics: u32 = 0 };
+
+/// Bytes the system can still commit (RAM plus pagefile). On Windows this also limits GPU memory. Null if unknown.
+pub fn commitAvailable() ?u64 {
+    if (builtin.os.tag != .windows) return null;
+    const Status = extern struct { len: u32 = 64, load: u32 = 0, phys: u64 = 0, phys_free: u64 = 0, commit: u64 = 0, commit_free: u64 = 0, virt: u64 = 0, virt_free: u64 = 0, extended: u64 = 0 };
+    const win = struct {
+        extern "kernel32" fn GlobalMemoryStatusEx(*Status) callconv(.winapi) i32;
+    };
+    var s = Status{};
+    return if (win.GlobalMemoryStatusEx(&s) != 0) s.commit_free else null;
+}
 
 /// A byte range of a Vulkan buffer.
 pub const Span = struct {

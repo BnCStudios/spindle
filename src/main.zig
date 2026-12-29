@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--checkpoints N] [--draft N] [--lookup N] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A,B] [--draft N] [--lookup N] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] |\n  transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A,B] [--draft N] [--lookup N] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] |\n  transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
         return;
     }
 
@@ -270,6 +270,8 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
             o.max_seconds = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--ctx")) {
             model.context = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--sequences")) {
+            model.sequences = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--checkpoints")) {
             model.checkpoints = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--draft")) {

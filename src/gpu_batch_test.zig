@@ -638,14 +638,15 @@ fn attention(t: *T) !void {
     const d_wn = try t.put(f32, wn);
     const d_wi = try t.put(f32, wi);
     const d_cs = try t.put(f32, cs);
-    const kc = try t.zeros(total * 128);
-    const vc = try t.zeros(total * 128);
+    const first = 8; // cache rows of another sequence
+    const kc = try t.zeros((first + total) * 128);
+    const vc = try t.zeros((first + total) * 128);
     const tail = try t.zeros(sa.TAIL * 128);
-    const pk = try t.zeros((total / 4 + 1) * 128);
+    const pk = try t.zeros(((first + total) / 4 + 1) * 128);
     var at: usize = 0;
     for ([_]Step{ .{ .n = 1, .keep = 1 }, .{ .n = 1, .keep = 1 }, .{ .n = 7, .keep = 7 }, .{ .n = 3, .keep = 3 }, .{ .n = 12, .keep = 11 }, .{ .n = 8, .keep = 1 }, .{ .n = 8, .keep = 2 }, .{ .n = 8, .keep = 1 }, .{ .n = 1, .keep = 1 }, .{ .n = 19, .keep = 19 } }) |step| {
         const n = step.n;
-        const prm = try t.put(u32, &.{ @intCast(at), 0, 0, 0 });
+        const prm = try t.put(u32, &.{ @intCast(at), 0, first, 0 });
         const d_a = try t.slice(a, sa.PROJ, at, step);
         const d_r = try t.slice(r, sa.INDEX, at, step);
         const q = try t.zeros(n * 2048);

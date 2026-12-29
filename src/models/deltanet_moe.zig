@@ -24,6 +24,7 @@ const quant = @import("../format/quant.zig");
 const shards = @import("../format/shards.zig");
 const bpe = @import("../text/bpe.zig");
 const spec = @import("spec.zig");
+const prefix_cache = @import("prefix_cache.zig");
 const tp = @import("../vk/tp.zig");
 const mm = @import("../kernels/packed_matmul.zig");
 const hyper = @import("../kernels/hyper_conn.zig");
@@ -56,8 +57,12 @@ const PICK_STRIDE = 64;
 pub const Options = struct {
     /// Adapter indices, which must differ: each GPU waits inside its command buffer for the other's results.
     gpus: [2]usize = .{ 0, 1 },
+    /// Positions of each sequence.
     context: u32 = 16384,
-    checkpoints: u32 = 8,
+    /// Sequences whose attention caches are kept, fewer if memory is short.
+    sequences: u32 = 4,
+    /// Saved recurrent states, shared by all sequences.
+    checkpoints: u32 = 12,
     /// Evaluate only the first blocks (debugging).
     blocks: ?u32 = null,
     profile: bool = false,
@@ -176,6 +181,12 @@ const Rank = struct {
     logits: Span = undefined,
     picks: Span = undefined,
     checkpoints: Span = .{},
+
+    /// The attention part of block `i`; the draft block comes last.
+    fn attention(r: *Rank, i: usize) ?*Attention {
+        const b = if (i < r.blocks.len) &r.blocks[i] else if (r.draft) |*d| &d.block else return null;
+        return if (b.mixer == .attention) &b.mixer.attention else null;
+    }
 };
 
 const Shape = struct {
@@ -215,10 +226,7 @@ pub const Model = struct {
     /// Bytes of one version of the recurrent state.
     version_bytes: u64 = 0,
     stats: Stats = .{},
-    /// Everything evaluated so far; its length is the next position.
-    tokens: std.ArrayList(u32) = .empty,
-    saved: []?Saved,
-    save_clock: u64 = 0,
+    cache: prefix_cache.Cache,
     embed_type: Type = undefined,
     table_type: Type = undefined,
     /// A failed submission left the recurrent state undefined.
@@ -226,7 +234,6 @@ pub const Model = struct {
     /// Ends command buffers after this many reductions (see `verify`).
     trace_ops: ?u32 = null,
 
-    const Saved = struct { len: usize, clock: u64 };
     pub const Source = struct { guessed: u64 = 0, right: u64 = 0 };
     pub const Stats = struct { batches: u64 = 0, draft: Source = .{}, lookup: Source = .{}, last: enum { none, draft, lookup } = .none };
 
@@ -266,14 +273,12 @@ pub const Model = struct {
             .table_map = undefined,
             .table = undefined,
             .recordings = undefined,
-            .saved = undefined,
+            .cache = undefined,
         };
         errdefer self.arena.deinit();
         const arena = self.arena.allocator();
         // The draft block continues the trunk, so it needs all of it.
         if (sp.extra_blocks != 1 or opts.blocks != null) self.opts.draft = 0;
-        self.saved = try arena.alloc(?Saved, opts.checkpoints);
-        @memset(self.saved, null);
         self.tok = try .loadFromGgufBytes(gpa, files.meta, spec.DeltaNetMoeSpec.tokenizer);
         errdefer self.tok.deinit();
 
@@ -318,6 +323,12 @@ pub const Model = struct {
         try loader.bulk(emb_t, self.embeddings);
         try loader.resident(table_t, self.table);
         for (0..2) |g| try self.prepare(g);
+        const wanted = @max(1, if (opts.checkpoints < 2) 1 else opts.sequences);
+        const spare = tp.commitAvailable();
+        const n_seq: u32 = if (spare) |s| @intCast(@min(wanted, 1 + (s -| (COMMIT_RESERVE + self.sequenceBytes())) / self.sequenceBytes())) else wanted;
+        for (0..2) |g| try self.prepareCaches(g, n_seq);
+        self.cache = try .init(gpa, n_seq, opts.checkpoints);
+        errdefer self.cache.deinit(gpa);
         try loader.run(opts.loaders);
         for (&self.recordings) |*r| {
             r.* = .{ .cmd = undefined };
@@ -325,12 +336,15 @@ pub const Model = struct {
         }
         try self.reset();
         if (log) |w| {
-            try w.print("loaded {d} blocks in {d:.1} s, {d} + {d} MiB of GPU memory, {d} MiB of host memory\n", .{
+            try w.print("loaded {d} blocks in {d:.1} s, {d} + {d} MiB of GPU memory, {d} MiB of host memory, {d} sequences of {d} tokens, {d} MiB left to commit\n", .{
                 n_blocks,
                 @as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds())) / 1000,
                 self.gpus[0].vram_used >> 20,
                 self.gpus[1].vram_used >> 20,
                 (self.table.len + self.embeddings.len) >> 20,
+                n_seq,
+                opts.context,
+                (tp.commitAvailable() orelse 0) >> 20,
             });
             try w.flush();
         }
@@ -353,13 +367,13 @@ pub const Model = struct {
         self.host_picks.free();
         gpa.free(self.embeddings);
         self.table_map.destroy(self.io);
-        self.tokens.deinit(gpa);
+        self.cache.deinit(gpa);
         self.tok.deinit();
         self.arena.deinit();
         gpa.destroy(self);
     }
 
-    // Input layout: 256 bytes of parameters (position, state version, unused, row of `Work.hidden`), token embeddings, n-gram embeddings.
+    // Input layout: 256 bytes of parameters (position, state version, first cache row, row of `Work.hidden`), token embeddings, n-gram embeddings.
     const EMB_AT = 256;
     const NGRAM_AT = EMB_AT + MAX_BATCH * EMBD * 4;
     const INPUT_BYTES = NGRAM_AT + MAX_BATCH * EMBD * 4;
@@ -465,16 +479,10 @@ pub const Model = struct {
         }
         const TAIL_BYTES = sa.TAIL * 128 * 4;
         r.tails = try gpu.alloc((r.blocks.len + 1) * TAIL_BYTES);
-        for (0..r.blocks.len + 1) |i| {
-            const b = if (i < r.blocks.len) &r.blocks[i] else if (r.draft) |*d| &d.block else break;
-            if (b.mixer != .attention) continue;
-            const a = &b.mixer.attention;
+        for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| {
             a.tail = r.tails.sub(i * TAIL_BYTES, TAIL_BYTES);
-            a.keys = try gpu.alloc(@as(u64, cap) * 512);
-            a.values = try gpu.alloc(@as(u64, cap) * 512);
-            a.pool = try gpu.alloc(@as(u64, cap) / sa.BLOCK * 512);
-        }
-        if (self.saved.len > 0) r.checkpoints = try gpu.alloc(self.savedBytes(r) * self.saved.len);
+        };
+        if (self.opts.checkpoints > 0) r.checkpoints = try gpu.alloc(self.savedBytes(r) * self.opts.checkpoints);
 
         const s = mm.Shape{ .subgroup = sg, .topk = TOPK, .key_heads = HK };
         const one = struct {
@@ -516,6 +524,26 @@ pub const Model = struct {
             .attend = try one(gpu, "attend", sa.attend, s, &.{}),
             .ngram_gate = try one(gpu, "ngram_gate", ng.gate, s, &.{}),
             .ngram_conv = try one(gpu, "ngram_conv", ng.conv, s, &.{}),
+        };
+    }
+
+    /// Attention cache bytes per position and block.
+    const CACHE_ROW = .{ .keys = 512, .values = 512, .pool = 512 / sa.BLOCK };
+    /// Memory that stays available to the rest of the system.
+    const COMMIT_RESERVE = 2 << 30;
+
+    /// Attention cache memory of one sequence on both GPUs.
+    fn sequenceBytes(self: *Model) u64 {
+        var layers: u64 = 0;
+        for (0..self.ranks[0].blocks.len + 1) |i| layers += @intFromBool(self.ranks[0].attention(i) != null);
+        return 2 * layers * self.opts.context * (CACHE_ROW.keys + CACHE_ROW.values + CACHE_ROW.pool);
+    }
+
+    fn prepareCaches(self: *Model, g: usize, sequences: u32) !void {
+        const r = &self.ranks[g];
+        const rows = @as(u64, self.opts.context) * sequences;
+        for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| inline for (.{ "keys", "values", "pool" }) |name| {
+            @field(a, name) = try self.gpus[g].alloc(rows * @field(CACHE_ROW, name));
         };
     }
 
@@ -837,7 +865,7 @@ pub const Model = struct {
     // --- evaluation --------------------------------------------------------------------------------------------------
 
     pub fn position(self: *const Model) usize {
-        return self.tokens.items.len;
+        return self.cache.tokens().items.len;
     }
 
     pub fn logits(self: *const Model) []f32 {
@@ -845,7 +873,7 @@ pub const Model = struct {
     }
 
     fn setParameters(self: *Model, pos: usize, hidden_row: usize) void {
-        self.input.slice(u32, 0, 4)[0..4].* = .{ @intCast(pos), @intCast(self.ahead.row), 0, @intCast(hidden_row) };
+        self.input.slice(u32, 0, 4)[0..4].* = .{ @intCast(pos), @intCast(self.ahead.row), @as(u32, @intCast(self.cache.current)) * self.opts.context, @intCast(hidden_row) };
     }
 
     fn fillInput(self: *Model, toks: []const u32) !void {
@@ -856,9 +884,10 @@ pub const Model = struct {
         const row = pack.nativeBytes(self.embed_type, EMBD);
         const dim: usize = self.ngrams.dim;
         const cell = pack.nativeBytes(self.table_type, dim);
-        try self.tokens.appendSlice(self.gpa, toks);
-        errdefer self.tokens.shrinkRetainingCapacity(pos);
-        const all = self.tokens.items;
+        const list = self.cache.tokens();
+        try list.appendSlice(self.gpa, toks);
+        errdefer list.shrinkRetainingCapacity(pos);
+        const all = list.items;
         var cells: [spec.NgramSpec.MAX_HEADS]u64 = undefined;
         const heads = self.ngrams.heads();
         for (toks, 0..) |t, i| {
@@ -891,8 +920,7 @@ pub const Model = struct {
     fn submit(self: *Model, rec: *Recording) !void {
         errdefer {
             // The recurrent state is no longer known; start over on the next request.
-            self.tokens.clearRetainingCapacity();
-            @memset(self.saved, null);
+            self.cache.clear();
             self.ahead = .{};
             self.dirty = true;
         }
@@ -923,7 +951,7 @@ pub const Model = struct {
     pub fn advance(self: *Model, id: u32) !void {
         const a = &self.ahead;
         if (a.row + 1 < a.n and a.toks[a.row + 1] == id) {
-            try self.tokens.append(self.gpa, id);
+            try self.cache.tokens().append(self.gpa, id);
             a.row += 1;
             switch (self.stats.last) {
                 .draft => self.stats.draft.right += 1,
@@ -941,7 +969,7 @@ pub const Model = struct {
         self.stats.batches += 1;
         if (n == 1) return self.step(batch[0..1], .last);
         try self.step(batch[0..n], .each);
-        self.tokens.shrinkRetainingCapacity(self.position() + 1 - n);
+        self.cache.tokens().shrinkRetainingCapacity(self.position() + 1 - n);
         self.ahead = .{ .toks = batch, .n = n };
     }
 
@@ -949,7 +977,7 @@ pub const Model = struct {
     fn guess(self: *Model, id: u32, out: []u32) !usize {
         const room = @min(out.len, self.opts.context - self.position() - 1);
         self.stats.last = .none;
-        const found = lookup(self.tokens.items, id, out[0..@min(room, self.opts.lookup)]);
+        const found = lookup(self.cache.tokens().items, id, out[0..@min(room, self.opts.lookup)]);
         if (found > 0) {
             self.stats.last = .lookup;
             self.stats.lookup.guessed += found;
@@ -990,17 +1018,20 @@ pub const Model = struct {
         return .{ .id = best.id, .p = 1 / best.sum };
     }
 
-    /// Forgets the sequence.
+    /// Forgets all sequences.
     pub fn reset(self: *Model) !void {
+        try self.clearState();
+        self.cache.clear();
+        self.dirty = false;
+    }
+
+    fn clearState(self: *Model) !void {
         for (&self.gpus, &self.ranks) |*g, *r| {
             try g.clear(r.recurrent.sub(0, self.version_bytes));
             try g.clear(r.work.hidden);
             try g.clear(r.work.count);
         }
-        self.tokens.clearRetainingCapacity();
-        @memset(self.saved, null);
         self.ahead = .{};
-        self.dirty = false;
     }
 
     fn savedBytes(self: *const Model, r: *const Rank) u64 {
@@ -1023,49 +1054,47 @@ pub const Model = struct {
         }
     }
 
-    /// Remembers the state at the current position, replacing the least recently used checkpoint when full.
+    /// Remembers the state at the current position, replacing one that is unlikely to be needed.
     pub fn save(self: *Model) !void {
-        if (self.saved.len == 0 or self.position() == 0) return;
-        self.save_clock += 1;
-        var slot: usize = 0;
-        for (self.saved, 0..) |s, i| {
-            if (s != null and s.?.len == self.position()) {
-                self.saved[i].?.clock = self.save_clock;
-                return;
-            }
-            if (self.saved[slot] != null and (s == null or s.?.clock < self.saved[slot].?.clock)) slot = i;
-        }
-        self.saved[slot] = null;
+        const slot = self.cache.slotToSave() orelse return;
+        self.cache.saved[slot] = null;
         try self.copyState(slot, false);
-        self.saved[slot] = .{ .len = self.position(), .clock = self.save_clock };
+        self.cache.noteSaved(slot);
     }
 
-    /// Rewinds to the longest reusable prefix of `want`, always leaving at least one token to evaluate. Returns its
-    /// length. Attention caches only grow, so a checkpoint is valid while the sequence still starts with its tokens.
+    /// Continues the sequence that shares the most reusable tokens with `want`, or starts a new one in place of the least
+    /// recently used. Returns the number of tokens that need no evaluation, always fewer than `want` has.
+    /// Attention caches only grow, so a saved state is valid while its sequence still starts with the same tokens.
     pub fn rewind(self: *Model, want: []const u32) !usize {
-        const have = self.tokens.items;
-        var common: usize = 0;
-        while (common < have.len and common < want.len and have[common] == want[common]) common += 1;
-        if (!self.dirty and common == have.len and common < want.len) return common;
-        common = @min(common, want.len -| 1);
-        var best: ?usize = null;
-        for (self.saved, 0..) |s, i| if (s != null and s.?.len <= common and (best == null or s.?.len > self.saved[best.?].?.len)) {
-            best = i;
-        };
-        const slot = best orelse {
-            try self.reset();
-            return 0;
-        };
-        self.ahead = .{};
-        try self.copyState(slot, true);
-        self.save_clock += 1;
-        const len = self.saved[slot].?.len;
-        self.saved[slot].?.clock = self.save_clock;
-        for (self.saved) |*s| if (s.* != null and s.*.?.len > len) {
-            s.* = null;
-        };
-        self.tokens.shrinkRetainingCapacity(len);
-        return len;
+        if (self.dirty) try self.reset();
+        const plan = self.cache.find(want, true);
+        if (plan.seq != self.cache.current) {
+            if (plan.saved) |i| self.cache.touch(i);
+            try self.save();
+        }
+        if (plan.fork) |from| try self.copyCaches(from, plan.seq, plan.len);
+        if (plan.saved) |i| {
+            self.ahead = .{};
+            try self.copyState(i, true);
+        } else if (plan.len == 0) try self.clearState();
+        try self.cache.apply(self.gpa, plan, want);
+        if (plan.fork != null) try self.save();
+        return plan.len;
+    }
+
+    /// Copies the attention caches of the first `len` positions of a sequence.
+    fn copyCaches(self: *Model, from: usize, to: usize, len: usize) !void {
+        const cap = self.opts.context;
+        for (&self.gpus, &self.ranks) |*g, *r| {
+            var pairs: std.ArrayList([2]Span) = .empty;
+            defer pairs.deinit(self.gpa);
+            for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| inline for (.{ "keys", "values", "pool" }) |name| {
+                const row = @field(CACHE_ROW, name);
+                const all = @field(a, name);
+                try pairs.append(self.gpa, .{ all.sub(from * cap * row, len * row), all.sub(to * cap * row, len * row) });
+            };
+            try g.copyNow(pairs.items);
+        }
     }
 
     /// Largest relative difference, after each reduction, between evaluating `toks` in one batch and one by one.

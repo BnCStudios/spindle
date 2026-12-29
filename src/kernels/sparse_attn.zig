@@ -5,7 +5,8 @@
 //! causal attention.
 //!
 //! Head width 256, 8 query heads per key/value head, index width 128 with 4 heads, rotary on the first 64 dimensions
-//! (pairs `i`, `i+32`) with precomputed `[cos x32 | sin x32]` rows. `prm[0]` is the position of the batch's first token.
+//! (pairs `i`, `i+32`) with precomputed `[cos x32 | sin x32]` rows. `prm[0]` is the position of the batch's first token,
+//! `prm[2]` the first row of its sequence in the key, value and (divided by 4) pool caches.
 pub const BLOCK = 4;
 pub const PROJ = 4608; // 8 x (query 256 | gate 256), key 256, value 256
 pub const INDEX = 640; // 4 x query 128, key 128
@@ -58,9 +59,9 @@ pub const prep = "local SG;\n" ++ rope ++
     \\    r$i = rot(r$i, p$i, cs[pos * 16 + (j$i & 7)], cs[pos * 16 + 8 + (j$i & 7)], j$i < 8);
     \\  }
     \\  if (key) {
-    \\    kc[pos * 64 + j$i] = uvec2(packHalf2x16(r$i.xy), packHalf2x16(r$i.zw));
+    \\    kc[(prm[2] + pos) * 64 + j$i] = uvec2(packHalf2x16(r$i.xy), packHalf2x16(r$i.zw));
     \\    const vec4 u$i = a[wid.y * 1152 + 1088 + j$i];
-    \\    vc[pos * 64 + j$i] = uvec2(packHalf2x16(u$i.xy), packHalf2x16(u$i.zw));
+    \\    vc[(prm[2] + pos) * 64 + j$i] = uvec2(packHalf2x16(u$i.xy), packHalf2x16(u$i.zw));
     \\  } else {
     \\    q[(wid.y * 8 + item) * 64 + j$i] = r$i;
     \\  }
@@ -114,7 +115,7 @@ pub const index_pool = "local 32;\n" ++ rope ++
     \\  const float k = inversesqrt(subgroupAdd(dot(v, v)) / 128.0 + eps);
     \\  vec4 o = v * k * wn[32 + j];
     \\  if (j < 16) { o = rot(o, mean(b, j ^ 8) * k * wn[32 + (j ^ 8)], cs[b * 64 + (j & 7)], cs[b * 64 + 8 + (j & 7)], j < 8); }
-    \\  pool[b * 32 + j] = o;
+    \\  pool[(prm[2] / 4 + b) * 32 + j] = o;
     \\}
 ;
 
@@ -147,6 +148,7 @@ pub const select =
     \\  const uint t = wid.x;
     \\  const uint nb = (prm[0] + t + 1) / 4;
     \\  if (nb <= TOPK) { return; }
+    \\  const uint first = prm[2] / 4;
     \\  for (uint i = sg_lid; i < 128; i += SG) { qs[i] = q[t * 128 + i]; }
     \\  barrier();
     \\  uint hi = 0;
@@ -156,7 +158,7 @@ pub const select =
     \\    float h2 = 0.0;
     \\    float h3 = 0.0;
     \\#rep i 32
-    \\    const vec4 p$i = pool[b * 32 + $i];
+    \\    const vec4 p$i = pool[(first + b) * 32 + $i];
     \\    h0 += dot(p$i, qs[$i]);
     \\    h1 += dot(p$i, qs[32 + $i]);
     \\    h2 += dot(p$i, qs[64 + $i]);
@@ -220,6 +222,7 @@ pub const attend =
     \\  for (uint i = sg_lid; i < n; i += SG) {
     \\    uint pos = i;
     \\    if (nb > TOPK) { if (i < used * 4) { pos = sel[t * TOPK + i / 4] * 4 + (i & 3); } else { pos = nb * 4 + i - used * 4; } }
+    \\    pos += prm[2];
     \\    float s = 0.0;
     \\#rep j 32
     \\    const uvec4 k$j = kc[pos * 32 + $j];

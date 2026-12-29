@@ -85,7 +85,7 @@ Get-ChildItem shaders -Filter *.spv | ForEach-Object {
 `serve`, `bench` and `run` need two different Vulkan adapters with 16 GiB each. Pass the first shard; the others are found next to it. The default address is `127.0.0.1:18089`, the default context is 16,384 tokens, and `/health` answers once the model is loaded.
 
 - Endpoints: `/health`, `/v1/models`, `/v1/chat/completions` and `/v1/completions`, with streaming, tool calls, stop strings, sampling options and usage counts.
-- Requests run one at a time in arrival order. Shared prompt prefixes are reused, but only from the most recent conversation.
+- Requests run one at a time in arrival order. Shared prompt prefixes are reused from the last four conversations (`--sequences`), or fewer if RAM plus pagefile run short. The load message reports the number.
 - Decoding is speculative: a next-token draft block in the model file and repeated text supply guesses, which are checked several at a time. The output is the same as without. `--draft 0` and `--lookup 0` turn either off. `bench --file prompt.txt` compares speed and output with token-by-token decoding.
 - `response_format` other than text, forced `tool_choice` and `n > 1` return status 400.
 - Windows counts GPU memory against the commit limit. Loading fails with `OutOfDeviceMemory` if RAM plus pagefile cannot cover the GPU memory of both cards.

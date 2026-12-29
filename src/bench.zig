@@ -6,7 +6,7 @@ const sampler = spindle.text.sampler;
 const Io = std.Io;
 
 pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: []const []const u8) !void {
-    var opts = engine.Options{ .checkpoints = 2 };
+    var opts = engine.Options{ .checkpoints = 2, .sequences = 1 };
     var path: ?[]const u8 = null;
     var prompt: ?[]const u8 = null;
     var files: std.ArrayList([]const u8) = .empty;

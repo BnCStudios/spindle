@@ -47,6 +47,7 @@ pub const models = struct {
     pub const encdec_asr = @import("models/encdec_asr.zig");
     pub const deltanet_gqa = @import("models/deltanet_gqa.zig");
     pub const deltanet_moe = @import("models/deltanet_moe.zig");
+    pub const prefix_cache = @import("models/prefix_cache.zig");
 };
 
 test {
@@ -75,6 +76,7 @@ test {
     _ = kernels.attention;
     _ = kernels.deltanet;
     _ = kernels.deltanet_batch;
+    _ = kernels.draft_head;
     _ = kernels.hyper_conn;
     _ = kernels.moe;
     _ = kernels.ngram_gate;
@@ -84,4 +86,5 @@ test {
     _ = models.encdec_asr;
     _ = models.deltanet_gqa;
     _ = models.deltanet_moe;
+    _ = models.prefix_cache;
 }
