@@ -48,7 +48,7 @@ pub fn allReduce(gpa: Allocator, io: std.Io, out: *std.Io.Writer, ids: [2]usize)
     defer gpus[0].deinit();
     gpus[1] = try tp.Gpu.init(gpa, ids[1]);
     defer gpus[1].deinit();
-    for ([_]tp.Sync{ .semaphore, .event }) |how| {
+    for ([_]tp.Sync{ .submit, .event }) |how| {
         try tp.checkRecovery(gpa, io, &gpus, how);
         try out.print("{t}: recovers from a refused submission and a missing reduction\n", .{how});
         for ([_]u32{ 2048, 16384, 131072 }) |n| {

@@ -76,7 +76,7 @@ pub const Options = struct {
     matrices: bool = true,
     /// How the GPUs wait for each other. Events are much faster where the driver supports setting them late, but Vulkan does
     /// not allow it.
-    sync: tp.Sync = .semaphore,
+    sync: tp.Sync = .submit,
 };
 
 const Matrix = struct { data: Span = .{}, head: Span = .{}, ty: Type = .f32 };

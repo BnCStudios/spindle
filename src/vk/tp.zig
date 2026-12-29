@@ -30,16 +30,11 @@ const MemoryBarrier2 = extern struct { sType: u32 = 1000314000, pNext: ?*const a
 const DependencyInfo = extern struct { sType: u32 = 1000314003, pNext: ?*const anyopaque = null, flags: u32 = 0, memoryCount: u32 = 1, memory: *const MemoryBarrier2, bufferCount: u32 = 0, buffers: ?*const anyopaque = null, imageCount: u32 = 0, images: ?*const anyopaque = null };
 const QueryPoolInfo = extern struct { sType: u32 = 11, pNext: ?*const anyopaque = null, flags: u32 = 0, queryType: u32 = 2, queryCount: u32, pipelineStatistics: u32 = 0 };
 
-const SemaphoreTypeInfo = extern struct { sType: u32 = 1000207002, pNext: ?*const anyopaque = null, semaphoreType: u32 = 1, initialValue: u64 = 0 };
-const SemaphoreInfo = extern struct { sType: u32 = 9, pNext: ?*const anyopaque = null, flags: u32 = 0 };
-const SemaphoreSignalInfo = extern struct { sType: u32 = 1000207005, pNext: ?*const anyopaque = null, semaphore: u64, value: u64 };
-const TimelineSubmitInfo = extern struct { sType: u32 = 1000207003, pNext: ?*const anyopaque = null, waitSemaphoreValueCount: u32 = 0, pWaitSemaphoreValues: ?*const u64 = null, signalSemaphoreValueCount: u32 = 0, pSignalSemaphoreValues: ?*const u64 = null };
-
 /// How a GPU waits for its peer in the middle of a submission.
 pub const Sync = enum {
-    /// Timeline semaphores that the CPU signals. Semaphores are waited for between command buffers, so every wait begins
-    /// another one, and the operating system schedules it.
-    semaphore,
+    /// Every wait begins another command buffer, which the CPU submits once the peer's values are there. That takes a call
+    /// into the operating system each time, as would signalling a timeline semaphore.
+    submit,
     /// Events that the CPU sets while command buffers wait for them. The GPU polls these itself, which is much faster, but
     /// VUID-vkSetEvent-event-09543 forbids it: a driver need not make progress then.
     event,
@@ -105,9 +100,6 @@ pub const Gpu = struct {
     vkGetEventStatus: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
     vkSetEvent: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
     vkResetEvent: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
-    vkCreateSemaphore: *const fn (rt.VkDevice, *const SemaphoreInfo, ?*const anyopaque, *u64) callconv(.c) i32,
-    vkDestroySemaphore: *const fn (rt.VkDevice, u64, ?*const anyopaque) callconv(.c) void,
-    vkSignalSemaphore: *const fn (rt.VkDevice, *const SemaphoreSignalInfo) callconv(.c) i32,
     vkCmdSetEvent: *const fn (rt.VkCommandBuffer, VkEvent, u32) callconv(.c) void,
     /// Null without cooperative matrices.
     vkCmdSetEvent2: ?*const fn (rt.VkCommandBuffer, VkEvent, *const DependencyInfo) callconv(.c) void,
@@ -132,9 +124,6 @@ pub const Gpu = struct {
             .vkGetEventStatus = try ctx.deviceProc(@FieldType(Gpu, "vkGetEventStatus"), "vkGetEventStatus"),
             .vkSetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkSetEvent"), "vkSetEvent"),
             .vkResetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkResetEvent"), "vkResetEvent"),
-            .vkCreateSemaphore = try ctx.deviceProc(@FieldType(Gpu, "vkCreateSemaphore"), "vkCreateSemaphore"),
-            .vkDestroySemaphore = try ctx.deviceProc(@FieldType(Gpu, "vkDestroySemaphore"), "vkDestroySemaphore"),
-            .vkSignalSemaphore = try ctx.deviceProc(@FieldType(Gpu, "vkSignalSemaphore"), "vkSignalSemaphore"),
             .vkCmdSetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkCmdSetEvent"), "vkCmdSetEvent"),
             .vkCmdSetEvent2 = if (ctx.matrices) try ctx.deviceProc(@typeInfo(@FieldType(Gpu, "vkCmdSetEvent2")).optional.child, "vkCmdSetEvent2KHR") else null,
             .vkCmdWaitEvents = try ctx.deviceProc(@FieldType(Gpu, "vkCmdWaitEvents"), "vkCmdWaitEvents"),
@@ -328,10 +317,10 @@ pub const Cmd = struct {
     pool: rt.VkCommandPool = 0,
     /// The part being recorded.
     buf: rt.VkCommandBuffer = null,
-    /// Command buffers that run one after the other: `n_part` recorded ones, then spare ones. All but the first wait until
-    /// the timeline semaphore of the submission has advanced by `after`.
-    parts: std.ArrayList(struct { buf: rt.VkCommandBuffer, after: u64 = 0 }) = .empty,
+    /// Command buffers that run one after the other: `n_part` recorded ones, of which `sent` are submitted, then spare ones.
+    parts: std.ArrayList(rt.VkCommandBuffer) = .empty,
     n_part: usize = 0,
+    sent: usize = 0,
     /// Of the waits recorded next.
     how: Sync = .event,
     desc: rt.VkDescriptorPool = 0,
@@ -377,23 +366,21 @@ pub const Cmd = struct {
         const c = &self.gpu.ctx;
         const p = try self.parts.addOne(self.gpu.gpa);
         errdefer _ = self.parts.pop();
-        p.* = .{ .buf = null };
-        if (c.vkAllocateCommandBuffers(c.device, &.{ .commandPool = self.pool }, &p.buf) != rt.VK_SUCCESS) return error.VulkanFailed;
+        p.* = null;
+        if (c.vkAllocateCommandBuffers(c.device, &.{ .commandPool = self.pool }, p) != rt.VK_SUCCESS) return error.VulkanFailed;
     }
 
-    fn beginPart(self: *Cmd, after: u64) !void {
+    fn beginPart(self: *Cmd) !void {
         if (self.n_part == self.parts.items.len) try self.addPart();
-        const p = &self.parts.items[self.n_part];
-        p.after = after;
-        if (self.gpu.ctx.vkBeginCommandBuffer(p.buf, &.{ .flags = 0 }) != rt.VK_SUCCESS) return error.VulkanFailed;
-        self.buf = p.buf;
+        self.buf = self.parts.items[self.n_part];
+        if (self.gpu.ctx.vkBeginCommandBuffer(self.buf, &.{ .flags = 0 }) != rt.VK_SUCCESS) return error.VulkanFailed;
         self.n_part += 1;
     }
 
-    /// Lets the commands recorded next wait until the semaphore passed to `submitGated` has advanced by `after`.
-    pub fn pause(self: *Cmd, after: u64) !void {
+    /// The commands recorded next only run after another `submitNext`.
+    pub fn pause(self: *Cmd) !void {
         try self.end();
-        try self.beginPart(after);
+        try self.beginPart();
     }
 
     pub fn begin(self: *Cmd) !void {
@@ -401,7 +388,7 @@ pub const Cmd = struct {
         const c = &self.gpu.ctx;
         if (c.vkResetDescriptorPool(c.device, self.desc, 0) != rt.VK_SUCCESS) return error.VulkanFailed;
         self.n_part = 0;
-        try self.beginPart(0);
+        try self.beginPart();
         self.n_dispatch = 0;
         self.n_query = 0;
         self.labels.clearRetainingCapacity();
@@ -482,42 +469,38 @@ pub const Cmd = struct {
         self.gpu.ctx.vkCmdPipelineBarrier(self.buf, st, st, 0, 1, &b, 0, null, 0, null);
     }
 
-    /// Submits the recorded work, once the last submission of it has finished.
+    /// Submits the recorded work up to the first pause, once the last submission of it has finished.
     pub fn submit(self: *Cmd) !void {
-        return self.submitGated(0, 0);
-    }
-
-    /// Like `submit`. Pauses wait for `gate`, a timeline semaphore, to advance from `base`.
-    pub fn submitGated(self: *Cmd, gate: u64, base: u64) !void {
         try self.wait();
-        const n = self.n_part;
-        std.debug.assert(n == 1 or gate != 0);
-        const gpa = self.gpu.gpa;
-        const infos = try gpa.alloc(rt.VkSubmitInfo, n);
-        defer gpa.free(infos);
-        const timeline = try gpa.alloc(TimelineSubmitInfo, n);
-        defer gpa.free(timeline);
-        const values = try gpa.alloc(u64, n);
-        defer gpa.free(values);
-        const stages: u32 = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | rt.VK_PIPELINE_STAGE_TRANSFER_BIT;
-        for (infos, timeline, values, self.parts.items[0..n], 0..) |*info, *t, *v, *p, i| {
-            info.* = .{ .pCommandBuffers = &p.buf };
-            if (i == 0) continue;
-            v.* = base + p.after;
-            t.* = .{ .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = v };
-            info.pNext = t;
-            info.waitSemaphoreCount = 1;
-            info.pWaitSemaphores = &gate;
-            info.pWaitDstStageMask = &stages;
-        }
         const c = &self.gpu.ctx;
         if (c.vkResetFences(c.device, 1, &self.fence) != rt.VK_SUCCESS) return error.VulkanFailed;
-        const rc = c.vkQueueSubmit(c.queue, @intCast(n), &infos[0], self.fence);
-        if (rc != rt.VK_SUCCESS) {
-            std.debug.print("{s}: submit failed with {d}\n", .{ c.deviceName(), rc });
-            return if (rc == -4) error.DeviceLost else error.VulkanFailed;
-        }
+        self.sent = 0;
+        try self.submitNext();
+    }
+
+    /// Submits the work up to the next pause, if there is any left.
+    pub fn submitNext(self: *Cmd) !void {
+        if (self.sent == self.n_part) return;
+        const last = self.sent + 1 == self.n_part;
+        try self.send(1, &.{ .pCommandBuffers = &self.parts.items[self.sent] }, if (last) self.fence else 0);
+        self.sent += 1;
+        self.pending = last;
+    }
+
+    /// Leaves out what is not submitted yet, so that `wait` waits for the rest.
+    fn abandon(self: *Cmd) !void {
+        if (self.sent == 0 or self.sent == self.n_part) return;
+        try self.send(0, &.{ .pCommandBuffers = &self.buf }, self.fence);
+        self.sent = self.n_part;
         self.pending = true;
+    }
+
+    fn send(self: *Cmd, n: u32, info: *const rt.VkSubmitInfo, fence: rt.VkFence) !void {
+        const c = &self.gpu.ctx;
+        const rc = c.vkQueueSubmit(c.queue, n, info, fence);
+        if (rc == rt.VK_SUCCESS) return;
+        std.debug.print("{s}: submit failed with {d}\n", .{ c.deviceName(), rc });
+        return if (rc == -4) error.DeviceLost else error.VulkanFailed;
     }
 
     /// After a timeout the work may still be running, so the command buffer stays unusable until a later wait succeeds.
@@ -561,10 +544,6 @@ pub const AllReduce = struct {
     /// Per GPU and reduction: set by the GPU when its partial is in host memory / set by the CPU when the peer's is.
     ready: [2][]VkEvent,
     go: [2][]VkEvent,
-    /// Per GPU: a timeline semaphore that the CPU advances by one for each reduction of the peer.
-    gate: [2]u64 = .{ 0, 0 },
-    /// Value of the semaphores before the current submission.
-    base: u64 = 0,
     /// Reductions of the current submission, and how many each GPU has published.
     ops: usize = 0,
     timeout_ms: u32 = 10_000,
@@ -636,7 +615,6 @@ pub const AllReduce = struct {
             self.put_full[i] = try g.pipeline("ar_put", src_put, &.{});
             self.put_half[i] = try g.pipeline("ar_put_half", src_put_half, &lanes);
             self.get_half[i] = try g.pipeline("ar_get_half", src_get_half, &lanes);
-            if (g.vkCreateSemaphore(g.ctx.device, &.{ .pNext = &SemaphoreTypeInfo{} }, null, &self.gate[i]) != rt.VK_SUCCESS) return error.VulkanFailed;
             for ([_]*[]VkEvent{ &self.ready[i], &self.go[i] }) |list| {
                 list.* = try gpa.alloc(VkEvent, max_ops);
                 @memset(list.*, 0);
@@ -648,10 +626,7 @@ pub const AllReduce = struct {
 
     /// No submission may be in flight.
     pub fn deinit(self: *AllReduce) void {
-        for (self.gpus, self.spans, self.gate) |*g, s, gate| {
-            g.release(s);
-            if (gate != 0) g.vkDestroySemaphore(g.ctx.device, gate, null);
-        }
+        for (self.gpus, self.spans) |*g, s| g.release(s);
         for (self.gpus, 0..) |*g, i| for ([_][]VkEvent{ self.ready[i], self.go[i] }) |list| {
             for (list) |e| if (e != 0) g.vkDestroyEvent(g.ctx.device, e, null);
             self.gpa.free(list);
@@ -722,16 +697,16 @@ pub const AllReduce = struct {
         const cs = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         const inval = rt.VkMemoryBarrier{ .srcAccessMask = HOST_WRITE, .dstAccessMask = rt.VK_ACCESS_SHADER_READ_BIT };
         switch (cmd.how) {
-            .semaphore => {
-                try cmd.pause(idx + 1);
+            .submit => {
+                try cmd.pause();
                 g.ctx.vkCmdPipelineBarrier(cmd.buf, HOST_STAGE, cs, 0, 1, &inval, 0, null, 0, null);
             },
             .event => g.vkCmdWaitEvents(cmd.buf, 1, @ptrCast(&self.go[me][idx]), HOST_STAGE, cs, 1, &inval, 0, null, 0, null),
         }
     }
 
-    /// Submits a command buffer with `ops` reductions to each GPU and forwards the reductions. Returns once all of them are
-    /// published; the submissions may still be running. After a failure no GPU is left waiting, and the results are
+    /// Runs recorded work with `ops` reductions on each GPU and forwards the reductions. Returns once all of them are
+    /// published; the GPUs may still be busy. After a failure no GPU is left waiting, and the results are
     /// undefined.
     pub fn run(self: *AllReduce, io: std.Io, cmds: [2]*Cmd, ops: usize) !void {
         for (cmds) |c| try c.wait();
@@ -739,24 +714,25 @@ pub const AllReduce = struct {
             if (g.vkResetEvent(g.ctx.device, self.ready[i][k]) != rt.VK_SUCCESS) return error.VulkanFailed;
             if (c.how == .event and g.vkResetEvent(g.ctx.device, self.go[i][k]) != rt.VK_SUCCESS) return error.VulkanFailed;
         };
-        self.base += self.ops;
         self.ops = ops;
         self.seen = .{ 0, 0 };
         errdefer {
-            for (0..2) |i| for (self.seen[1 - i]..ops) |k| self.pass(cmds[i], i, k) catch {};
+            for (cmds, 0..) |c, i| if (c.how == .event) for (self.seen[1 - i]..ops) |k| self.pass(c, i, k) catch {};
+            for (cmds) |c| c.abandon() catch {};
             for (cmds) |c| c.wait() catch {};
         }
-        for (cmds, self.gate) |c, gate| try c.submitGated(gate, self.base);
+        for (cmds) |c| c.sent = 0; // in case the first submission fails
+        for (cmds) |c| try c.submit();
         try self.relay(io, cmds);
     }
 
     /// Lets GPU `to` read what its peer has published in exchange `idx`.
-    fn pass(self: *AllReduce, cmd: *const Cmd, to: usize, idx: usize) !void {
+    fn pass(self: *AllReduce, cmd: *Cmd, to: usize, idx: usize) !void {
         const g = &self.gpus[to];
-        if (switch (cmd.how) {
-            .semaphore => g.vkSignalSemaphore(g.ctx.device, &.{ .semaphore = self.gate[to], .value = self.base + idx + 1 }),
-            .event => g.vkSetEvent(g.ctx.device, self.go[to][idx]),
-        } != rt.VK_SUCCESS) return error.VulkanFailed;
+        switch (cmd.how) {
+            .submit => try cmd.submitNext(),
+            .event => if (g.vkSetEvent(g.ctx.device, self.go[to][idx]) != rt.VK_SUCCESS) return error.VulkanFailed,
+        }
     }
 
     /// Forwards the reductions between the GPUs. Blocks (spinning) until both have published all of them.
@@ -810,15 +786,6 @@ test "a fence timeout keeps the command buffer in use" {
     mock.result = rt.VK_SUCCESS;
     try c.wait();
     try std.testing.expect(!c.pending);
-}
-
-test "timeline semaphore structures match the ABI" {
-    if (@sizeOf(usize) != 8) return error.SkipZigTest;
-    const abi = @import("abi.zig").expect;
-    try abi(SemaphoreTypeInfo, 32, 8, 1000207002, .{ .sType = 0, .pNext = 8, .semaphoreType = 16, .initialValue = 24 });
-    try abi(SemaphoreInfo, 24, 8, 9, .{ .sType = 0, .pNext = 8, .flags = 16 });
-    try abi(SemaphoreSignalInfo, 32, 8, 1000207005, .{ .sType = 0, .pNext = 8, .semaphore = 16, .value = 24 });
-    try abi(TimelineSubmitInfo, 48, 8, 1000207003, .{ .sType = 0, .pNext = 8, .waitSemaphoreValueCount = 16, .pWaitSemaphoreValues = 24, .signalSemaphoreValueCount = 32, .pSignalSemaphoreValues = 40 });
 }
 
 /// Checks that neither GPU is left waiting when the other one's submission fails or never publishes, and that both can
