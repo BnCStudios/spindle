@@ -48,6 +48,7 @@ pub const models = struct {
     pub const encdec_asr = @import("models/encdec_asr.zig");
     pub const deltanet_gqa = @import("models/deltanet_gqa.zig");
     pub const deltanet_moe = @import("models/deltanet_moe.zig");
+    pub const guess_policy = @import("models/guess_policy.zig");
     pub const prefix_cache = @import("models/prefix_cache.zig");
 };
 
@@ -88,5 +89,6 @@ test {
     _ = models.encdec_asr;
     _ = models.deltanet_gqa;
     _ = models.deltanet_moe;
+    _ = models.guess_policy;
     _ = models.prefix_cache;
 }

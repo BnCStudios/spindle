@@ -24,6 +24,7 @@ const quant = @import("../format/quant.zig");
 const shards = @import("../format/shards.zig");
 const bpe = @import("../text/bpe.zig");
 const spec = @import("spec.zig");
+const guess_policy = @import("guess_policy.zig");
 const prefix_cache = @import("prefix_cache.zig");
 const tp = @import("../vk/tp.zig");
 const mm = @import("../kernels/packed_matmul.zig");
@@ -73,8 +74,6 @@ pub const Options = struct {
     /// Most tokens guessed at once by the draft block and from repeated text (0 disables either).
     draft: u32 = MAX_TRACK - 1,
     lookup: u32 = MAX_TRACK - 1,
-    /// The draft block goes on guessing while its guesses are at least this likely to be right.
-    draft_confidence: f32 = 0.45,
     /// Evaluate prompts with cooperative matrices, which round inputs and weights to FP16.
     matrices: bool = true,
     /// How the GPUs wait for each other. Events are much faster where the driver supports setting them late, but Vulkan does
@@ -262,6 +261,9 @@ pub const Model = struct {
     host_picks: tp.HostMem,
     /// Tokens of the last tracked batch and the row of the last one that belongs to the sequence.
     ahead: struct { toks: [MAX_TRACK]u32 = undefined, n: usize = 0, row: usize = 0 } = .{},
+    policy: guess_policy.Policy(MAX_TRACK) = .init(@splat(1), 1),
+    /// Where the guesses of the last batch came from: the draft block's stated probabilities, and its steps.
+    guesses: struct { from: enum { none, draft, lookup } = .none, stated: [MAX_TRACK - 1]f32 = undefined, steps: usize = 0 } = .{},
     /// Bytes of one version of the recurrent state.
     version_bytes: u64 = 0,
     stats: Stats = .{},
@@ -276,7 +278,7 @@ pub const Model = struct {
     trace_ops: ?u32 = null,
 
     pub const Source = struct { guessed: u64 = 0, right: u64 = 0 };
-    pub const Stats = struct { batches: u64 = 0, draft: Source = .{}, lookup: Source = .{}, last: enum { none, draft, lookup } = .none };
+    pub const Stats = struct { batches: u64 = 0, draft: Source = .{}, lookup: Source = .{} };
 
     pub fn load(gpa: Allocator, io: Io, path: []const u8, opts: Options, log: ?*Io.Writer) !*Model {
         const t0 = Io.Timestamp.now(io, .awake);
@@ -1202,7 +1204,7 @@ pub const Model = struct {
         if (a.row + 1 < a.n and a.toks[a.row + 1] == id) {
             try self.cache.tokens().append(self.gpa, id);
             a.row += 1;
-            switch (self.stats.last) {
+            switch (self.guesses.from) {
                 .draft => self.stats.draft.right += 1,
                 .lookup => self.stats.lookup.right += 1,
                 .none => {},
@@ -1212,12 +1214,18 @@ pub const Model = struct {
         if (self.position() + 1 > self.opts.context) return error.ContextFull;
         if (self.dirty) return error.StateLost;
         if (id >= self.n_vocab) return error.InvalidToken;
+        if (a.n > 0) switch (self.guesses.from) {
+            .draft => self.policy.learnDraft(self.guesses.stated[0 .. a.n - 1], a.row, self.guesses.steps),
+            .lookup => self.policy.learnRepeat(a.n - 1, a.row),
+            .none => {},
+        };
         var batch: [MAX_TRACK]u32 = undefined;
         batch[0] = id;
         const n = 1 + try self.guess(id, batch[1..]);
         self.stats.batches += 1;
-        if (n == 1) return self.step(batch[0..1], .last);
-        try self.step(batch[0..n], .each);
+        if (n == 1) {
+            try self.step(batch[0..1], .last);
+        } else try self.step(batch[0..n], .each);
         self.cache.tokens().shrinkRetainingCapacity(self.position() + 1 - n);
         self.ahead = .{ .toks = batch, .n = n };
     }
@@ -1225,28 +1233,26 @@ pub const Model = struct {
     /// Likely successors of the sequence followed by `id`.
     fn guess(self: *Model, id: u32, out: []u32) !usize {
         const room = @min(out.len, self.opts.context - self.position() - 1);
-        self.stats.last = .none;
-        const found = lookup(self.cache.tokens().items, id, out[0..@min(room, self.opts.lookup)]);
+        const g = &self.guesses;
+        g.* = .{};
+        const found = self.policy.repeat(lookup(self.cache.tokens().items, id, out[0..@min(room, self.opts.lookup)]));
         if (found > 0) {
-            self.stats.last = .lookup;
+            g.from = .lookup;
             self.stats.lookup.guessed += found;
             return found;
         }
-        // An unlikely guess is still worth its place in the batch if it is already there, but not another draft step.
-        // Batches of more than `BATCH_K` tokens need a second set of workgroups, which has to pay off too.
-        const KEEP = 0.2;
-        const WIDE = 0.8;
-        const WIDE_KEEP = 0.5;
         var n: usize = 0;
         var sure: f32 = 1;
         const most = @min(room, self.opts.draft);
-        while (n < most and sure >= if (n + 1 < BATCH_K) self.opts.draft_confidence else @max(WIDE, self.opts.draft_confidence)) : (n += 1) {
+        if (most > 0) g.from = .draft;
+        while (n < most and self.policy.goOn(n, sure)) : (n += 1) {
             const pick = try self.draftStep(if (n == 0) id else out[n - 1], self.position() + n, if (n == 0) self.ahead.row else DRAFT_ROW);
-            sure *= pick.p;
-            if (sure < if (n + 1 == BATCH_K) @as(f32, WIDE_KEEP) else KEEP) break;
+            g.steps += 1;
+            sure *= self.policy.chance(pick.p);
+            if (!self.policy.keep(n + 1, sure)) break;
+            g.stated[n] = pick.p;
             out[n] = pick.id;
         }
-        if (n > 0) self.stats.last = .draft;
         self.stats.draft.guessed += n;
         return n;
     }
@@ -1405,7 +1411,8 @@ pub const Model = struct {
         }
     }
 
-    /// The first use of each buffer and command recording is slow. This takes that time in advance.
+    /// The first use of each buffer and command recording is slow. This takes that time in advance, then measures how long
+    /// batches take, on which the number of guesses depends.
     pub fn warmUp(self: *Model) !void {
         var toks: [MAX_BATCH]u32 = undefined;
         for (&toks, 0..) |*t, i| t.* = @intCast(i * 97 % self.n_vocab);
@@ -1414,10 +1421,22 @@ pub const Model = struct {
         try self.warmStep(toks[0..HALF_BATCH], .none);
         // One batch for each choice of kernels.
         for ([_]usize{ TILED, MAX_TRACK + 1 }) |n| try self.warmStep(toks[0..n], .last);
-        for (0..4) |_| {
-            if (self.opts.draft > 0) _ = try self.draftStep(toks[0], 0, 0);
-            for (1..@max(self.opts.draft, self.opts.lookup) + 2) |n| try self.warmStep(toks[0..n], .each);
+        try self.reset(); // batches take a little longer further on
+        var took: [MAX_TRACK + 1]f32 = undefined; // the draft step first
+        const sizes = @max(self.opts.draft, self.opts.lookup) + 2;
+        for (took[0..sizes], 0..) |*ms, n| {
+            var runs: [8]f32 = undefined;
+            for (&runs) |*r| {
+                const t0 = Io.Timestamp.now(self.io, .awake);
+                if (n > 0) try self.warmStep(toks[0..n], .each) else if (self.opts.draft > 0) _ = try self.draftStep(toks[0], 0, 0);
+                r.* = @as(f32, @floatFromInt(t0.durationTo(Io.Timestamp.now(self.io, .awake)).toMicroseconds())) / 1000;
+            }
+            const steady = runs[3..]; // the first ones record
+            std.mem.sort(f32, steady, {}, std.sort.asc(f32));
+            ms.* = steady[steady.len / 2];
         }
+        for (took[sizes..], sizes..) |*ms, n| ms.* = took[n - 1];
+        self.policy = .init(took, took[0]);
         try self.reset();
     }
 
@@ -1429,6 +1448,7 @@ pub const Model = struct {
 
     /// Prints how long a draft step and batches of each tracked size take.
     pub fn timeBatches(self: *Model, w: *Io.Writer) !void {
+        try w.print("measured by warmUp: draft step {d:.2} ms, batches {any:.2}\n", .{ self.policy.draft, self.policy.batch[1..] });
         const reps = 12;
         try self.reset();
         var toks: [MAX_TRACK]u32 = undefined;
@@ -1477,7 +1497,8 @@ pub const Model = struct {
     }
 };
 
-/// Continues `seen ++ id` the way its longest repeated suffix went on before, for at most the length of that suffix.
+/// Continues `seen ++ id` the way its longest repeated suffix went on before, for at most the length of that suffix. If that
+/// reaches the end of the text, the text repeats itself with some period and goes on doing so.
 /// Returns the number of tokens guessed.
 fn lookup(seen: []const u32, id: u32, out: []u32) usize {
     const LEAST = 8; // below, the draft block guesses better
@@ -1498,8 +1519,8 @@ fn lookup(seen: []const u32, id: u32, out: []u32) usize {
         }
     }
     if (from == 0) return 0;
-    const n = @min(out.len, seen.len - from, best);
-    @memcpy(out[0..n], seen[from..][0..n]);
+    const n = @min(out.len, best);
+    for (out[0..n], from..) |*o, at| o.* = if (at < seen.len) seen[at] else if (at == seen.len) id else out[at - seen.len - 1];
     return n;
 }
 
@@ -1509,8 +1530,11 @@ test "repeated text is continued" {
     const run = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
     try t.expectEqual(4, lookup(&(run ++ .{ 9, 10, 11, 12, 13 } ++ run[0..7].*), 8, &out));
     try t.expectEqualSlices(u32, &.{ 9, 10, 11, 12 }, &out);
-    // The match reaches the end of the text.
-    try t.expectEqual(1, lookup(&@as([10]u32, @splat(1)), 1, &out));
+    // The match reaches the end of the text, which has a period of one or three tokens.
+    try t.expectEqual(4, lookup(&@as([10]u32, @splat(1)), 1, &out));
+    try t.expectEqualSlices(u32, &.{ 1, 1, 1, 1 }, &out);
+    try t.expectEqual(4, lookup(&.{ 5, 6, 7, 5, 6, 7, 5, 6, 7, 5 }, 6, &out));
+    try t.expectEqualSlices(u32, &.{ 7, 5, 6, 7 }, &out);
     // Too short a match, and no match.
     try t.expectEqual(0, lookup(&(.{0} ++ run[1..8].* ++ .{9} ++ run[0..7].*), 8, &out));
     try t.expectEqual(0, lookup(&run, 9, &out));

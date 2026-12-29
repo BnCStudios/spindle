@@ -62,8 +62,6 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             opts.sync = std.meta.stringToEnum(@TypeOf(opts.sync), v) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, a, "--matrices")) {
             opts.matrices = try std.fmt.parseInt(u1, v, 10) != 0;
-        } else if (std.mem.eql(u8, a, "--draft-confidence")) {
-            opts.draft_confidence = try std.fmt.parseFloat(f32, v);
         } else if (std.mem.eql(u8, a, "--pp")) {
             var it = std.mem.splitScalar(u8, v, ',');
             while (it.next()) |x| try sizes.append(gpa, try std.fmt.parseInt(usize, x, 10));
@@ -103,7 +101,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     defer gpa.free(toks);
     for (toks) |*t| t.* = prng.random().uintLessThan(u32, 200_000);
     if (verify) return m.verify(toks[0..7], out);
-    try m.eval(toks[0..8], true); // records and warms up
+    try m.warmUp();
     for (sizes.items) |n| {
         if (n > opts.context) return error.InvalidArguments;
         for (0..reps) |r| {
