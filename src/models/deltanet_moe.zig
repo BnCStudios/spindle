@@ -128,6 +128,7 @@ const Fixed = struct {
     ngram_gate: tp.Pipeline,
     ngram_conv: tp.Pipeline,
     low: tp.Pipeline,
+    plan_tiled: tp.Pipeline,
 };
 
 /// Per-batch scratch, sized for `MAX_BATCH` tokens.
@@ -506,6 +507,8 @@ pub const Model = struct {
         }.f;
         var grouped = s;
         grouped.k = BATCH_K_EXPERT;
+        var tiled = s;
+        tiled.k = tm.TOKENS;
         r.pipes = .{
             .draft_input = try one(gpu, "draft_input", dh.input, s, &.{}),
             .draft_join = try one(gpu, "draft_join", hyper.source, s, &.{ "JOIN", "NORM" }),
@@ -536,6 +539,7 @@ pub const Model = struct {
             .ngram_gate = try one(gpu, "ngram_gate", ng.gate, s, &.{}),
             .ngram_conv = try one(gpu, "ngram_conv", ng.conv, s, &.{}),
             .low = try one(gpu, "low", tm.low, s, &.{}),
+            .plan_tiled = try one(gpu, "plan_tiled", moe.plan, tiled, &.{}),
         };
     }
 
@@ -713,10 +717,10 @@ pub const Model = struct {
             try s.sync("topk");
             const oi = mm.Options{ .ty = b.experts_in.ty, .mode = .expert_in, .k = kx, .group = if (single) .single else .lists };
             const oo = mm.Options{ .ty = b.experts_out.ty, .mode = .expert_out, .cols = 256, .k = kx, .rows_per_wg = 64, .group = oi.group };
-            const pin = try s.pipeline(.{ .packed_ = oi });
-            const pout = try s.pipeline(.{ .packed_ = oo });
-            const gi = mm.groups(oi, HID, 1, 1)[0];
-            const go = mm.groups(oo, EMBD, 1, 1)[0];
+            const pin = try s.pipeline(if (s.tiled) .{ .tiled = .{ .ty = oi.ty, .mode = oi.mode, .group = .lists } } else .{ .packed_ = oi });
+            const pout = try s.pipeline(if (s.tiled) .{ .tiled = .{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists } } else .{ .packed_ = oo });
+            const gi = if (s.tiled) tm.groups(.expert_in, HID, 1, 1)[0] else mm.groups(oi, HID, 1, 1)[0];
+            const go = if (s.tiled) tm.groups(.expert_out, EMBD, 1, 1)[0] else mm.groups(oo, EMBD, 1, 1)[0];
             const bi = [_]Span{ b.experts_in.data, b.experts_in.head, w.x, w.expert_hidden, w.groups, w.list };
             const bo = [_]Span{ b.experts_out.data, b.experts_out.head, w.expert_hidden, w.expert, w.groups, w.list };
             const push_in = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID, .aux = s.n };
@@ -726,7 +730,7 @@ pub const Model = struct {
                 try s.sync("experts in");
                 try s.c.dispatch(pout, &bo, bytesOf(&push_out), .{ go, moe.USED * s.n, 1 });
             } else {
-                try s.c.dispatch(&p.plan, &.{ w.count, w.groups }, bytesOf(&moe.PlanPush{ .in_groups = gi, .out_groups = go }), .{ 1, 1, 1 });
+                try s.c.dispatch(if (s.tiled) &p.plan_tiled else &p.plan, &.{ w.count, w.groups }, bytesOf(&moe.PlanPush{ .in_groups = gi, .out_groups = go }), .{ 1, 1, 1 });
                 s.c.barrier();
                 try s.c.mark("topk");
                 try s.c.dispatchIndirect(pin, &bi, bytesOf(&push_in), w.groups);

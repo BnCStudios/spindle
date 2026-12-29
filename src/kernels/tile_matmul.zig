@@ -4,8 +4,7 @@
 //! row and fetches one token, both as 16-bit floats in shared memory. The subgroup then multiplies 16x16 tiles, adding up
 //! in FP32. (Loading tiles directly from a buffer is slower, because it only starts after the previous product.)
 //!
-//! Modes and push constants are those of `packed_matmul`, but the expert mode only handles a single expert, and
-//! `mix_streams` reads its low-rank input from `low` below.
+//! Modes and push constants are those of `packed_matmul`, but there are no `single` groups, and `mix_streams` reads its low-rank input from `low` below.
 const std = @import("std");
 const sl = @import("../vk/sl.zig");
 const mm = @import("packed_matmul.zig");
@@ -17,11 +16,14 @@ pub const Options = struct {
     ty: @FieldType(mm.Options, "ty"),
     mode: mm.Mode = .plain,
     cols: u32 = 2048,
+    group: mm.Group = .dense,
 };
 
 pub fn defs(d: *mm.Defs, o: Options) void {
     d.add("SUBS", o.cols / 32);
     d.add("MODE", @backingInt(o.mode));
+    d.add("LISTS", @intFromBool(o.group == .lists));
+    d.add("DIRECT", @intFromBool(o.mode == .plain or o.mode == .expert_out));
     // Output values per workgroup and token, each made of `ROWS / SPAN` rows.
     d.add("SPAN", span(o.mode));
     d.add("TY", mm.typeCode(o.ty));
@@ -30,13 +32,13 @@ pub fn defs(d: *mm.Defs, o: Options) void {
 
 fn span(mode: mm.Mode) u32 {
     return switch (mode) {
-        .plain => ROWS,
+        .plain, .expert_out => ROWS,
         .expert_in => ROWS / 2,
         .mix_streams => ROWS / 4,
-        .expert_out => unreachable,
     };
 }
 
+/// Workgroups of a product without lists.
 pub fn groups(mode: mm.Mode, rows: u32, n_tok: u32, z: u32) [3]u32 {
     return .{ std.math.divCeil(u32, rows, span(mode)) catch unreachable, std.math.divCeil(u32, n_tok, TOKENS) catch unreachable, z };
 }
@@ -64,6 +66,10 @@ pub const source =
     \\#if MODE == 3
     \\buffer(4) readonly float xn[];
     \\#endif
+    \\#if LISTS
+    \\buffer(4) readonly uint grp[];
+    \\buffer(5) readonly uint list[];
+    \\#endif
     // 32 columns of the rows and of the tokens.
     \\shared hvec4 w[512];
     \\shared hvec4 xs[512];
@@ -81,10 +87,25 @@ pub const source =
     \\  barrier();
     \\#endif
     \\  const uint r = sg_lid;
-    \\  const uint row = row0 + wid.z * z_rows + (r / SPAN) * rows + min(wid.x * SPAN + r % SPAN, rows - 1);
+    \\#if LISTS
+    \\  const uint g = grp[8 + wid.y];
+    \\  const uint count = g >> 24;
+    \\  const uint t0 = (g & 255) * aux + ((g >> 8) & 0xffff) * 64;
+    \\  const uint first = (g & 255) * (rows * (64 / SPAN));
+    \\#if MODE == 1
+    \\  const uint from = list[t0 + min(r, count - 1)] >> 3;
+    \\#else
+    \\  const uint from = list[t0 + min(r, count - 1)];
+    \\#endif
+    \\#else
     \\  const uint t0 = wid.y * 64;
-    \\  const uint xb = min(r, n_tok - t0 - 1) * x_stride + t0 * x_stride + x_off + wid.z * z_x;
-    \\  const uint tiles = min(4, (n_tok - t0 + 15) / 16);
+    \\  const uint count = min(64, n_tok - t0);
+    \\  const uint first = row0 + wid.z * z_rows;
+    \\  const uint from = t0 + min(r, count - 1);
+    \\#endif
+    \\  const uint row = first + (r / SPAN) * rows + min(wid.x * SPAN + r % SPAN, rows - 1);
+    \\  const uint xb = from * x_stride + x_off + wid.z * z_x;
+    \\  const uint tiles = (count + 15) / 16;
     \\#rep i 4
     \\#rep j 4
     \\  mat_c c$i_$j = matZero();
@@ -224,10 +245,14 @@ pub const source =
     \\#end
     \\    barrier();
     \\    if (d < rows) {
-    \\      const uint t$j = t0 + $j * 16;
-    \\      for (uint t = r / SPAN; t < min(16, n_tok - t$j); t += 64 / SPAN) {
-    \\        const uint to = (t$j + t) * y_stride + y_off + wid.z * z_y + d;
-    \\#if MODE == 0
+    \\      for (uint t = r / SPAN; t < min(16, count - $j * 16); t += 64 / SPAN) {
+    \\#if LISTS
+    \\        const uint o = list[t0 + $j * 16 + t];
+    \\#else
+    \\        const uint o = t0 + $j * 16 + t;
+    \\#endif
+    \\        const uint to = o * y_stride + y_off + wid.z * z_y + d;
+    \\#if DIRECT
     \\        y[to] = c[t * 64 + r];
     \\#endif
     \\#if MODE == 1
@@ -237,7 +262,7 @@ pub const source =
     \\#if MODE == 3
     \\        float s = 0.0;
     \\#rep m 4
-    \\        s += xn[((t$j + t) * 4 + $m) * rows + d] / (1.0 + exp(-c[t * 64 + $m * 16 + i]));
+    \\        s += xn[(o * 4 + $m) * rows + d] / (1.0 + exp(-c[t * 64 + $m * 16 + i]));
     \\#end
     \\        y[to] = 0.25 * s;
     \\#endif
@@ -250,12 +275,12 @@ pub const source =
 
 test "every tiled product compiles" {
     const gpa = std.testing.allocator;
-    for (@import("../format/quant_pack.zig").all_types) |ty| for ([_]Options{ .{ .ty = ty }, .{ .ty = ty, .cols = 256 }, .{ .ty = ty, .mode = .expert_in }, .{ .ty = ty, .mode = .mix_streams, .cols = 256 } }) |o| {
+    for (@import("../format/quant_pack.zig").all_types) |ty| for ([_]Options{ .{ .ty = ty }, .{ .ty = ty, .cols = 256 }, .{ .ty = ty, .mode = .expert_in }, .{ .ty = ty, .mode = .expert_in, .group = .lists }, .{ .ty = ty, .mode = .expert_out, .cols = 256, .group = .lists }, .{ .ty = ty, .mode = .mix_streams, .cols = 256 } }) |o| {
         var d = mm.Defs{};
         defs(&d, o);
         var s = try sl.compile(gpa, "tile_matmul", source, d.items());
         defer s.deinit(gpa);
-        try std.testing.expectEqual(@as(u32, if (o.mode == .mix_streams) 5 else 4), s.bindings);
+        try std.testing.expectEqual(@as(u32, if (o.group == .lists) 6 else if (o.mode == .mix_streams) 5 else 4), s.bindings);
         try std.testing.expectEqual(@sizeOf(mm.Push), s.push_bytes);
     };
 }

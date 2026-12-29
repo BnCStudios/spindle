@@ -209,8 +209,9 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     try streams(&t, .full);
     try streams(&t, .half);
     if (t.gpu.ctx.matrices) try streams(&t, .tiled);
-    try routing(&t, .iq3_s);
-    try routing(&t, .iq4_xs);
+    try routing(&t, .iq3_s, false);
+    try routing(&t, .iq4_xs, false);
+    if (t.gpu.ctx.matrices) try routing(&t, .iq3_s, true);
     try mixing(&t);
     try recurrence(&t);
     try ngram(&t);
@@ -377,20 +378,21 @@ fn pick(logits: []const f32) Pick {
     return p;
 }
 
-fn routing(t: *T, ty: Type) !void {
+fn routing(t: *T, ty: Type, tiled: bool) !void {
     const hid = 16;
     const rows = 24;
-    const cap = 16;
-    const k = 4;
+    const cap = 80;
+    const k: u32 = if (tiled) tm.TOKENS else 4;
     const sg = t.gpu.ctx.subgroup_size;
     const in = try t.matrix(ty, 256 * hid * 2, 2048);
     const down = try t.matrix(.q4_k, 256 * rows, 256);
     const count = try t.zeros(256);
-    for ([_]u32{ 11, 1 }) |n| {
+    for ([_]u32{ if (tiled) 70 else 11, 1 }) |n| {
         const single = n == 1;
+        if (single and tiled) continue;
         const logits = try t.randn(n * 260);
         // Skew the router so that some lists span several groups.
-        for (0..n) |i| logits[i * 260 + 7] += 3;
+        for (0..n) |i| logits[i * 260 + 7] += 3; // in every selection
         const x = try t.randn(n * 2048);
         const list = try t.zeros(256 * cap);
         const wt = try t.zeros(n * 8);
@@ -401,13 +403,13 @@ fn routing(t: *T, ty: Type) !void {
         const pplan = try t.pipe("plan", moe.plan, .{ .subgroup = sg, .k = k }, &.{});
         const oi = mm.Options{ .ty = ty, .mode = .expert_in, .k = if (single) 1 else k, .rows_per_wg = 8, .group = if (single) .single else .lists };
         const oo = mm.Options{ .ty = .q4_k, .mode = .expert_out, .cols = 256, .k = if (single) 1 else k, .rows_per_wg = 16, .group = if (single) .single else .lists };
-        const pin = try t.matmul(oi);
-        const pout = try t.matmul(oo);
+        const pin = if (tiled) try t.tileProduct(.{ .ty = oi.ty, .mode = oi.mode, .group = .lists }) else try t.matmul(oi);
+        const pout = if (tiled) try t.tileProduct(.{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists }) else try t.matmul(oo);
         try t.cmd.begin();
         try t.cmd.dispatch(&ptop, &.{ try t.put(f32, logits), list, wt, count }, bytesOf(&moe.TopKPush{ .cap = cap }), .{ n, 1, 1 });
         t.cmd.sync();
         if (!single) {
-            try t.cmd.dispatch(&pplan, &.{ count, grp }, bytesOf(&moe.PlanPush{ .in_groups = 2, .out_groups = 2 }), .{ 1, 1, 1 });
+            try t.cmd.dispatch(&pplan, &.{ count, grp }, bytesOf(&moe.PlanPush{ .in_groups = if (tiled) 1 else 2, .out_groups = if (tiled) 1 else 2 }), .{ 1, 1, 1 });
             t.cmd.barrier();
         }
         const b_in = [_]tp.Span{ in.data, in.head, try t.put(f32, x), h, grp, list };
@@ -446,9 +448,9 @@ fn routing(t: *T, ty: Type) !void {
             }
         }
         try t.check(wt, ww, 1e-5, 1e-5);
-        try t.checkScaled(o, wo, so, 5e-7);
+        if (tiled) try t.checkHalf(o, wo, so) else try t.checkScaled(o, wo, so, 5e-7);
     }
-    try t.done(if (ty == .iq3_s) "expert_routing_iq3_s" else "expert_routing_iq4_xs");
+    try t.done(if (tiled) "expert_routing_tiled" else if (ty == .iq3_s) "expert_routing_iq3_s" else "expert_routing_iq4_xs");
 }
 
 fn mixing(t: *T) !void {
