@@ -91,6 +91,8 @@ pub fn shapeDefs(d: *Defs, s: Shape) void {
     d.add("NPOS", s.topk * 4 + 3);
     d.add("K", s.k);
     d.add("NVP", 512 / s.subgroup / s.parts);
+    d.add("PARTS", s.parts);
+    d.add("PPOS", (s.topk * 4 + 3 + 8 * s.parts - 1) / (8 * s.parts) * 8);
 }
 
 /// Switches of the fixed-shape kernels: each is defined as 1 if listed in `on`, else 0.

@@ -129,6 +129,8 @@ const Fixed = struct {
     score: tp.Pipeline,
     select: tp.Pipeline,
     attend: tp.Pipeline,
+    attend_parts: tp.Pipeline,
+    attend_join: tp.Pipeline,
     attend_batch: tp.Pipeline,
     ngram_gate: tp.Pipeline,
     ngram_conv: tp.Pipeline,
@@ -522,6 +524,8 @@ pub const Model = struct {
         grouped.k = BATCH_K_EXPERT;
         var parts = s;
         parts.parts = MIX_PARTS;
+        var spread = s;
+        spread.parts = ATTEND_PARTS;
         var tiled = s;
         tiled.k = tm.TOKENS;
         r.pipes = .{
@@ -553,6 +557,8 @@ pub const Model = struct {
             .score = try one(gpu, "score", sa.score, s, &.{}),
             .select = try one(gpu, "select", sa.select, s, &.{}),
             .attend = try one(gpu, "attend", sa.attend, s, &.{}),
+            .attend_parts = try one(gpu, "attend_parts", sa.attend, spread, &.{}),
+            .attend_join = try one(gpu, "attend_join", sa.attend_join, spread, &.{}),
             .attend_batch = try one(gpu, "attend_batch", sa.attend_batch, s, &.{}),
             .ngram_gate = try one(gpu, "ngram_gate", ng.gate, s, &.{}),
             .ngram_conv = try one(gpu, "ngram_conv", ng.conv, s, &.{}),
@@ -862,7 +868,11 @@ pub const Model = struct {
             try s.c.dispatch(&p.index_tail, &.{ w.index, w.prm, a.tail }, bytesOf(&sa.TokPush{ .n_tok = s.n }), .{ 1, 1, 1 });
             try s.sync("attn select");
             const many = s.n >= ATTEND_BATCH;
-            try s.c.dispatch(if (many) &p.attend_batch else &p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, if (many) .{ s.n, 1, 1 } else .{ HK, s.n, 1 });
+            if (s.n <= MAX_TRACK) {
+                try s.c.dispatch(&p.attend_parts, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.part }, &.{}, .{ HK * ATTEND_PARTS, s.n, 1 });
+                s.c.barrier();
+                try s.c.dispatch(&p.attend_join, &.{ w.part, w.proj, w.heads }, &.{}, .{ HK, s.n, 1 });
+            } else try s.c.dispatch(if (many) &p.attend_batch else &p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, if (many) .{ s.n, 1, 1 } else .{ HK, s.n, 1 });
             try s.sync("attn");
             try s.finish(.{ .product = .{ .w = a.out, .x = w.heads } }, "project");
         }
@@ -957,6 +967,7 @@ pub const Model = struct {
     /// Few rows per workgroup (`rows_per_wg`, here and below) keep the whole GPU busy even with one token.
     const BATCH_K = 4;
     const MIX_PARTS = 4;
+    const ATTEND_PARTS = 8;
     /// Smallest batches for which decoding whole weight tiles pays off, in general and for the experts, each of which
     /// sees only a few of the tokens.
     const TILED = 96;

@@ -134,7 +134,7 @@ pub const index_tail =
 ;
 
 /// Blocks scored by one workgroup.
-pub const PART = 512;
+pub const PART = 128;
 
 /// Workgroups (part, token): scores `PART` blocks each, those that are visible. Does nothing while all of them fit.
 pub const score =
@@ -148,12 +148,12 @@ pub const score =
     \\void main() {
     \\  const uint t = wid.y;
     \\  const uint nb = (prm[0] + t + 1) / 4;
-    \\  const uint b0 = wid.x * 512;
+    \\  const uint b0 = wid.x * 128;
     \\  if (nb <= TOPK || b0 >= nb) { return; }
     \\  const uint first = prm[2] / 4;
     \\  for (uint i = sg_lid; i < 128; i += SG) { qs[i] = q[t * 128 + i]; }
     \\  barrier();
-    \\  for (uint b = b0 + sg_lid; b < min(nb, b0 + 512); b += SG) {
+    \\  for (uint b = b0 + sg_lid; b < min(nb, b0 + 128); b += SG) {
     \\    float h0 = 0.0;
     \\    float h1 = 0.0;
     \\    float h2 = 0.0;
@@ -171,46 +171,88 @@ pub const score =
 ;
 
 /// One workgroup per token: lists the `TOPK` blocks with the highest scores. Does nothing while all of them fit.
-/// The threshold is found by bisection on the float bits (scores are sums of rectified products, so never negative).
+/// The threshold is found digit by digit on the float bits (scores are sums of rectified products, so never negative):
+/// each pass counts the scores per value of the next digit in base `SG`.
 pub const select =
     \\local SG;
     \\push { uint cap; };
     \\buffer(0) readonly uint prm[];
     \\buffer(1) readonly uint sc[];
     \\buffer(2) uint sel[];
+    \\shared uint bins[SG];
     \\void main() {
     \\  const uint t = wid.x;
     \\  const uint nb = (prm[0] + t + 1) / 4;
     \\  if (nb <= TOPK) { return; }
-    \\  uint hi = 0;
-    \\  for (uint b = sg_lid; b < nb; b += SG) { hi = max(hi, sc[t * cap + b]); }
-    // Largest `lo` with at least TOPK scores >= lo.
-    \\  uint lo = 0;
-    \\  hi = subgroupMax(hi) + 1;
-    \\  while (hi - lo > 1) {
-    \\    const uint mid = lo + (hi - lo) / 2;
-    \\    uint n = 0;
-    \\    for (uint b = sg_lid; b < nb; b += SG) { n += uint(sc[t * cap + b] >= mid); }
-    \\    if (subgroupAdd(n) >= TOPK) { lo = mid; } else { hi = mid; }
+    \\  const uint row = t * cap;
+    \\  uint least = 0xffffffff;
+    \\  uint most = 0;
+    // Eight blocks per iteration, here and below: their loads overlap instead of each one waiting for the last.
+    \\  for (uint b = sg_lid; b < nb; b += 8 * SG) {
+    \\#rep u 8
+    \\    const uint s$u = sc[row + min(b + $u * SG, nb - 1)];
+    \\#end
+    \\#rep u 8
+    \\    least = min(least, s$u);
+    \\    most = max(most, s$u);
+    \\#end
+    \\  }
+    // At least TOPK scores are >= lo, and `over` < TOPK are >= lo + (SG << shift).
+    \\  uint lo = subgroupMin(least);
+    \\  uint over = 0;
+    \\  const uint digit = findMSB(SG);
+    \\  uint shift = findMSB(max(subgroupMax(most) - lo, 1)) / digit * digit;
+    \\  for (uint pass = 0; pass < 32; pass++) {
+    \\    barrier();
+    \\    bins[sg_lid] = 0;
+    \\    barrier();
+    \\    for (uint b = sg_lid; b < nb; b += 8 * SG) {
+    \\#rep u 8
+    \\      const uint s$u = sc[row + min(b + $u * SG, nb - 1)];
+    \\#end
+    \\#rep u 8
+    \\      const uint k$u = (s$u - lo) >> shift;
+    \\      if (b + $u * SG < nb && s$u >= lo && k$u < SG) { atomicAdd(bins[k$u], 1); }
+    \\#end
+    \\    }
+    \\    barrier();
+    \\    const uint c = bins[SG - 1 - sg_lid];
+    \\    const uint before = over + subgroupExclusiveAdd(c);
+    \\    const bool here = before < TOPK && before + c >= TOPK;
+    \\    lo += subgroupMin(here ? SG - 1 - sg_lid : 0xffffffff) << shift;
+    \\    over = subgroupMin(here ? before : 0xffffffff);
+    \\    if (shift == 0) { break; }
+    \\    shift -= digit;
     \\  }
     \\  uint above = 0;
-    \\  for (uint b = sg_lid; b < nb; b += SG) { above += uint(sc[t * cap + b] > lo); }
-    \\  uint at = subgroupExclusiveAdd(above);
-    \\  const uint total = subgroupAdd(above);
     \\  uint ties = 0;
-    \\  for (uint b = sg_lid; b < nb; b += SG) {
-    \\    const uint s = sc[t * cap + b];
-    \\    if (s > lo) { sel[t * TOPK + at] = b; at += 1; }
-    \\    ties += uint(s == lo);
+    \\  for (uint b = sg_lid; b < nb; b += 8 * SG) {
+    \\#rep u 8
+    \\    const uint s$u = sc[row + min(b + $u * SG, nb - 1)];
+    \\#end
+    \\#rep u 8
+    \\    if (b + $u * SG < nb) { above += uint(s$u > lo); ties += uint(s$u == lo); }
+    \\#end
     \\  }
-    \\  at = total + subgroupExclusiveAdd(ties);
-    \\  for (uint b = sg_lid; b < nb; b += SG) {
-    \\    if (sc[t * cap + b] == lo) { if (at < TOPK) { sel[t * TOPK + at] = b; } at += 1; }
+    \\  uint at = subgroupExclusiveAdd(above);
+    \\  uint tie = over + subgroupExclusiveAdd(ties);
+    \\  for (uint b = sg_lid; b < nb; b += 8 * SG) {
+    \\#rep u 8
+    \\    const uint s$u = sc[row + min(b + $u * SG, nb - 1)];
+    \\#end
+    \\#rep u 8
+    \\    if (b + $u * SG < nb) {
+    \\      if (s$u > lo) { sel[t * TOPK + at] = b + $u * SG; at += 1; }
+    \\      if (s$u == lo) { if (tie < TOPK) { sel[t * TOPK + tie] = b + $u * SG; } tie += 1; }
+    \\    }
+    \\#end
     \\  }
     \\}
 ;
 
 /// Workgroups (head, token): attention over the selected positions, gated per value by `sigmoid(gate)`.
+/// With `PARTS` > 1 there are that many workgroups per head. Each writes a partial sum for `attend_join`: 64 vectors, then
+/// the highest score, which its weights are relative to, and the sum of the weights.
 pub const attend =
     \\local SG;
     \\buffer(0) readonly vec4 q[];
@@ -218,22 +260,31 @@ pub const attend =
     \\buffer(2) readonly uvec2 vc[];
     \\buffer(3) readonly uint sel[];
     \\buffer(4) readonly uint prm[];
+    \\#if PARTS > 1
+    \\buffer(5) vec4 o[];
+    \\#else
     \\buffer(5) readonly vec4 a[];
     \\buffer(6) vec4 o[];
+    \\#endif
     \\shared vec4 qs[64];
-    \\shared float p[NPOS + 8];
-    \\shared uint ps[NPOS + 8];
+    \\shared float p[PPOS + 8];
+    \\shared uint ps[PPOS + 8];
     \\vec4 half4(uvec2 w) { return vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y); }
     \\void main() {
     \\  const uint t = wid.y;
     \\  const uint seen = prm[0] + t + 1;
     \\  const uint nb = seen / 4;
     \\  const uint used = min(nb, TOPK);
-    \\  const uint n = used * 4 + (seen & 3);
-    \\  for (uint i = sg_lid; i < 64; i += SG) { qs[i] = q[(t * 8 + wid.x) * 64 + i]; }
+    \\  const uint all = used * 4 + (seen & 3);
+    \\  const uint head = wid.x / PARTS;
+    \\  const uint size = (all + 8 * PARTS - 1) / (8 * PARTS) * 8;
+    \\  const uint i0 = min(wid.x % PARTS * size, all);
+    \\  const uint n = min(size, all - i0);
+    \\  for (uint i = sg_lid; i < 64; i += SG) { qs[i] = q[(t * 8 + head) * 64 + i]; }
     \\  barrier();
     \\  float top = -1e30;
-    \\  for (uint i = sg_lid; i < n; i += SG) {
+    \\  for (uint c = sg_lid; c < n; c += SG) {
+    \\    const uint i = i0 + c;
     \\    uint pos = i;
     \\    if (nb > TOPK) { if (i < used * 4) { pos = sel[t * TOPK + i / 4] * 4 + (i & 3); } else { pos = nb * 4 + i - used * 4; } }
     \\    pos += prm[2];
@@ -243,8 +294,8 @@ pub const attend =
     \\    s += dot(half4(k$j.xy), qs[2 * $j]) + dot(half4(k$j.zw), qs[2 * $j + 1]);
     \\#end
     \\    s = s * 0.0625;
-    \\    p[i] = s;
-    \\    ps[i] = pos;
+    \\    p[c] = s;
+    \\    ps[c] = pos;
     \\    top = max(top, s);
     \\  }
     \\  top = subgroupMax(top);
@@ -252,7 +303,7 @@ pub const attend =
     \\  for (uint i = sg_lid; i < n; i += SG) { const float w = exp(p[i] - top); p[i] = w; sum += w; }
     // Padding for the unrolled loop below.
     \\  if (sg_lid < 8) { p[n + sg_lid] = 0.0; ps[n + sg_lid] = 0; }
-    \\  const float inv = 1.0 / subgroupAdd(sum);
+    \\  sum = subgroupAdd(sum);
     \\  barrier();
     \\#rep i NVA
     \\  vec4 r$i = vec4(0.0);
@@ -271,9 +322,55 @@ pub const attend =
     \\#end
     \\#end
     \\  }
+    \\#if PARTS > 1
+    \\  const uint to = ((t * 8 + head) * PARTS + wid.x % PARTS) * 65;
     \\#rep i NVA
-    \\  const vec4 g$i = a[t * 1152 + wid.x * 128 + 64 + d + $i];
-    \\  o[(t * 8 + wid.x) * 64 + d + $i] = r$i * inv / (vec4(1.0) + exp(-g$i));
+    \\  o[to + d + $i] = r$i;
+    \\#end
+    \\  if (sg_lid == 0) { o[to + 64] = vec4(top, sum, 0.0, 0.0); }
+    \\#else
+    \\  const float inv = 1.0 / sum;
+    \\#rep i NVA
+    \\  const vec4 g$i = a[t * 1152 + head * 128 + 64 + d + $i];
+    \\  o[(t * 8 + head) * 64 + d + $i] = r$i * inv / (vec4(1.0) + exp(-g$i));
+    \\#end
+    \\#endif
+    \\}
+;
+
+/// Workgroups (head, token): completes the partial sums of `attend`, 65 vectors each.
+pub const attend_join =
+    \\local SG;
+    \\buffer(0) readonly vec4 part[];
+    \\buffer(1) readonly vec4 a[];
+    \\buffer(2) vec4 o[];
+    \\void main() {
+    \\  const uint from = (wid.y * 8 + wid.x) * PARTS * 65;
+    \\  const uint d = sg_lid * NVA;
+    \\  float top = -1e30;
+    \\  float sum = 0.0;
+    \\#rep i NVA
+    \\  vec4 r$i = vec4(0.0);
+    \\#end
+    \\#rep p PARTS
+    \\  const vec4 m$p = part[from + $p * 65 + 64];
+    \\#rep i NVA
+    \\  const vec4 v$p_$i = part[from + $p * 65 + d + $i];
+    \\#end
+    \\#end
+    \\#rep p PARTS
+    \\  top = max(top, m$p.x);
+    \\#end
+    \\#rep p PARTS
+    \\  const float f$p = exp(m$p.x - top);
+    \\  sum += f$p * m$p.y;
+    \\#rep i NVA
+    \\  r$i += f$p * v$p_$i;
+    \\#end
+    \\#end
+    \\#rep i NVA
+    \\  const vec4 g$i = a[wid.y * 1152 + wid.x * 128 + 64 + d + $i];
+    \\  o[(wid.y * 8 + wid.x) * 64 + d + $i] = r$i / sum / (vec4(1.0) + exp(-g$i));
     \\#end
     \\}
 ;

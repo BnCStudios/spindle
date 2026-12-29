@@ -217,6 +217,7 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     try recurrence(&t);
     try ngram(&t);
     try attention(&t);
+    try select(&t);
     try longAttention(&t);
     try draftEnds(&t);
 }
@@ -722,6 +723,9 @@ fn attention(t: *T) !void {
     const p_sel = try t.pipe("select", sa.select, shape, &.{});
     const p_att = try t.pipe("attend", sa.attend, shape, &.{});
     const p_batch = try t.pipe("attend_batch", sa.attend_batch, shape, &.{});
+    const spread = mm.Shape{ .subgroup = sg, .topk = topk, .parts = 4 };
+    const p_parts = try t.pipe("attend_parts", sa.attend, spread, &.{});
+    const p_all = try t.pipe("attend_join", sa.attend_join, spread, &.{});
     const a = try t.randn(total * sa.PROJ);
     const r = try t.randn(total * sa.INDEX);
     const wn = try t.randn(512);
@@ -806,6 +810,8 @@ fn attention(t: *T) !void {
         const sc = try t.zeros(n * total);
         const o = try t.zeros(n * 2048);
         const ob = try t.zeros(n * 2048);
+        const oj = try t.zeros(n * 2048);
+        const part = try t.zeros(n * 8 * spread.parts * 260);
         try t.cmd.begin();
         try t.cmd.dispatch(&p_prep, &.{ d_a, d_wn, d_cs, prm, q, kc, vc }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 9, n, 1 });
         try t.cmd.dispatch(&p_iq, &.{ d_r, d_wi, d_cs, prm, iq }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 4, n, 1 });
@@ -818,13 +824,60 @@ fn attention(t: *T) !void {
         t.cmd.sync();
         try t.cmd.dispatch(&p_att, &.{ q, kc, vc, sel, prm, d_a, o }, &.{}, .{ 8, n, 1 });
         try t.cmd.dispatch(&p_batch, &.{ q, kc, vc, sel, prm, d_a, ob }, &.{}, .{ n, 1, 1 });
+        try t.cmd.dispatch(&p_parts, &.{ q, kc, vc, sel, prm, part }, &.{}, .{ 8 * spread.parts, n, 1 });
+        t.cmd.sync();
+        try t.cmd.dispatch(&p_all, &.{ part, d_a, oj }, &.{}, .{ 8, n, 1 });
         try t.cmd.finishAndRun();
         try t.check(o, want[at * 2048 ..][0 .. step.keep * 2048], 1e-3, 1e-3); // FP16 cache
         try t.check(ob, want[at * 2048 ..][0 .. step.keep * 2048], 1e-3, 1e-3);
+        try t.check(oj, want[at * 2048 ..][0 .. step.keep * 2048], 1e-3, 1e-3);
         at += step.keep;
     }
     if (at != total) return error.BadTest;
     try t.done("sparse_attn");
+}
+
+/// The best of many blocks, among scores that are far apart, close together or equal.
+fn select(t: *T) !void {
+    const n = 3;
+    const cap = 4096;
+    for ([_]u32{ 512, 7 }) |topk| {
+        const p = try t.pipe("select", sa.select, .{ .subgroup = t.gpu.ctx.subgroup_size, .topk = topk }, &.{});
+        for ([_]usize{ 4 * 512 + 9, 4 * cap - 5 }) |pos| for (0..4) |kind| {
+            const scores = try t.alloc(f32, n * cap);
+            for (scores) |*x| x.* = switch (kind) {
+                0 => t.r.float(f32) * 100,
+                1 => 1 + t.r.float(f32) * 1e-5,
+                2 => @floatFromInt(t.r.uintLessThan(u32, 5)),
+                else => 0,
+            };
+            const want = try t.alloc(f32, n * topk);
+            for (0..n) |i| {
+                const row = try t.alloc(f32, (pos + i + 1) / 4);
+                @memcpy(row, scores[i * cap ..][0..row.len]);
+                std.mem.sort(f32, row, {}, std.sort.desc(f32));
+                @memcpy(want[i * topk ..][0..topk], row[0..topk]);
+            }
+            const sel = try t.zeros(n * topk);
+            try t.cmd.begin();
+            try t.cmd.dispatch(&p, &.{ try t.put(u32, &.{ @intCast(pos), 0, 0, 0 }), try t.put(f32, scores), sel }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ n, 1, 1 });
+            try t.cmd.finishAndRun();
+            const got = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(try t.get(sel, n * topk)));
+            const best = try t.alloc(f32, n * topk);
+            for (0..n) |i| {
+                const mine = got[i * topk ..][0..topk];
+                std.mem.sort(u32, mine, {}, std.sort.asc(u32));
+                for (mine, 0..) |b, j| {
+                    if (b >= (pos + i + 1) / 4 or (j > 0 and mine[j - 1] == b)) return error.BadSelection;
+                    best[i * topk + j] = scores[i * cap + b];
+                }
+                std.mem.sort(f32, best[i * topk ..][0..topk], {}, std.sort.desc(f32));
+            }
+            if (!std.mem.eql(f32, best, want)) return error.BadSelection;
+            t.checks += 1;
+        };
+    }
+    try t.done("select");
 }
 
 /// More positions than `attend_batch` takes at once, with scores that keep growing.
@@ -835,6 +888,9 @@ fn longAttention(t: *T) !void {
         const shape = mm.Shape{ .subgroup = t.gpu.ctx.subgroup_size, .topk = topk };
         const p_att = try t.pipe("attend", sa.attend, shape, &.{});
         const p_batch = try t.pipe("attend_batch", sa.attend_batch, shape, &.{});
+        const spread = mm.Shape{ .subgroup = t.gpu.ctx.subgroup_size, .topk = topk, .parts = 8 };
+        const p_parts = try t.pipe("attend_parts", sa.attend, spread, &.{});
+        const p_all = try t.pipe("attend_join", sa.attend_join, spread, &.{});
         const q = try t.randn(n * 2048);
         const a = try t.randn(n * sa.PROJ);
         const keys = try t.alloc(f16, total * 256);
@@ -868,12 +924,16 @@ fn longAttention(t: *T) !void {
                 for (0..256) |d| want[(i * 8 + h) * 256 + d] = @as(f32, @floatCast(acc[d] / sum)) * sigm(a[i * sa.PROJ + h * 512 + 256 + d]);
             }
         }
-        const o = [2]tp.Span{ try t.zeros(n * 2048), try t.zeros(n * 2048) };
+        const o = [3]tp.Span{ try t.zeros(n * 2048), try t.zeros(n * 2048), try t.zeros(n * 2048) };
+        const part = try t.zeros(n * 8 * spread.parts * 260);
         const prm = try t.put(u32, &.{ total - n, 0, 0, 0 });
         const in = [_]tp.Span{ try t.put(f32, q), try t.put(f16, keys), try t.put(f16, values), try t.put(u32, sel), prm, try t.put(f32, a) };
         try t.cmd.begin();
         try t.cmd.dispatch(&p_att, &(in ++ .{o[0]}), &.{}, .{ 8, n, 1 });
         try t.cmd.dispatch(&p_batch, &(in ++ .{o[1]}), &.{}, .{ n, 1, 1 });
+        try t.cmd.dispatch(&p_parts, &(in[0..5].* ++ .{part}), &.{}, .{ 8 * spread.parts, n, 1 });
+        t.cmd.sync();
+        try t.cmd.dispatch(&p_all, &.{ part, in[5], o[2] }, &.{}, .{ 8, n, 1 });
         try t.cmd.finishAndRun();
         for (o) |x| try t.check(x, want, 2e-5, 1e-4);
     }
