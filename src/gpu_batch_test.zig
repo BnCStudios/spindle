@@ -286,7 +286,7 @@ const HALF_ERROR = 1.5 / 1024.0;
 fn tiles(t: *T, ty: Type) !void {
     for ([_]u32{ 2048, 256 }) |cols| {
         const rows = 84;
-        const n = 70;
+        const n = 134; // two groups of tokens, the second one partly filled
         const p = try t.tileProduct(.{ .ty = ty, .cols = cols });
         const m = try t.matrix(ty, rows, cols);
         const x = try t.randn(n * cols);
@@ -306,7 +306,7 @@ fn tiles(t: *T, ty: Type) !void {
 
 fn tiledExpert(t: *T) !void {
     const rows = 40;
-    const n = 70;
+    const n = 134; // two groups of tokens, the second one partly filled
     const p = try t.tileProduct(.{ .ty = .q4_k, .mode = .expert_in });
     const m = try t.matrix(.q4_k, 2 * rows, 2048);
     const x = try t.randn(n * 2048);

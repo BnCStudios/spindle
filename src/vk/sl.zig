@@ -764,6 +764,11 @@ const Compiler = struct {
             try c.ins(224, &.{ wg, wg, try c.cu(0x108) });
             return .{};
         }
+        if (eq(name, "subgroupBarrier")) { // the same for shared memory within a subgroup
+            const sg = try c.cu(3);
+            try c.ins(224, &.{ sg, sg, try c.cu(0x108) });
+            return .{};
+        }
         if (eq(name, "memoryBarrierBuffer")) {
             try c.ins(225, &.{ try c.cu(1), try c.cu(0x48) });
             return .{};
@@ -1216,6 +1221,7 @@ test "sl compiles halves and cooperative matrices" {
         \\shared half w[256];
         \\void main() {
         \\  w[lidx] = x[lidx] * half(2.0) + half(1);
+        \\  subgroupBarrier();
         \\  barrier();
         \\  mat_c c = matZero();
         \\  c = matMulAdd(loadA(w[0], 16), loadB(x[wid.x * 256], 2048), c);
