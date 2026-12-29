@@ -141,8 +141,13 @@ const Fixed = struct {
     plan_tiled: tp.Pipeline,
 };
 
-/// Per-batch scratch, sized for `MAX_BATCH` tokens. Buffers of different stages overlap: those of a mixer (`proj`, `conv`,
-/// `heads`, `scores`), the normalised streams (`xn`), those of the experts (`expert`), of the n-gram injection (`key`, `npart`) and of the draft input (`draft_*`).
+/// Per-batch scratch, sized for `MAX_BATCH` tokens. Buffers that are never needed at the same time overlap:
+/// - those of a mixer (`proj`, `conv`, `heads`, `scores`), the normalised streams (`xn`), those of the experts (`expert`),
+///   of the n-gram injection (`key`, `npart`) and of the draft input (`draft_*`)
+/// - the input `x` of a stage and its output `out`
+/// - `query` of a mixer, `shared` of the experts and `value` of the n-gram injection
+/// - `expert_hidden` of the experts, `rates` of recurrent mixers and the index buffers (`index`, `index_query`, `selected`)
+///   of attention
 const Work = struct {
     prm: Span,
     emb: Span,
@@ -333,7 +338,8 @@ pub const Model = struct {
         errdefer self.gpus[1].deinit();
         self.tiles = opts.matrices and self.gpus[0].ctx.matrices and self.gpus[1].ctx.matrices;
         const n_blocks = @min(opts.blocks orelse sp.trunkBlocks(), sp.trunkBlocks());
-        self.ar = try tp.AllReduce.init(gpa, &self.gpus, MAX_BATCH * EMBD, 4 * n_blocks + 5);
+        // Large batches are sent as FP16 (see `Recorder.precision`), the streams of one token as FP32.
+        self.ar = try tp.AllReduce.init(gpa, &self.gpus, @max(MAX_BATCH * EMBD * 2, MAX_TRACK * EMBD * 4, STREAMS * 4), 4 * n_blocks + 5);
         errdefer self.ar.deinit();
         self.input = try tp.HostMem.alloc(INPUT_BYTES);
         errdefer self.input.free();
@@ -435,6 +441,10 @@ pub const Model = struct {
         }{ .gpu = gpu };
         const front = HK * (768 + 512);
         const shared = try scratch.per(@max(moe.USED * EMBD, front + EMBD + cap / sa.BLOCK));
+        const stage = try scratch.per(EMBD);
+        const side = try scratch.per(EMBD);
+        const inner = try scratch.per(moe.USED * HID);
+        comptime std.debug.assert(sa.INDEX + 512 + TOPK <= moe.USED * HID);
         const part = struct {
             fn f(s: Span, from: u64, floats: u64) Span {
                 return s.sub(MAX_BATCH * from * 4, MAX_BATCH * floats * 4);
@@ -448,28 +458,28 @@ pub const Model = struct {
             .xn = part(shared, 0, STREAMS),
             .part = try scratch.per(4 * hyper.LOW),
             .low = try scratch.per(hyper.LOW),
-            .x = try scratch.per(EMBD),
-            .out = try scratch.per(EMBD),
+            .x = stage,
+            .out = stage,
             .proj = part(shared, 0, HK * 768),
-            .rates = try scratch.per(HK * 4),
+            .rates = part(inner, 0, HK * 4),
             .conv = part(shared, HK * 768, HK * 512),
             .heads = part(shared, front, EMBD),
-            .query = try scratch.per(EMBD),
-            .index = try scratch.per(sa.INDEX),
-            .index_query = try scratch.per(512),
-            .selected = try scratch.per(TOPK),
+            .query = side,
+            .index = part(inner, 0, sa.INDEX),
+            .index_query = part(inner, sa.INDEX, 512),
+            .selected = part(inner, sa.INDEX + 512, TOPK),
             .scores = part(shared, front + EMBD, cap / sa.BLOCK),
             .logit = try scratch.per(moe.LOGITS),
             .weight = try scratch.per(moe.USED),
             .list = try scratch.per(moe.EXPERTS),
             .count = try gpu.alloc(moe.EXPERTS * 4),
             .groups = try gpu.alloc((moe.PLAN_HEAD + MAX_BATCH * moe.USED + moe.EXPERTS) * 4),
-            .expert_hidden = try scratch.per(moe.USED * HID),
+            .expert_hidden = inner,
             .expert = part(shared, 0, moe.USED * EMBD),
             .shared_hidden = try scratch.per(HID),
-            .shared = try scratch.per(EMBD),
+            .shared = side,
             .key = part(shared, 0, STREAMS),
-            .value = try scratch.per(EMBD),
+            .value = side,
             .ngate = try scratch.per(4),
             .npart = part(shared, STREAMS, STREAMS),
             .vocab = try gpu.alloc(MAX_TRACK * self.n_vocab / 2 * 4),
@@ -1344,9 +1354,9 @@ pub const Model = struct {
 
     /// Largest relative difference, after each reduction, between evaluating `toks` in one batch and one by one.
     pub fn verify(self: *Model, toks: []const u32, w: *Io.Writer) !void {
-        const probes = [_][]const u8{ "x", "rates", "conv", "heads", "query", "out", "logit", "weight", "expert", "shared" };
-        const sizes = [probes.len]usize{ EMBD, HK * 4, HK * 512, EMBD, EMBD, EMBD, moe.EXPERTS + 1, 8, 8 * EMBD, EMBD };
-        const strides = [probes.len]usize{ EMBD, HK * 4, HK * 512, EMBD, EMBD, EMBD, moe.LOGITS, 8, 8 * EMBD, EMBD };
+        const probes = [_][]const u8{ "rates", "conv", "heads", "query", "out", "logit", "weight", "expert", "shared" };
+        const sizes = [probes.len]usize{ HK * 4, HK * 512, EMBD, EMBD, EMBD, moe.EXPERTS + 1, 8, 8 * EMBD, EMBD };
+        const strides = [probes.len]usize{ HK * 4, HK * 512, EMBD, EMBD, EMBD, moe.LOGITS, 8, 8 * EMBD, EMBD };
         const total = comptime blk: {
             var n: usize = 0;
             for (sizes) |x| n += x;
@@ -1385,8 +1395,8 @@ pub const Model = struct {
                     }
                     at += n;
                     // Buffers of the other stage may be overwritten: mixers end with odd operations, experts with even ones.
-                    const mixer = i >= 1 and i <= 4;
-                    if ((mixer and op % 2 == 0) or (i > 5 and op % 2 == 1)) continue;
+                    const mixer = i <= 3;
+                    if ((mixer and op % 2 == 0) or (i > 4 and op % 2 == 1)) continue;
                     try w.print(" {s} {e:.1}", .{ name, @sqrt(diff / @max(norm, 1e-30)) });
                 }
                 try w.writeAll(if (g == 0) " |" else "\n");

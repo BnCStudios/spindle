@@ -18,7 +18,7 @@ pub const Pipeline = rt.Pipeline;
 pub const HOST_ALIGN = 65536;
 const HOST_POINTER_BIT: u32 = 0x80; // VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
 /// Windows also charges device memory to the system commit limit, so little of a block may go unused.
-const BLOCK_BYTES: u64 = 128 << 20;
+const BLOCK_BYTES: u64 = 32 << 20;
 const USAGE: u32 = rt.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | rt.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | rt.VK_BUFFER_USAGE_TRANSFER_DST_BIT | 0x100; // + INDIRECT
 
 const ExternalBufferInfo = extern struct { sType: u32 = 1000072000, pNext: ?*const anyopaque = null, handleTypes: u32 = HOST_POINTER_BIT };
@@ -556,7 +556,8 @@ pub const AllReduce = struct {
     put_full: [2]rt.Pipeline,
     put_half: [2]rt.Pipeline,
     get_half: [2]rt.Pipeline,
-    max_floats: usize,
+    /// Bytes of the largest partial.
+    slot: usize,
     /// Per GPU and reduction: set by the GPU when its partial is in host memory / set by the CPU when the peer's is.
     ready: [2][]VkEvent,
     go: [2][]VkEvent,
@@ -623,10 +624,11 @@ pub const AllReduce = struct {
 
     pub const Precision = enum { full, half };
 
-    /// `max_ops` is the largest number of reductions in one submission.
-    pub fn init(gpa: Allocator, gpus: *[2]Gpu, max_floats: usize, max_ops: usize) !AllReduce {
-        const slot = std.mem.alignForward(usize, max_floats * 4, 4096);
-        var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put_full = undefined, .put_half = undefined, .get_half = undefined, .max_floats = slot / 4, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
+    /// `max_bytes` is the size of the largest partial as it is sent, `max_ops` the largest number of reductions in one
+    /// submission.
+    pub fn init(gpa: Allocator, gpus: *[2]Gpu, max_bytes: usize, max_ops: usize) !AllReduce {
+        const slot = std.mem.alignForward(usize, max_bytes, 4096);
+        var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put_full = undefined, .put_half = undefined, .get_half = undefined, .slot = slot, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
         errdefer self.deinit();
         const lanes = [_]sl.Def{.{ "LANES", std.fmt.comptimePrint("{d}", .{LANES}) }};
         for (gpus, 0..) |*g, i| {
@@ -668,7 +670,9 @@ pub const AllReduce = struct {
     }
 
     fn place(self: *AllReduce, me: usize, owner: usize, idx: u32, n: u32, precision: Precision) Span {
-        return self.spans[me].sub((owner * 2 + (idx & 1)) * self.max_floats * 4, @as(u64, n) * @as(u64, if (precision == .half) 2 else 4));
+        const bytes = @as(u64, n) * @as(u64, if (precision == .half) 2 else 4);
+        std.debug.assert(bytes <= self.slot);
+        return self.spans[me].sub((owner * 2 + (idx & 1)) * self.slot, bytes);
     }
 
     /// Values the peer sent in exchange `idx`, readable by shaders after `receive`.
@@ -822,7 +826,7 @@ test "timeline semaphore structures match the ABI" {
 pub fn checkRecovery(gpa: Allocator, io: std.Io, gpus: *[2]Gpu, how: Sync) !void {
     const chain = 4;
     const n = 2048;
-    var ar = try AllReduce.init(gpa, gpus, n, chain + 1);
+    var ar = try AllReduce.init(gpa, gpus, n * 4, chain + 1);
     defer ar.deinit();
     var cmds = [2]Cmd{ try Cmd.init(&gpus[0], .{ .max_sets = 8 }), undefined };
     defer cmds[0].deinit();
@@ -861,7 +865,7 @@ pub fn checkRecovery(gpa: Allocator, io: std.Io, gpus: *[2]Gpu, how: Sync) !void
 
 /// Measures correctness and latency of chained all-reduces. Returns microseconds per reduction.
 pub fn benchAllReduce(gpa: Allocator, io: std.Io, gpus: *[2]Gpu, n: u32, chain: u32, reps: u32, how: Sync) !struct { us: f64, max_err: f32 } {
-    var ar = try AllReduce.init(gpa, gpus, n, chain);
+    var ar = try AllReduce.init(gpa, gpus, n * 4, chain);
     defer ar.deinit();
     var hosts: [2]HostMem = undefined;
     var cmds: [2]Cmd = undefined;
