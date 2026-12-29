@@ -42,8 +42,6 @@ const Io = std.Io;
 const bytesOf = std.mem.asBytes;
 
 pub const MAX_BATCH = 1024;
-/// Prompts are split at multiples of this to save states, so batches of this size are common too.
-pub const HALF_BATCH = MAX_BATCH / 2;
 const EMBD = 2048;
 const STREAMS = 4 * EMBD;
 const LOW = 256;
@@ -254,8 +252,8 @@ pub const Model = struct {
     host_logits: tp.HostMem,
     embeddings: Mapped,
     table: Mapped,
-    /// Decode, full prefill batch, the most recent other shape, draft block, tracked batches of 2 and more, half batch.
-    recordings: [5 + MAX_TRACK]Recording,
+    /// Decode, full prefill batch, the most recent other shape, draft block, tracked batches of 2 and more, draft block again.
+    recordings: [4 + MAX_TRACK]Recording,
     /// Which of the two recordings of a draft step comes next: the last one may not be known to have finished yet.
     turn: u1 = 0,
     host_picks: tp.HostMem,
@@ -268,6 +266,8 @@ pub const Model = struct {
     version_bytes: u64 = 0,
     stats: Stats = .{},
     cache: prefix_cache.Cache,
+    /// Predictions that belong to the saved states, a row for each.
+    saved_logits: []f32 = &.{},
     embed_type: Type = undefined,
     table_type: Type = undefined,
     /// A failed submission left the recurrent state undefined.
@@ -368,6 +368,8 @@ pub const Model = struct {
         for (0..2) |g| try self.prepare(g);
         const wanted = @max(1, if (opts.checkpoints < 2) 1 else opts.sequences);
         for (&self.gpus) |*g| g.freeStage();
+        self.saved_logits = try gpa.alloc(f32, opts.checkpoints * self.n_vocab);
+        errdefer gpa.free(self.saved_logits);
         const spare = tp.commitAvailable();
         const n_seq: u32 = if (spare) |s| @intCast(@min(wanted, 1 + (s -| (COMMIT_RESERVE + self.sequenceBytes())) / self.sequenceBytes())) else wanted;
         for (0..2) |g| try self.prepareCaches(g, n_seq);
@@ -415,6 +417,7 @@ pub const Model = struct {
         self.host_picks.free();
         self.embeddings.map.destroy(self.io);
         self.table.map.destroy(self.io);
+        gpa.free(self.saved_logits);
         self.cache.deinit(gpa);
         self.tok.deinit();
         self.arena.deinit();
@@ -1160,7 +1163,7 @@ pub const Model = struct {
     fn step(self: *Model, toks: []const u32, want: @FieldType(Shape, "logits")) !void {
         std.debug.assert(self.position() + toks.len <= self.opts.context);
         const shape = Shape{ .n = @intCast(toks.len), .logits = if (toks.len == 1 and want == .last) .each else want };
-        const rec = &self.recordings[if (shape.tracked()) 2 + toks.len else if (shape.logits == .each) 0 else if (want != .none) 2 else if (toks.len == MAX_BATCH) 1 else if (toks.len == HALF_BATCH) self.recordings.len - 1 else 2];
+        const rec = &self.recordings[if (shape.tracked()) 2 + toks.len else if (shape.logits == .each) 0 else if (want != .none) 2 else if (toks.len == MAX_BATCH) 1 else 2];
         try self.prepareRecording(rec, shape);
         try self.fillInput(toks);
         try self.submit(rec);
@@ -1259,7 +1262,7 @@ pub const Model = struct {
 
     /// The draft block's choice after token `id` at `pos`, given the row of `Work.hidden` for the token before.
     fn draftStep(self: *Model, id: u32, pos: usize, hidden_row: usize) !struct { id: u32, p: f32 } {
-        const rec = &self.recordings[if (self.turn == 0) 3 else self.recordings.len - 2];
+        const rec = &self.recordings[if (self.turn == 0) 3 else self.recordings.len - 1];
         self.turn ^= 1;
         try self.prepareRecording(rec, .{ .n = 1, .logits = .last, .kind = .draft });
         self.setParameters(pos, hidden_row);
@@ -1315,31 +1318,39 @@ pub const Model = struct {
         }
     }
 
-    /// Remembers the state at the current position, replacing one that is unlikely to be needed.
-    pub fn save(self: *Model) !void {
+    fn savedLogits(self: *Model, slot: usize) []f32 {
+        return self.saved_logits[slot * self.n_vocab ..][0..self.n_vocab];
+    }
+
+    /// Remembers the state at the current position, replacing one that is unlikely to be needed. `with_logits`: `logits()`
+    /// holds the unchanged prediction for this position, which is kept too.
+    pub fn save(self: *Model, with_logits: bool) !void {
         const slot = self.cache.slotToSave() orelse return;
         self.cache.saved[slot] = null;
         try self.copyState(slot, false);
-        self.cache.noteSaved(slot);
+        if (with_logits) @memcpy(self.savedLogits(slot), self.logits());
+        self.cache.noteSaved(slot, with_logits);
     }
 
     /// Continues the sequence that shares the most reusable tokens with `want`, or starts a new one in place of the least
-    /// recently used. Returns the number of tokens that need no evaluation, always fewer than `want` has.
+    /// recently used. Returns the number of tokens that need no evaluation. If that is all of them, `logits()` holds the
+    /// prediction after the last one.
     /// Attention caches only grow, so a saved state is valid while its sequence still starts with the same tokens.
     pub fn rewind(self: *Model, want: []const u32) !usize {
         if (self.dirty) try self.reset();
         const plan = self.cache.find(want, true);
         if (plan.seq != self.cache.current) {
             if (plan.saved) |i| self.cache.touch(i);
-            try self.save();
+            try self.save(false);
         }
         if (plan.fork) |from| try self.copyCaches(from, plan.seq, plan.len);
         if (plan.saved) |i| {
             self.ahead = .{};
             try self.copyState(i, true);
+            if (plan.len == want.len) @memcpy(self.logits(), self.savedLogits(i));
         } else if (plan.len == 0) try self.clearState();
         try self.cache.apply(self.gpa, plan, want);
-        if (plan.fork != null) try self.save();
+        if (plan.fork != null) try self.save(plan.len == want.len);
         return plan.len;
     }
 
@@ -1418,7 +1429,6 @@ pub const Model = struct {
         for (&toks, 0..) |*t, i| t.* = @intCast(i * 97 % self.n_vocab);
         try self.warmStep(&toks, .last);
         try self.warmStep(&toks, .none);
-        try self.warmStep(toks[0..HALF_BATCH], .none);
         // One batch for each choice of kernels.
         for ([_]usize{ TILED, MAX_TRACK + 1 }) |n| try self.warmStep(toks[0..n], .last);
         try self.reset(); // batches take a little longer further on

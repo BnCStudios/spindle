@@ -9,8 +9,8 @@ pub const Sequence = struct {
     clock: u64 = 0,
 };
 
-/// A copy of the recurrent state after the first `len` tokens of a sequence.
-pub const Saved = struct { seq: usize, len: usize, clock: u64 };
+/// A copy of the recurrent state after the first `len` tokens of a sequence, and maybe of the prediction there.
+pub const Saved = struct { seq: usize, len: usize, clock: u64, logits: bool };
 
 pub const Plan = struct {
     /// Tokens of the prompt that need no evaluation.
@@ -62,8 +62,8 @@ pub const Cache = struct {
         @memset(c.saved, null);
     }
 
-    /// The best start for `want`, always leaving at least one token to evaluate. `live`: the live state belongs to the
-    /// end of the current sequence. A sequence that would lose more than it shares is left alone if there is another.
+    /// The best start for `want`, leaving at least one token to evaluate unless the prediction after the last one is saved.
+    /// `live`: the live state belongs to the end of the current sequence. A sequence that would lose more than it shares is left alone if there is another.
     pub fn find(c: *const Cache, want: []const u32, live: bool) Plan {
         var best = Plan{ .len = 0, .seq = c.oldest(null) };
         var shared: usize = 0;
@@ -77,7 +77,7 @@ pub const Cache = struct {
                 continue;
             }
             for (c.saved, 0..) |entry, j| if (entry) |s| {
-                if (s.seq == i and s.len > best.len and s.len <= @min(common, want.len -| 1)) {
+                if (s.seq == i and s.len > best.len and s.len <= @min(common, if (s.logits) want.len else want.len -| 1)) {
                     best = .{ .len = s.len, .seq = i, .saved = j };
                     shared = common;
                 }
@@ -138,8 +138,8 @@ pub const Cache = struct {
         c.saved[i].?.clock = c.tick();
     }
 
-    pub fn noteSaved(c: *Cache, i: usize) void {
-        c.saved[i] = .{ .seq = c.current, .len = c.tokens().items.len, .clock = c.tick() };
+    pub fn noteSaved(c: *Cache, i: usize, logits: bool) void {
+        c.saved[i] = .{ .seq = c.current, .len = c.tokens().items.len, .clock = c.tick(), .logits = logits };
     }
 
     fn oldest(c: *const Cache, except: ?usize) usize {
@@ -160,7 +160,7 @@ const Sim = struct {
         try s.c.apply(gpa, plan, want);
         for (marks) |m| if (m > s.c.tokens().items.len) {
             try s.c.tokens().appendSlice(gpa, want[s.c.tokens().items.len..m]);
-            if (s.c.slotToSave()) |i| s.c.noteSaved(i);
+            if (s.c.slotToSave()) |i| s.c.noteSaved(i, false);
         };
         return plan;
     }
@@ -207,6 +207,25 @@ test "a short shared prefix is forked" {
     // Most of the sequence is kept: continue in place.
     const c = [_]u32{ 1, 1, 6, 6, 6, 6, 6, 6, 9, 9 };
     try t.expectEqual(null, (try s.run(&c, &.{10})).fork);
+}
+
+test "a saved prediction completes a prompt" {
+    const t = std.testing;
+    var s = Sim{ .c = try .init(t.allocator, 2, 4) };
+    defer s.c.deinit(t.allocator);
+    const a = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    _ = try s.run(&a, &.{ 2, 4 });
+    try s.c.tokens().appendSlice(t.allocator, a[4..]);
+    s.c.noteSaved(s.c.slotToSave().?, true);
+    // Both while the live state is there and after more tokens.
+    for (0..2) |_| {
+        const p = s.c.find(&a, true);
+        try t.expectEqual(a.len, p.len);
+        try t.expect(s.c.saved[p.saved.?].?.logits);
+        try s.c.tokens().append(t.allocator, 9);
+    }
+    // The state at 4 has no prediction.
+    try t.expectEqual(2, s.c.find(a[0..4], true).len);
 }
 
 test "saving replaces the least useful state" {

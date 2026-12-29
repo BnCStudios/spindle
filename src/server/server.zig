@@ -523,16 +523,18 @@ const Generation = struct {
         g.cached = try m.rewind(job.ids);
         for (job.marks) |mark| if (mark > m.position() + MIN_MARK_GAP and mark + MIN_MARK_GAP < job.ids.len) {
             try m.eval(job.ids[m.position()..mark], false);
-            try m.save();
+            try m.save(false);
         };
-        // The same prompt sent again needs a checkpoint before its end. Evaluation splits here anyway.
-        const whole = (job.ids.len - m.position() - 1) / engine.HALF_BATCH * engine.HALF_BATCH;
-        if (whole > 0) {
-            try m.eval(job.ids[m.position()..][0..whole], false);
-            try m.save();
+        if (m.position() < job.ids.len) {
+            // Another prompt may differ near its end only. Evaluation splits here anyway.
+            const whole = (job.ids.len - m.position() - 1) / engine.MAX_BATCH * engine.MAX_BATCH;
+            if (whole > 0) {
+                try m.eval(job.ids[m.position()..][0..whole], false);
+                try m.save(false);
+            }
+            try m.eval(job.ids[m.position()..], true);
+            try m.save(true);
         }
-        try m.eval(job.ids[m.position()..], true);
-        try m.save();
         const t1 = Io.Timestamp.now(io, .awake);
         g.prompt_ms = millis(t0, t1);
         defer g.predicted_ms = millis(t1, Io.Timestamp.now(io, .awake));
