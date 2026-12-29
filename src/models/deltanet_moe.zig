@@ -1133,6 +1133,7 @@ pub const Model = struct {
     }
 
     fn step(self: *Model, toks: []const u32, want: @FieldType(Shape, "logits")) !void {
+        std.debug.assert(self.position() + toks.len <= self.opts.context);
         const shape = Shape{ .n = @intCast(toks.len), .logits = if (toks.len == 1 and want == .last) .each else want };
         const rec = &self.recordings[if (shape.tracked()) 2 + toks.len else if (shape.logits == .each) 0 else if (want != .none) 2 else if (toks.len == MAX_BATCH) 1 else if (toks.len == HALF_BATCH) self.recordings.len - 1 else 2];
         try self.prepareRecording(rec, shape);
@@ -1385,16 +1386,22 @@ pub const Model = struct {
     pub fn warmUp(self: *Model) !void {
         var toks: [MAX_BATCH]u32 = undefined;
         for (&toks, 0..) |*t, i| t.* = @intCast(i * 97 % self.n_vocab);
-        try self.eval(&toks, true);
-        try self.step(&toks, .none);
-        try self.step(toks[0..HALF_BATCH], .none);
+        try self.warmStep(&toks, .last);
+        try self.warmStep(&toks, .none);
+        try self.warmStep(toks[0..HALF_BATCH], .none);
         // One batch for each choice of kernels.
-        for ([_]usize{ TILED, MAX_TRACK + 1 }) |n| try self.step(toks[0..n], .last);
+        for ([_]usize{ TILED, MAX_TRACK + 1 }) |n| try self.warmStep(toks[0..n], .last);
         for (0..4) |_| {
-            if (self.opts.draft > 0) _ = try self.draftStep(toks[0], self.position(), 0);
-            for (1..@max(self.opts.draft, self.opts.lookup) + 2) |n| try self.step(toks[0..n], .each);
+            if (self.opts.draft > 0) _ = try self.draftStep(toks[0], 0, 0);
+            for (1..@max(self.opts.draft, self.opts.lookup) + 2) |n| try self.warmStep(toks[0..n], .each);
         }
         try self.reset();
+    }
+
+    /// Evaluates tokens whose text does not matter, from the beginning again when the context is full.
+    fn warmStep(self: *Model, toks: []const u32, want: @FieldType(Shape, "logits")) !void {
+        if (self.position() + toks.len > self.opts.context) try self.reset();
+        try self.step(toks, want);
     }
 
     /// Prints how long a draft step and batches of each tracked size take.
