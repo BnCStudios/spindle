@@ -5,7 +5,7 @@
 ## Reporting a vulnerability
 
 Report vulnerabilities privately at
-<https://github.com/William-BnCRocks/spindle/security/advisories/new>.
+<https://github.com/BnCStudios/spindle/security/advisories/new>.
 Do not open a public issue, discussion, or pull request for a suspected vulnerability.
 
 Include the affected commit, your operating system and Vulkan driver, reproduction steps, and the impact you observed. Attach a minimal input file when a model or audio file triggers the problem.
