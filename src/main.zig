@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--checkpoints N] |\n  bench <path.gguf> [--pp 512,4096] [-n 128] [--reps 3] [--ctx N] [--gpus A,B] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] |\n  transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--checkpoints N] |\n  bench <path.gguf> [--pp 512,4096] [-n 128] [--reps 3] [--ctx N] [--gpus A,B] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] |\n  transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
         return;
     }
 
@@ -94,38 +94,30 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "inspect")) {
-        if (args.len < 3) {
-            try out.print("usage: spindle inspect <path.gguf>\n", .{});
+        const list = args.len == 4 and std.mem.eql(u8, args[3], "--tensors");
+        if (args.len != 3 and !list) {
+            try out.print("usage: spindle inspect <path.gguf> [--tensors]\n", .{});
             return;
         }
         const path = args[2];
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        defer file.close(io);
-
-        const buf = try gpa.alloc(u8, HEADER_READ_BYTES);
-        defer gpa.free(buf);
-        const n_read = try file.readPositionalAll(io, buf, 0);
-
-        const header = try gpa.create(gguf.Header);
-        defer gpa.destroy(header);
-        try gguf.parseInto(buf[0..n_read], header);
-
+        var files = try spindle.format.shards.Shards.open(gpa, io, path);
+        defer files.close();
+        const header = &files.headers[0];
         const arch = model_spec.detectArch(header);
         try out.print("file: {s}\n", .{path});
-        try out.print("gguf v{d}: {d} tensors, {d} kv, data_offset={d}\n", .{
-            header.version,
-            header.tensor_count,
-            header.kv_count,
-            header.data_offset,
-        });
-        try out.print("arch: {s}\n", .{arch.name()});
-
-        var stats: [32]gguf.TypeStat = undefined;
-        const ns = try header.collectTypeStats(&stats);
-        try out.print("quant types ({d}):\n", .{ns});
-        for (stats[0..ns]) |s| {
-            try out.print("  {s}: {d} tensors ({d} MiB)\n", .{ s.ggml_type.name(), s.count, s.bytes / (1024 * 1024) });
+        for (files.headers, 0..) |*h, i| {
+            try out.print("shard {d}/{d}: gguf v{d}, {d} tensors ({d} MiB), {d} kv, data_offset={d}\n", .{
+                i + 1, files.headers.len, h.version, h.tensor_count, try h.totalTensorBytes() >> 20, h.kv_count, h.data_offset,
+            });
+            var stats: [32]gguf.TypeStat = undefined;
+            for (stats[0..try h.collectTypeStats(&stats)]) |s| {
+                try out.print("  {s}: {d} tensors ({d} MiB)\n", .{ s.ggml_type.name(), s.count, s.bytes >> 20 });
+            }
+            if (list) for (h.tensors[0..h.tensor_len]) |*t| {
+                try out.print("  {s} {s} {any}\n", .{ t.name(), t.ggml_type.name(), t.dims[0..t.n_dims] });
+            };
         }
+        try out.print("arch: {s}\n", .{arch.name()});
 
         const tp2 = try model_spec.planTp2Sharding(header);
         try out.print("tp2 shard plan: gpu0={d} MiB, gpu1={d} MiB (replicated={d} MiB)\n", .{
@@ -153,16 +145,21 @@ pub fn main(init: std.process.Init) !void {
                 kv64.swa_bytes / (1024 * 1024),
             });
         } else if (model_spec.DeltaNetMoeSpec.fromHeader(header)) |moe| {
-            try out.print("{s}: {d} blocks, embd={d}, heads={d}/{d}, experts={d} (used={d}), split={d}/{d}\n", .{
+            try out.print("{s}: {d} blocks (+{d} unused), embd={d}, heads={d}/{d}, experts={d} (used={d}), shards={d}\n", .{
                 arch.name(),
-                moe.block_count,
+                moe.trunkBlocks(),
+                moe.extra_blocks,
                 moe.n_embd,
                 moe.n_head,
                 moe.n_head_kv,
                 moe.expert_count,
                 moe.expert_used_count,
-                moe.split_no + 1,
                 moe.split_count,
+            });
+            const table = try files.find("per_layer_token_embd.weight");
+            const ngrams = try model_spec.NgramSpec.fromHeader(header, files.meta);
+            try out.print("n-gram table: shard {d}, {d} rows of {d} {s} ({d} MiB), {d} lookups per token at block {d}; kept in host memory\n", .{
+                table.shard + 1, table.info.dims[1], table.info.dims[0], table.info.ggml_type.name(), table.bytes >> 20, ngrams.heads(), ngrams.layer,
             });
         }
         return;

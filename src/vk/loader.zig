@@ -108,7 +108,7 @@ const VkPhysicalDeviceSubgroupProperties = extern struct {
 pub fn timestampPeriod(get: GetProperties2, phys: VkPhysicalDevice) f32 {
     var props = VkPhysicalDeviceProperties2{ .pNext = null };
     get(phys, &props);
-    return std.mem.bytesToValue(f32, std.mem.asBytes(&props.properties.limits)[428..432]);
+    return std.mem.bytesToValue(f32, std.mem.asBytes(&props.properties.limits)[424..428]);
 }
 
 pub fn subgroupSize(get: GetProperties2, phys: VkPhysicalDevice) u32 {

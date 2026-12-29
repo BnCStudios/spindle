@@ -660,7 +660,10 @@ pub const Context = struct {
             .phys = phys,
             .uuid = loader.physicalUuid(get2, phys),
             .subgroup_size = loader.subgroupSize(get2, phys),
-            .timestamp_period = loader.timestampPeriod(get2, phys),
+            .timestamp_period = blk: {
+                const ns = loader.timestampPeriod(get2, phys);
+                break :blk if (ns > 0.1 and ns < 10_000) ns else return error.VulkanFailed;
+            },
             .mem_props = mem_props,
             .queue_family = qfi,
             .device = device,

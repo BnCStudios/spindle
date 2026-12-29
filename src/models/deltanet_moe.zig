@@ -5,7 +5,7 @@
 //! residual streams, hyper-connection gates, router, block indexer and n-gram injection are computed on both, bit for bit
 //! equal, so only the 2048-wide output of each mixer and each expert layer is reduced (two reductions per block).
 //!
-//! The n-gram table stays on the host, mapped from its file and locked in memory: a token needs only 16 rows of it. (A
+//! The n-gram table stays on the host, mapped from its file and kept resident: a token needs only 16 rows of it. (A
 //! private copy would count against the Windows commit limit, which all GPU allocations share.) Token embeddings are
 //! decoded on the CPU for the same reason. Weights are repacked losslessly while loading.
 //!
@@ -244,7 +244,7 @@ pub const Model = struct {
         self.table_map = try files.files[table_t.shard].createMemoryMap(io, .{ .len = @intCast(table_t.offset + table_t.bytes), .protection = .{ .read = true }, .populate = false });
         errdefer self.table_map.destroy(io);
         self.table = self.table_map.memory[@intCast(table_t.offset)..];
-        allowLocking(self.table.len);
+        reserveResident(self.table.len + self.embeddings.len);
 
         for (&self.ranks) |*r| {
             r.* = .{ .blocks = try arena.alloc(Block, n_blocks) };
@@ -875,7 +875,7 @@ const Job = union(enum) {
         dst: [2]Matrix,
     },
     bytes: struct { src: shards.Located, off: u64, dst: []u8 },
-    /// Part of a mapped file to bring into memory and lock there.
+    /// Part of a mapped file to bring into memory.
     pages: struct { src: shards.Located, off: u64, mem: []const u8 },
 };
 
@@ -888,6 +888,8 @@ const Loader = struct {
     failed: std.atomic.Value(bool) = .init(false),
     err: ?anyerror = null,
     lock: [2]Io.Mutex = .{ .init, .init },
+    /// One reader at a time: interleaved large reads are several times slower on spinning and virtual disks.
+    disk: Io.Mutex = .init,
     block: ?usize = null,
 
     fn tensor(l: *Loader, name: []const u8, dims: []const u64) !shards.Located {
@@ -1156,6 +1158,12 @@ const Loader = struct {
         if (l.err) |e| return e;
     }
 
+    fn read(l: *Loader, t: shards.Located, off: u64, out: []u8) !void {
+        l.disk.lockUncancelable(l.m.io);
+        defer l.disk.unlock(l.m.io);
+        try l.files.read(t, off, out);
+    }
+
     fn worker(l: *Loader) void {
         while (!l.failed.load(.acquire)) {
             const i = l.next.fetchAdd(1, .monotonic);
@@ -1169,19 +1177,17 @@ const Loader = struct {
 
     fn execute(l: *Loader, job: Job) !void {
         switch (job) {
-            .bytes => |b| try l.files.read(b.src, b.off, b.dst),
+            .bytes => |b| try l.read(b.src, b.off, b.dst),
             .pages => |p| {
                 // Large sequential reads fill the file cache far faster than page faults; the mapping shares its pages.
-                const buf = try std.heap.page_allocator.alloc(u8, 4 << 20);
+                const buf = try std.heap.page_allocator.alloc(u8, 16 << 20);
                 defer std.heap.page_allocator.free(buf);
                 var off: usize = 0;
-                while (off < p.mem.len) : (off += buf.len) try l.files.read(p.src, p.off + off, buf[0..@min(buf.len, p.mem.len - off)]);
-                if (!lockPages(p.mem)) {
-                    var sum: u8 = 0;
-                    off = 0;
-                    while (off < p.mem.len) : (off += std.heap.page_size_min) sum +%= p.mem[off];
-                    std.mem.doNotOptimizeAway(sum);
-                }
+                while (off < p.mem.len) : (off += buf.len) try l.read(p.src, p.off + off, buf[0..@min(buf.len, p.mem.len - off)]);
+                var sum: u8 = 0;
+                off = 0;
+                while (off < p.mem.len) : (off += std.heap.page_size_min) sum +%= p.mem[off];
+                std.mem.doNotOptimizeAway(sum);
             },
             .matrix => |x| {
                 const gpa = std.heap.page_allocator;
@@ -1205,11 +1211,11 @@ const Loader = struct {
                         lo[0][i] = @min(lo[0][i], lo[1][i]);
                         lo[1][i] = lo[0][i];
                         raw[0][i] = try gpa.alloc(u8, (@max(hi[0][i], hi[1][i]) - lo[0][i]) * stride);
-                        try l.files.read(s, lo[0][i] * stride, raw[0][i]);
+                        try l.read(s, lo[0][i] * stride, raw[0][i]);
                         raw[1][i] = raw[0][i];
                     } else for (0..2) |g| {
                         raw[g][i] = try gpa.alloc(u8, (hi[g][i] - lo[g][i]) * stride);
-                        try l.files.read(s, lo[g][i] * stride, raw[g][i]);
+                        try l.read(s, lo[g][i] * stride, raw[g][i]);
                     }
                 }
                 const lay = pack.layout(ty).?;
@@ -1242,19 +1248,15 @@ const Loader = struct {
     }
 };
 
-const win = struct {
-    extern "kernel32" fn SetProcessWorkingSetSize(*anyopaque, usize, usize) callconv(.winapi) i32;
-    extern "kernel32" fn VirtualLock(*const anyopaque, usize) callconv(.winapi) i32;
-};
-
-/// Raises the process quota so that `bytes` can be locked. Without the right to do so the pages just stay pageable.
-fn allowLocking(bytes: usize) void {
+/// Reserves physical memory for `bytes` of mapped pages: Windows never trims a process below a hard minimum working set.
+/// (`VirtualLock` would charge the pages to the commit limit as well.)
+fn reserveResident(bytes: usize) void {
     if (builtin.os.tag != .windows) return;
+    const win = struct {
+        extern "kernel32" fn SetProcessWorkingSetSizeEx(*anyopaque, usize, usize, u32) callconv(.winapi) i32;
+    };
     const process: *anyopaque = @ptrFromInt(std.math.maxInt(usize));
-    if (win.SetProcessWorkingSetSize(process, bytes + (512 << 20), bytes + (4 << 30)) == 0)
-        std.debug.print("note: cannot raise the working set; the n-gram table stays pageable\n", .{});
-}
-
-fn lockPages(mem: []const u8) bool {
-    return builtin.os.tag == .windows and win.VirtualLock(mem.ptr, mem.len) != 0;
+    const hard_min_soft_max = 0x1 | 0x8;
+    if (win.SetProcessWorkingSetSizeEx(process, bytes + (1 << 30), bytes + (4 << 30), hard_min_soft_max) == 0)
+        std.debug.print("note: cannot reserve a working set; the n-gram table may be paged out\n", .{});
 }
