@@ -120,7 +120,7 @@ const T = struct {
 pub fn makePipe(gpu: *tp.Gpu, name: []const u8, src: []const u8, shape: mm.Shape, flags: []const []const u8) !tp.Pipeline {
     var d = mm.Defs{};
     mm.shapeDefs(&d, shape);
-    for ([_][]const u8{ "INIT", "COMBINE", "PEER", "PLAIN", "NORM", "LISTS" }) |f| {
+    for ([_][]const u8{ "INIT", "COMBINE", "PEER", "PLAIN", "NORM", "LISTS", "HALF" }) |f| {
         d.add(f, for (flags) |x| {
             if (std.mem.eql(u8, x, f)) break 1;
         } else 0);
@@ -172,7 +172,8 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     t.r = prng.random();
     try out.print("batch kernels, subgroup {d}\n", .{t.gpu.ctx.subgroup_size});
     for (pack.all_types) |ty| try products(&t, ty);
-    try streams(&t);
+    try streams(&t, false);
+    try streams(&t, true);
     try routing(&t, .iq3_s);
     try routing(&t, .iq4_xs);
     try mixing(&t);
@@ -202,15 +203,21 @@ fn products(t: *T, ty: Type) !void {
     try t.done(@tagName(ty));
 }
 
-fn streams(t: *T) !void {
+fn streams(t: *T, half: bool) !void {
     const n = 3;
     const res = try t.randn(n * 8192);
     const mine = try t.randn(n * 2048);
     const peer = try t.randn(n * 2048);
+    if (half) for (mine, peer) |*a, *b| {
+        a.* = @as(f16, @floatCast(a.*));
+        b.* = @as(f16, @floatCast(b.*));
+    };
+    const packed_peer = try t.alloc(f16, peer.len);
+    for (packed_peer, peer) |*a, b| a.* = @floatCast(b);
     const part = try t.randn(n * 1040);
     const gamma = try t.randn(8192);
     const sg = t.gpu.ctx.subgroup_size;
-    const p = try t.pipe("combine", hyper.source, .{ .subgroup = sg }, &.{ "COMBINE", "PEER", "NORM" });
+    const p = try t.pipe("combine", hyper.source, .{ .subgroup = sg }, if (half) &.{ "COMBINE", "PEER", "NORM", "HALF" } else &.{ "COMBINE", "PEER", "NORM" });
     const d_res = try t.put(f32, res);
     const d_part = try t.put(f32, part);
     const xn = try t.zeros(n * 8192);
@@ -229,7 +236,7 @@ fn streams(t: *T) !void {
     const up = try t.matrix(.q8_0, 8192, 256);
     const mixed = try t.zeros(n * 2048);
     try t.cmd.begin();
-    try t.cmd.dispatch(&p, &.{ d_res, try t.put(f32, mine), try t.put(f32, peer), d_part, xn, try t.put(f32, gamma) }, bytesOf(&hyper.Push{ .n_tok = n, .eps = eps }), .{ n, 1, 1 });
+    try t.cmd.dispatch(&p, &.{ d_res, try t.put(f32, mine), if (half) try t.put(f16, packed_peer) else try t.put(f32, peer), d_part, xn, try t.put(f32, gamma) }, bytesOf(&hyper.Push{ .n_tok = n, .eps = eps }), .{ n, 1, 1 });
     t.cmd.sync();
     try t.cmd.dispatch(&pm, &.{ up.data, up.head, d_part, mixed, xn }, bytesOf(&mm.Push{ .n_tok = n, .rows = 2048, .x_stride = 1040, .aux = 65 }), mm.groups(o, 2048, n, 1));
     try t.cmd.finishAndRun();
@@ -250,7 +257,7 @@ fn streams(t: *T) !void {
         }
     }
     try t.check(mixed, wm, 1e-4, 1e-4);
-    try t.done("hyper_conn");
+    try t.done(if (half) "hyper_conn_half" else "hyper_conn");
 }
 
 const Pick = struct { id: [8]usize, w: [8]f32 };

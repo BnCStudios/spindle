@@ -430,6 +430,7 @@ pub const AllReduce = struct {
     host: HostMem,
     spans: [2]Span,
     put: [2]rt.Pipeline,
+    put_half: [2]rt.Pipeline,
     max_floats: usize,
     /// Per GPU and reduction: set by the GPU when its partial is in host memory / set by the CPU when the peer's is.
     ready: [2][]VkEvent,
@@ -449,14 +450,31 @@ pub const AllReduce = struct {
         \\void main() { const uint i = gid.x; if (i < n4) { h[i] = a[i]; } }
     ;
 
+    const src_put_half =
+        \\local 64;
+        \\push { uint n4; };
+        \\buffer(0) readonly vec4 a[];
+        \\buffer(1) uvec2 h[];
+        \\void main() {
+        \\  const uint i = gid.x;
+        \\  if (i < n4) {
+        \\    const vec4 v = clamp(a[i], vec4(-65504.0), vec4(65504.0));
+        \\    h[i] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+        \\  }
+        \\}
+    ;
+
+    pub const Precision = enum { full, half };
+
     /// `max_ops` is the largest number of reductions in one submission.
     pub fn init(gpa: Allocator, gpus: *[2]Gpu, max_floats: usize, max_ops: usize) !AllReduce {
         const slot = std.mem.alignForward(usize, max_floats * 4, 4096);
-        var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put = undefined, .max_floats = slot / 4, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
+        var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put = undefined, .put_half = undefined, .max_floats = slot / 4, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
         errdefer self.deinit();
         for (gpus, 0..) |*g, i| {
             self.spans[i] = try g.import(self.host);
             self.put[i] = try g.pipeline("ar_put", src_put, &.{});
+            self.put_half[i] = try g.pipeline("ar_put_half", src_put_half, &.{});
             for ([_]*[]VkEvent{ &self.ready[i], &self.go[i] }) |list| {
                 list.* = try gpa.alloc(VkEvent, max_ops);
                 @memset(list.*, 0);
@@ -478,14 +496,14 @@ pub const AllReduce = struct {
     }
 
     /// Records reduction `idx` (0, 1, 2, … within a submission). The returned span holds the peer's partial and is
-    /// readable by shaders. `partial` must already be visible to shaders.
-    pub fn exchange(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, partial: Span, n: u32) !Span {
+    /// readable by shaders. `partial` must already be visible to shaders. `half` sends packed FP16, clamped to its range.
+    pub fn exchange(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, partial: Span, n: u32, precision: Precision) !Span {
         const g = &self.gpus[me];
-        const size = @as(u64, n) * 4;
+        const size = @as(u64, n) * @as(u64, if (precision == .half) 2 else 4);
         const bank = (idx & 1) * self.max_floats * 4;
         const mine = self.spans[me].sub(me * 2 * self.max_floats * 4 + bank, size);
         const theirs = self.spans[me].sub((1 - me) * 2 * self.max_floats * 4 + bank, size);
-        try cmd.dispatch(&self.put[me], &.{ partial, mine }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
+        try cmd.dispatch(if (precision == .half) &self.put_half[me] else &self.put[me], &.{ partial, mine }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
         const flush = rt.VkMemoryBarrier{ .srcAccessMask = rt.VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = HOST_READ };
         const cs = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         g.ctx.vkCmdPipelineBarrier(cmd.buf, cs, HOST_STAGE, 0, 1, &flush, 0, null, 0, null);
@@ -558,7 +576,7 @@ pub fn benchAllReduce(gpa: Allocator, io: std.Io, gpus: *[2]Gpu, n: u32, chain: 
         c.copy(hspan.sub(0, n * 4), vec);
         c.barrier();
         for (0..chain) |k| {
-            const peer = try ar.exchange(c, i, @intCast(k), vec.sub(0, n * 4), n);
+            const peer = try ar.exchange(c, i, @intCast(k), vec.sub(0, n * 4), n, .full);
             try c.dispatch(&add, &.{ vec, peer }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
             c.sync();
         }

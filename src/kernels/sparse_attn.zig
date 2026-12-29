@@ -197,8 +197,8 @@ pub const attend =
     \\buffer(5) readonly vec4 a[];
     \\buffer(6) vec4 o[];
     \\shared vec4 qs[64];
-    \\shared float p[NPOS];
-    \\shared uint ps[NPOS];
+    \\shared float p[NPOS + 8];
+    \\shared uint ps[NPOS + 8];
     \\vec4 half4(uvec2 w) { return vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y); }
     \\void main() {
     \\  const uint t = wid.y;
@@ -225,17 +225,25 @@ pub const attend =
     \\  top = subgroupMax(top);
     \\  float sum = 0.0;
     \\  for (uint i = sg_lid; i < n; i += SG) { const float w = exp(p[i] - top); p[i] = w; sum += w; }
+    // Padding for the unrolled loop below.
+    \\  if (sg_lid < 8) { p[n + sg_lid] = 0.0; ps[n + sg_lid] = 0; }
     \\  const float inv = 1.0 / subgroupAdd(sum);
     \\  barrier();
     \\#rep i NVA
     \\  vec4 r$i = vec4(0.0);
     \\#end
     \\  const uint d = sg_lid * NVA;
-    \\  for (uint i = 0; i < n; i++) {
-    \\    const float w = p[i];
-    \\    const uint at = ps[i] * 64 + d;
+    // Eight positions per iteration: their loads overlap instead of each one waiting for the last.
+    \\  for (uint i = 0; i < n; i += 8) {
+    \\#rep u 8
     \\#rep i NVA
-    \\    r$i += w * half4(vc[at + $i]);
+    \\    const uvec2 v$u_$i = vc[ps[i + $u] * 64 + d + $i];
+    \\#end
+    \\#end
+    \\#rep u 8
+    \\#rep i NVA
+    \\    r$i += p[i + $u] * half4(v$u_$i);
+    \\#end
     \\#end
     \\  }
     \\#rep i NVA

@@ -73,6 +73,8 @@ const Fixed = struct {
     init_norm: tp.Pipeline,
     combine_norm: tp.Pipeline,
     combine: tp.Pipeline,
+    combine_norm_half: tp.Pipeline,
+    combine_half: tp.Pipeline,
     norm: tp.Pipeline,
     topk: tp.Pipeline,
     topk_lists: tp.Pipeline,
@@ -400,7 +402,7 @@ pub const Model = struct {
             fn f(gp: *tp.Gpu, name: []const u8, src: []const u8, shape: mm.Shape, flags: []const []const u8) !tp.Pipeline {
                 var d = mm.Defs{};
                 mm.shapeDefs(&d, shape);
-                for ([_][]const u8{ "INIT", "COMBINE", "PEER", "PLAIN", "NORM", "LISTS" }) |flag| {
+                for ([_][]const u8{ "INIT", "COMBINE", "PEER", "PLAIN", "NORM", "LISTS", "HALF" }) |flag| {
                     var on: u32 = 0;
                     for (flags) |x| if (std.mem.eql(u8, x, flag)) {
                         on = 1;
@@ -416,6 +418,8 @@ pub const Model = struct {
             .init_norm = try one(gpu, "init", hyper.source, s, &.{ "INIT", "NORM" }),
             .combine_norm = try one(gpu, "combine_norm", hyper.source, s, &.{ "COMBINE", "PEER", "NORM" }),
             .combine = try one(gpu, "combine", hyper.source, s, &.{ "COMBINE", "PEER" }),
+            .combine_norm_half = try one(gpu, "combine_norm_half", hyper.source, s, &.{ "COMBINE", "PEER", "NORM", "HALF" }),
+            .combine_half = try one(gpu, "combine_half", hyper.source, s, &.{ "COMBINE", "PEER", "HALF" }),
             .norm = try one(gpu, "norm", hyper.source, s, &.{ "PLAIN", "NORM" }),
             .topk = try one(gpu, "topk", moe.topk, s, &.{}),
             .topk_lists = try one(gpu, "topk_lists", moe.topk, s, &.{"LISTS"}),
@@ -492,9 +496,14 @@ pub const Model = struct {
             try s.sync("hc combine");
         }
 
+        /// Batches are bound by the PCIe transfer, single tokens by its latency.
+        fn precision(s: *const Recorder) tp.AllReduce.Precision {
+            return if (s.n > 1) .half else .full;
+        }
+
         fn reduce(s: *Recorder) !void {
             try s.sync("project");
-            s.peer = try s.m.ar.exchange(s.c, s.g, s.op, s.w.out, s.n * EMBD);
+            s.peer = try s.m.ar.exchange(s.c, s.g, s.op, s.w.out, s.n * EMBD, s.precision());
             s.op += 1;
             try s.c.mark("reduce");
         }
@@ -577,6 +586,7 @@ pub const Model = struct {
             }
             try s.sync("experts out");
             try s.c.dispatch(&p.mix, &.{ w.logit, w.weight, w.expert, w.shared, w.out }, &.{}, .{ s.n, 1, 1 });
+            try s.sync("mix");
         }
 
         fn inject(s: *Recorder, x: *const Ngram) !void {
@@ -606,15 +616,17 @@ pub const Model = struct {
         c.copy(r.input.sub(NGRAM_AT, n * EMBD * 4), w.ngram);
         c.barrier();
         try c.mark("input");
+        const combine_norm = if (s.precision() == .half) &r.pipes.combine_norm_half else &r.pipes.combine_norm;
+        const combine = if (s.precision() == .half) &r.pipes.combine_half else &r.pipes.combine;
         for (r.blocks, 0..) |*b, i| {
             if (i == 0) {
                 if (b.ngram != null) return error.UnsupportedShape;
                 try s.streams(&r.pipes.init_norm, w.emb, b.mix.gamma, 0, n);
             } else if (b.ngram) |*x| {
-                try s.streams(&r.pipes.combine, w.out, b.mix.gamma, 0, n);
+                try s.streams(combine, w.out, b.mix.gamma, 0, n);
                 try s.inject(x);
                 try s.streams(&r.pipes.norm, w.out, b.mix.gamma, 0, n);
-            } else try s.streams(&r.pipes.combine_norm, w.out, b.mix.gamma, 0, n);
+            } else try s.streams(combine_norm, w.out, b.mix.gamma, 0, n);
             try s.mixStreams(&b.mix, hyper.LOW, n);
             switch (b.mixer) {
                 .recurrent => |*d| try s.recurrent(d),
@@ -624,14 +636,14 @@ pub const Model = struct {
             if (self.trace_ops == s.op) return s.stop();
             // Without logits, the last expert layer has no effect on any state.
             if (i + 1 == r.blocks.len and !shape.logits) break;
-            try s.streams(&r.pipes.combine_norm, w.out, b.ffn.gamma, 0, n);
+            try s.streams(combine_norm, w.out, b.ffn.gamma, 0, n);
             try s.mixStreams(&b.ffn, hyper.LOW, n);
             try s.experts(b);
             try s.reduce();
             if (self.trace_ops == s.op) return s.stop();
         }
         if (shape.logits) {
-            try s.streams(&r.pipes.combine_norm, w.out, r.head.gamma, n - 1, 1);
+            try s.streams(combine_norm, w.out, r.head.gamma, n - 1, 1);
             try s.mixStreams(&r.head, LOW, 1);
             const half = self.n_vocab / 2;
             try s.product(.{ .ty = undefined, .k = 1 }, r.output, w.x, w.vocab, .{ .n_tok = 1, .rows = half }, 1);

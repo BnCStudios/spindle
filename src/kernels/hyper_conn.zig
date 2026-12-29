@@ -8,16 +8,23 @@ pub const LOW = 260;
 
 pub const Push = extern struct { n_tok: u32, t0: u32 = 0, eps: f32 = 0 };
 
-/// Defines: `SG`, `INIT` (streams start as copies of `mine`), `COMBINE`, `PEER` (add the other GPU's partial), `NORM`.
+/// Defines: `SG`, `INIT` (streams start as copies of `mine`), `COMBINE`, `PEER` (add the other GPU's partial), `HALF` (the
+/// peer's partial is packed FP16; the own one is rounded the same way so that both GPUs compute equal sums), `NORM`.
 pub const source =
     \\local SG;
     \\push { uint n_tok, t0; float eps; };
     \\buffer(0) vec4 res[];
     \\buffer(1) readonly vec4 mine[];
+    \\#if HALF
+    \\buffer(2) readonly uvec2 peer[];
+    \\#else
     \\buffer(2) readonly vec4 peer[];
+    \\#endif
     \\buffer(3) readonly float part[];
     \\buffer(4) vec4 xn[];
     \\buffer(5) readonly vec4 gamma[];
+    \\uvec2 pack4(vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+    \\vec4 half4(uvec2 w) { return vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y); }
     \\void main() {
     \\  const uint t = t0 + wid.x;
     \\  const uint at = sg_lid * NV;
@@ -29,7 +36,11 @@ pub const source =
     \\#if COMBINE
     \\#rep i NV
     \\#if PEER
+    \\#if HALF
+    \\  const vec4 o$i = half4(pack4(clamp(mine[t * 512 + at + $i], vec4(-65504.0), vec4(65504.0)))) + half4(peer[t * 512 + at + $i]);
+    \\#else
     \\  const vec4 o$i = mine[t * 512 + at + $i] + peer[t * 512 + at + $i];
+    \\#endif
     \\#else
     \\  const vec4 o$i = mine[t * 512 + at + $i];
     \\#endif
