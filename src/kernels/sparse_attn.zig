@@ -133,26 +133,27 @@ pub const index_tail =
     \\}
 ;
 
-/// One workgroup per token: scores all visible blocks and lists the best `TOPK`. Does nothing while all of them fit.
-/// The threshold is found by bisection on the float bits (scores are sums of rectified products, so never negative).
-pub const select =
+/// Blocks scored by one workgroup.
+pub const PART = 512;
+
+/// Workgroups (part, token): scores `PART` blocks each, those that are visible. Does nothing while all of them fit.
+pub const score =
     \\local SG;
     \\push { uint cap; };
     \\buffer(0) readonly vec4 q[];
     \\buffer(1) readonly vec4 pool[];
     \\buffer(2) readonly uint prm[];
     \\buffer(3) uint sc[];
-    \\buffer(4) uint sel[];
     \\shared vec4 qs[128];
     \\void main() {
-    \\  const uint t = wid.x;
+    \\  const uint t = wid.y;
     \\  const uint nb = (prm[0] + t + 1) / 4;
-    \\  if (nb <= TOPK) { return; }
+    \\  const uint b0 = wid.x * 512;
+    \\  if (nb <= TOPK || b0 >= nb) { return; }
     \\  const uint first = prm[2] / 4;
     \\  for (uint i = sg_lid; i < 128; i += SG) { qs[i] = q[t * 128 + i]; }
     \\  barrier();
-    \\  uint hi = 0;
-    \\  for (uint b = sg_lid; b < nb; b += SG) {
+    \\  for (uint b = b0 + sg_lid; b < min(nb, b0 + 512); b += SG) {
     \\    float h0 = 0.0;
     \\    float h1 = 0.0;
     \\    float h2 = 0.0;
@@ -164,12 +165,25 @@ pub const select =
     \\    h2 += dot(p$i, qs[64 + $i]);
     \\    h3 += dot(p$i, qs[96 + $i]);
     \\#end
-    \\    const uint s = floatBitsToUint(max(h0, 0.0) + max(h1, 0.0) + max(h2, 0.0) + max(h3, 0.0));
-    \\    sc[t * cap + b] = s;
-    \\    hi = max(hi, s);
+    \\    sc[t * cap + b] = floatBitsToUint(max(h0, 0.0) + max(h1, 0.0) + max(h2, 0.0) + max(h3, 0.0));
     \\  }
-    \\  memoryBarrierBuffer();
-    \\  barrier();
+    \\}
+;
+
+/// One workgroup per token: lists the `TOPK` blocks with the highest scores. Does nothing while all of them fit.
+/// The threshold is found by bisection on the float bits (scores are sums of rectified products, so never negative).
+pub const select =
+    \\local SG;
+    \\push { uint cap; };
+    \\buffer(0) readonly uint prm[];
+    \\buffer(1) readonly uint sc[];
+    \\buffer(2) uint sel[];
+    \\void main() {
+    \\  const uint t = wid.x;
+    \\  const uint nb = (prm[0] + t + 1) / 4;
+    \\  if (nb <= TOPK) { return; }
+    \\  uint hi = 0;
+    \\  for (uint b = sg_lid; b < nb; b += SG) { hi = max(hi, sc[t * cap + b]); }
     // Largest `lo` with at least TOPK scores >= lo.
     \\  uint lo = 0;
     \\  hi = subgroupMax(hi) + 1;
@@ -260,6 +274,119 @@ pub const attend =
     \\#rep i NVA
     \\  const vec4 g$i = a[t * 1152 + wid.x * 128 + 64 + d + $i];
     \\  o[(t * 8 + wid.x) * 64 + d + $i] = r$i * inv / (vec4(1.0) + exp(-g$i));
+    \\#end
+    \\}
+;
+
+/// `attend` with one workgroup per token, whose query heads share the loads of keys and values: slower for few tokens,
+/// faster for many. Positions are taken in chunks, whose weights are relative to the largest score so
+/// far; sums are rescaled when that grows.
+pub const attend_batch =
+    \\local SG;
+    \\buffer(0) readonly vec4 q[];
+    \\buffer(1) readonly uvec4 kc[];
+    \\buffer(2) readonly uvec2 vc[];
+    \\buffer(3) readonly uint sel[];
+    \\buffer(4) readonly uint prm[];
+    \\buffer(5) readonly vec4 a[];
+    \\buffer(6) vec4 o[];
+    \\shared vec4 qs[512];
+    \\shared float p[2048];
+    \\shared uint ps[256];
+    \\vec4 half4(uvec2 w) { return vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y); }
+    \\void main() {
+    \\  const uint t = wid.x;
+    \\  const uint seen = prm[0] + t + 1;
+    \\  const uint nb = seen / 4;
+    \\  const uint used = min(nb, TOPK);
+    \\  const uint n = used * 4 + (seen & 3);
+    \\  for (uint i = sg_lid; i < 512; i += SG) { qs[i] = q[t * 512 + i]; }
+    \\  const uint d = sg_lid * NVA;
+    \\#rep h 8
+    \\  float top$h = -1e30;
+    \\  float sum$h = 0.0;
+    \\#rep i NVA
+    \\  vec4 r$h_$i = vec4(0.0);
+    \\#end
+    \\#end
+    \\  for (uint i0 = 0; i0 < n; i0 += 256) {
+    \\    const uint m = min(256, n - i0);
+    \\    barrier();
+    \\#rep h 8
+    \\    float max$h = top$h;
+    \\#end
+    \\    for (uint c = sg_lid; c < 256; c += SG) {
+    \\      const uint i = i0 + c;
+    \\      uint pos = i;
+    \\      if (c < m) {
+    \\        if (nb > TOPK) { if (i < used * 4) { pos = sel[t * TOPK + i / 4] * 4 + (i & 3); } else { pos = nb * 4 + i - used * 4; } }
+    \\        pos += prm[2];
+    \\#rep h 8
+    \\        float s$h = 0.0;
+    \\#end
+    \\#rep j 32
+    \\        const uvec4 k$j = kc[pos * 32 + $j];
+    \\#end
+    \\#rep j 32
+    \\        const vec4 u$j = half4(k$j.xy);
+    \\        const vec4 v$j = half4(k$j.zw);
+    \\#rep h 8
+    \\        s$h += dot(u$j, qs[$h * 64 + 2 * $j]) + dot(v$j, qs[$h * 64 + 2 * $j + 1]);
+    \\#end
+    \\#end
+    \\        ps[c] = pos;
+    \\#rep h 8
+    \\        p[c * 8 + $h] = s$h * 0.0625;
+    \\        max$h = max(max$h, s$h * 0.0625);
+    \\#end
+    \\      } else {
+    // Padding of the last chunk.
+    \\        ps[c] = prm[2];
+    \\#rep h 8
+    \\        p[c * 8 + $h] = -1e30;
+    \\#end
+    \\      }
+    \\    }
+    \\#rep h 8
+    \\    max$h = subgroupMax(max$h);
+    \\    const float f$h = exp(top$h - max$h);
+    \\    top$h = max$h;
+    \\    sum$h = sum$h * f$h;
+    \\#rep i NVA
+    \\    r$h_$i = r$h_$i * f$h;
+    \\#end
+    \\#end
+    \\    for (uint c = sg_lid; c < 256; c += SG) {
+    \\#rep h 8
+    \\      const float w$h = exp(p[c * 8 + $h] - top$h);
+    \\      p[c * 8 + $h] = w$h;
+    \\      sum$h += w$h;
+    \\#end
+    \\    }
+    \\    barrier();
+    // Eight positions per iteration: their loads overlap instead of each one waiting for the last.
+    \\    for (uint i = 0; i < m; i += 8) {
+    \\#rep u 8
+    \\#rep i NVA
+    \\      const uvec2 z$u_$i = vc[ps[i + $u] * 64 + d + $i];
+    \\#end
+    \\#end
+    \\#rep u 8
+    \\#rep i NVA
+    \\      const vec4 y$u_$i = half4(z$u_$i);
+    \\#rep h 8
+    \\      r$h_$i += p[(i + $u) * 8 + $h] * y$u_$i;
+    \\#end
+    \\#end
+    \\#end
+    \\    }
+    \\  }
+    \\#rep h 8
+    \\  const float inv$h = 1.0 / subgroupAdd(sum$h);
+    \\#rep i NVA
+    \\  const vec4 g$h_$i = a[t * 1152 + $h * 128 + 64 + d + $i];
+    \\  o[(t * 8 + $h) * 64 + d + $i] = r$h_$i * inv$h / (vec4(1.0) + exp(-g$h_$i));
+    \\#end
     \\#end
     \\}
 ;

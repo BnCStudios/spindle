@@ -123,8 +123,10 @@ const Fixed = struct {
     index_query: tp.Pipeline,
     index_pool: tp.Pipeline,
     index_tail: tp.Pipeline,
+    score: tp.Pipeline,
     select: tp.Pipeline,
     attend: tp.Pipeline,
+    attend_batch: tp.Pipeline,
     ngram_gate: tp.Pipeline,
     ngram_conv: tp.Pipeline,
     low: tp.Pipeline,
@@ -534,8 +536,10 @@ pub const Model = struct {
             .index_query = try one(gpu, "index_query", sa.index_query, s, &.{}),
             .index_pool = try one(gpu, "index_pool", sa.index_pool, s, &.{}),
             .index_tail = try one(gpu, "index_tail", sa.index_tail, s, &.{}),
+            .score = try one(gpu, "score", sa.score, s, &.{}),
             .select = try one(gpu, "select", sa.select, s, &.{}),
             .attend = try one(gpu, "attend", sa.attend, s, &.{}),
+            .attend_batch = try one(gpu, "attend_batch", sa.attend_batch, s, &.{}),
             .ngram_gate = try one(gpu, "ngram_gate", ng.gate, s, &.{}),
             .ngram_conv = try one(gpu, "ngram_conv", ng.conv, s, &.{}),
             .low = try one(gpu, "low", tm.low, s, &.{}),
@@ -688,10 +692,14 @@ pub const Model = struct {
             try s.c.dispatch(&p.index_query, &.{ w.index, a.index_norm, s.r.rope, w.prm, w.index_query }, eps, .{ 4, s.n, 1 });
             try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.PoolPush{ .n_tok = s.n, .eps = s.m.spec.rms_eps }), .{ s.n / 4 + 1, 1, 1 });
             try s.sync("attn prep");
-            try s.c.dispatch(&p.select, &.{ w.index_query, a.pool, w.prm, w.scores, w.selected }, bytesOf(&sa.SelectPush{ .cap = s.m.opts.context / sa.BLOCK }), .{ s.n, 1, 1 });
+            const cap = s.m.opts.context / sa.BLOCK;
+            try s.c.dispatch(&p.score, &.{ w.index_query, a.pool, w.prm, w.scores }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ std.math.divCeil(u32, cap, sa.PART) catch unreachable, s.n, 1 });
+            s.c.barrier();
+            try s.c.dispatch(&p.select, &.{ w.prm, w.scores, w.selected }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ s.n, 1, 1 });
             try s.c.dispatch(&p.index_tail, &.{ w.index, w.prm, a.tail }, bytesOf(&sa.TokPush{ .n_tok = s.n }), .{ 1, 1, 1 });
             try s.sync("attn select");
-            try s.c.dispatch(&p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, .{ HK, s.n, 1 });
+            const many = s.n > MAX_TRACK;
+            try s.c.dispatch(if (many) &p.attend_batch else &p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, if (many) .{ s.n, 1, 1 } else .{ HK, s.n, 1 });
             try s.sync("attn");
             try s.product(2048, a.out, w.heads, w.out, .{ .n_tok = s.n, .rows = EMBD }, 1);
         }

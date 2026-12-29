@@ -216,6 +216,7 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     try recurrence(&t);
     try ngram(&t);
     try attention(&t);
+    try longAttention(&t);
     try draftEnds(&t);
 }
 
@@ -662,8 +663,10 @@ fn attention(t: *T) !void {
     const p_iq = try t.pipe("index_query", sa.index_query, shape, &.{});
     const p_pool = try t.pipe("index_pool", sa.index_pool, shape, &.{});
     const p_tail = try t.pipe("index_tail", sa.index_tail, shape, &.{});
+    const p_score = try t.pipe("score", sa.score, shape, &.{});
     const p_sel = try t.pipe("select", sa.select, shape, &.{});
     const p_att = try t.pipe("attend", sa.attend, shape, &.{});
+    const p_batch = try t.pipe("attend_batch", sa.attend_batch, shape, &.{});
     const a = try t.randn(total * sa.PROJ);
     const r = try t.randn(total * sa.INDEX);
     const wn = try t.randn(512);
@@ -747,21 +750,79 @@ fn attention(t: *T) !void {
         const sel = try t.zeros(n * topk);
         const sc = try t.zeros(n * total);
         const o = try t.zeros(n * 2048);
+        const ob = try t.zeros(n * 2048);
         try t.cmd.begin();
         try t.cmd.dispatch(&p_prep, &.{ d_a, d_wn, d_cs, prm, q, kc, vc }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 9, n, 1 });
         try t.cmd.dispatch(&p_iq, &.{ d_r, d_wi, d_cs, prm, iq }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 4, n, 1 });
         try t.cmd.dispatch(&p_pool, &.{ d_r, d_wi, d_cs, prm, tail, pk }, bytesOf(&sa.PoolPush{ .n_tok = n, .eps = eps }), .{ n / 4 + 1, 1, 1 });
         t.cmd.sync();
-        try t.cmd.dispatch(&p_sel, &.{ iq, pk, prm, sc, sel }, bytesOf(&sa.SelectPush{ .cap = total }), .{ n, 1, 1 });
+        try t.cmd.dispatch(&p_score, &.{ iq, pk, prm, sc }, bytesOf(&sa.SelectPush{ .cap = total }), .{ 2, n, 1 });
+        t.cmd.barrier();
+        try t.cmd.dispatch(&p_sel, &.{ prm, sc, sel }, bytesOf(&sa.SelectPush{ .cap = total }), .{ n, 1, 1 });
         try t.cmd.dispatch(&p_tail, &.{ d_r, prm, tail }, bytesOf(&sa.TokPush{ .n_tok = n }), .{ 1, 1, 1 });
         t.cmd.sync();
         try t.cmd.dispatch(&p_att, &.{ q, kc, vc, sel, prm, d_a, o }, &.{}, .{ 8, n, 1 });
+        try t.cmd.dispatch(&p_batch, &.{ q, kc, vc, sel, prm, d_a, ob }, &.{}, .{ n, 1, 1 });
         try t.cmd.finishAndRun();
         try t.check(o, want[at * 2048 ..][0 .. step.keep * 2048], 1e-3, 1e-3); // FP16 cache
+        try t.check(ob, want[at * 2048 ..][0 .. step.keep * 2048], 1e-3, 1e-3);
         at += step.keep;
     }
     if (at != total) return error.BadTest;
     try t.done("sparse_attn");
+}
+
+/// More positions than `attend_batch` takes at once, with scores that keep growing.
+fn longAttention(t: *T) !void {
+    const total = 1203;
+    const n = 2;
+    for ([_]u32{ 512, 150 }) |topk| {
+        const shape = mm.Shape{ .subgroup = t.gpu.ctx.subgroup_size, .topk = topk };
+        const p_att = try t.pipe("attend", sa.attend, shape, &.{});
+        const p_batch = try t.pipe("attend_batch", sa.attend_batch, shape, &.{});
+        const q = try t.randn(n * 2048);
+        const a = try t.randn(n * sa.PROJ);
+        const keys = try t.alloc(f16, total * 256);
+        const values = try t.alloc(f16, total * 256);
+        for (0..total) |p| for (0..256) |d| {
+            keys[p * 256 + d] = @floatCast((t.r.float(f32) * 2 - 1) * (1 + 0.002 * @as(f32, @floatFromInt(p))));
+            values[p * 256 + d] = @floatCast(t.r.float(f32) * 2 - 1);
+        };
+        const sel = try t.alloc(u32, n * topk);
+        const stride = @max(1, total / 4 / topk);
+        for (sel, 0..) |*b, i| b.* = @intCast(i % topk * stride);
+        const want = try t.alloc(f32, n * 2048);
+        for (0..n) |i| {
+            const seen = total - n + 1 + i;
+            const nb = seen / 4;
+            for (0..8) |h| {
+                var acc: [256]f64 = @splat(0);
+                var top: f32 = -1e30;
+                var sum: f64 = 0;
+                for (0..2) |pass| for (0..seen) |p| {
+                    const b = p / 4;
+                    if (nb > topk and b < nb and (b % stride != 0 or b / stride >= topk)) continue;
+                    var s: f32 = 0;
+                    for (q[(i * 8 + h) * 256 ..][0..256], keys[p * 256 ..][0..256]) |x, y| s += x * y;
+                    if (pass == 0) top = @max(top, s / 16) else {
+                        const w = @exp(@as(f64, s / 16 - top));
+                        sum += w;
+                        for (&acc, values[p * 256 ..][0..256]) |*x, v| x.* += w * v;
+                    }
+                };
+                for (0..256) |d| want[(i * 8 + h) * 256 + d] = @as(f32, @floatCast(acc[d] / sum)) * sigm(a[i * sa.PROJ + h * 512 + 256 + d]);
+            }
+        }
+        const o = [2]tp.Span{ try t.zeros(n * 2048), try t.zeros(n * 2048) };
+        const prm = try t.put(u32, &.{ total - n, 0, 0, 0 });
+        const in = [_]tp.Span{ try t.put(f32, q), try t.put(f16, keys), try t.put(f16, values), try t.put(u32, sel), prm, try t.put(f32, a) };
+        try t.cmd.begin();
+        try t.cmd.dispatch(&p_att, &(in ++ .{o[0]}), &.{}, .{ 8, n, 1 });
+        try t.cmd.dispatch(&p_batch, &(in ++ .{o[1]}), &.{}, .{ n, 1, 1 });
+        try t.cmd.finishAndRun();
+        for (o) |x| try t.check(x, want, 2e-5, 1e-4);
+    }
+    try t.done("sparse_attn_long");
 }
 
 fn draftEnds(t: *T) !void {
