@@ -14,6 +14,7 @@ const rt = @import("runtime.zig");
 const sl = @import("sl.zig");
 const Allocator = std.mem.Allocator;
 
+pub const Pipeline = rt.Pipeline;
 pub const HOST_ALIGN = 65536;
 const HOST_POINTER_BIT: u32 = 0x80; // VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
 const BLOCK_BYTES: u64 = 1 << 30;
@@ -63,8 +64,10 @@ pub const Gpu = struct {
     imports: std.ArrayList(struct { buf: rt.VkBuffer, mem: rt.VkDeviceMemory }) = .empty,
     pipes: std.ArrayList(rt.Pipeline) = .empty,
     vram_used: u64 = 0,
+    stage: ?struct { host: HostMem, span: Span, cmd: Cmd } = null,
     vkGetMemoryHostPointerProperties: *const fn (rt.VkDevice, u32, *const anyopaque, *HostPointerProps) callconv(.c) i32,
     vkCmdDispatchIndirect: *const fn (rt.VkCommandBuffer, rt.VkBuffer, u64) callconv(.c) void,
+    vkCmdFillBuffer: *const fn (rt.VkCommandBuffer, rt.VkBuffer, u64, u64, u32) callconv(.c) void,
     vkCreateEvent: *const fn (rt.VkDevice, *const EventInfo, ?*const anyopaque, *VkEvent) callconv(.c) i32,
     vkDestroyEvent: *const fn (rt.VkDevice, VkEvent, ?*const anyopaque) callconv(.c) void,
     vkGetEventStatus: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
@@ -86,6 +89,7 @@ pub const Gpu = struct {
             .ctx = ctx,
             .vkGetMemoryHostPointerProperties = try ctx.deviceProc(@FieldType(Gpu, "vkGetMemoryHostPointerProperties"), "vkGetMemoryHostPointerPropertiesEXT"),
             .vkCmdDispatchIndirect = try ctx.deviceProc(@FieldType(Gpu, "vkCmdDispatchIndirect"), "vkCmdDispatchIndirect"),
+            .vkCmdFillBuffer = try ctx.deviceProc(@FieldType(Gpu, "vkCmdFillBuffer"), "vkCmdFillBuffer"),
             .vkCreateEvent = try ctx.deviceProc(@FieldType(Gpu, "vkCreateEvent"), "vkCreateEvent"),
             .vkDestroyEvent = try ctx.deviceProc(@FieldType(Gpu, "vkDestroyEvent"), "vkDestroyEvent"),
             .vkGetEventStatus = try ctx.deviceProc(@FieldType(Gpu, "vkGetEventStatus"), "vkGetEventStatus"),
@@ -104,6 +108,11 @@ pub const Gpu = struct {
     /// Frees every span, import and pipeline. All `Cmd`s must be gone.
     pub fn deinit(self: *Gpu) void {
         _ = self.ctx.vkQueueWaitIdle(self.ctx.queue);
+        if (self.stage) |*s| {
+            s.cmd.deinit();
+            self.release(s.span);
+            s.host.free();
+        }
         for (self.pipes.items) |*p| p.deinit(&self.ctx);
         self.pipes.deinit(self.gpa);
         for (self.blocks.items) |b| {
@@ -144,6 +153,11 @@ pub const Gpu = struct {
         return .{ .buf = buf, .off = 0, .len = need };
     }
 
+    /// Forgets all sub-allocations; the memory stays reserved for new ones.
+    pub fn reset(self: *Gpu) void {
+        for (self.blocks.items) |*b| b.used = 0;
+    }
+
     /// Makes host pages accessible to this GPU as a storage buffer.
     pub fn import(self: *Gpu, host: HostMem) !Span {
         const c = &self.ctx;
@@ -173,6 +187,61 @@ pub const Gpu = struct {
             _ = self.imports.swapRemove(i);
             return;
         };
+    }
+
+    pub const STAGE_BYTES = 64 << 20;
+
+    fn staging(self: *Gpu) !*@typeInfo(@FieldType(Gpu, "stage")).optional.child {
+        if (self.stage == null) {
+            var host = try HostMem.alloc(STAGE_BYTES);
+            errdefer host.free();
+            const span = try self.import(host);
+            errdefer self.release(span);
+            self.stage = .{ .host = host, .span = span, .cmd = try Cmd.init(self, .{ .max_sets = 1 }) };
+        }
+        return &self.stage.?;
+    }
+
+    /// Blocking copy into device memory. `bytes.len` must be a multiple of 4.
+    pub fn upload(self: *Gpu, dst: Span, bytes: []const u8) !void {
+        const s = try self.staging();
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = @min(bytes.len - off, STAGE_BYTES);
+            @memcpy(s.host.bytes[0..n], bytes[off..][0..n]);
+            try s.cmd.begin();
+            s.cmd.copy(s.span.sub(0, n), dst.sub(off, n));
+            s.cmd.barrier();
+            try s.cmd.end();
+            try s.cmd.run();
+            off += n;
+        }
+    }
+
+    pub fn download(self: *Gpu, src: Span, bytes: []u8) !void {
+        const s = try self.staging();
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = @min(bytes.len - off, STAGE_BYTES);
+            try s.cmd.begin();
+            s.cmd.barrier();
+            s.cmd.copy(src.sub(off, n), s.span.sub(0, n));
+            s.cmd.barrier();
+            try s.cmd.end();
+            try s.cmd.run();
+            @memcpy(bytes[off..][0..n], s.host.bytes[0..n]);
+            off += n;
+        }
+    }
+
+    /// Zeroes a span on the device.
+    pub fn clear(self: *Gpu, dst: Span) !void {
+        const s = try self.staging();
+        try s.cmd.begin();
+        self.vkCmdFillBuffer(s.cmd.buf, dst.buf, dst.off, dst.len, 0);
+        s.cmd.barrier();
+        try s.cmd.end();
+        try s.cmd.run();
     }
 
     pub fn pipeline(self: *Gpu, name: []const u8, src: []const u8, defs: []const sl.Def) !rt.Pipeline {
@@ -317,6 +386,13 @@ pub const Cmd = struct {
         const c = &self.gpu.ctx;
         const rc = c.vkWaitForFences(c.device, 1, &self.fence, 1, 20 * std.time.ns_per_s);
         if (rc != rt.VK_SUCCESS) return if (rc == -4) error.DeviceLost else error.VulkanFailed;
+    }
+
+    /// Makes shader writes visible to transfers, ends recording, submits and waits.
+    pub fn finishAndRun(self: *Cmd) !void {
+        self.barrier();
+        try self.end();
+        try self.run();
     }
 
     pub fn run(self: *Cmd) !void {

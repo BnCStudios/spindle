@@ -6,6 +6,7 @@
 //!   - `if/else`, `for`, `while`, `break`, `continue`, `return`, `unroll for`
 //!   - GLSL.std.450 math, half packing, bitfield ops, subgroup reductions, atomics and barriers
 //!   - `#if NAME [==|!=|>|< N]`, `#else`, `#endif`, and caller-supplied token defines
+//!   - `#rep v N` ... `#end`: repeats the lines N times with `$v` replaced by 0..N-1, also inside identifiers
 //! Differences from GLSL: `&&`, `||` and `?:` evaluate every operand.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -68,6 +69,7 @@ const Compiler = struct {
     brk: Id = 0,
     cont: Id = 0,
     n_bindings: u32 = 0,
+    clustered: bool = false,
 
     fn fail(c: *Compiler, comptime fmt: []const u8, args: anytype) Error {
         const t = if (c.p < c.toks.items.len) c.toks.items[c.p] else Tok{ .k = .eof, .s = "", .line = 0 };
@@ -76,7 +78,51 @@ const Compiler = struct {
     }
 
     // ---------------------------------------------------------------- lexing
-    fn lex(c: *Compiler, src: []const u8, defs: []const Def) Error!void {
+    /// Expands `#rep` blocks. `v` is a single letter, so `x$k_$j` is unambiguous.
+    fn expand(c: *Compiler, lines: []const []const u8, defs: []const Def, out: *std.ArrayList(u8)) Error!void {
+        var i: usize = 0;
+        while (i < lines.len) : (i += 1) {
+            const line = std.mem.trim(u8, lines[i], " \t\r");
+            if (!std.mem.startsWith(u8, line, "#rep ")) {
+                try out.appendSlice(c.a, line);
+                try out.append(c.a, '\n');
+                continue;
+            }
+            var w = std.mem.tokenizeAny(u8, line[5..], " \t");
+            const v = w.next() orelse return error.ShaderCompile;
+            const n = numOf(w.next() orelse return error.ShaderCompile, defs) orelse {
+                std.debug.print("sl: {s}: bad repeat count in '{s}'\n", .{ c.name, line });
+                return error.ShaderCompile;
+            };
+            var depth: usize = 1;
+            var j = i + 1;
+            while (j < lines.len) : (j += 1) {
+                const l = std.mem.trim(u8, lines[j], " \t\r");
+                if (std.mem.startsWith(u8, l, "#rep ")) depth += 1;
+                if (std.mem.eql(u8, l, "#end")) {
+                    depth -= 1;
+                    if (depth == 0) break;
+                }
+            }
+            if (depth != 0) return error.ShaderCompile;
+            const needle = [2]u8{ '$', v[0] };
+            for (0..@intCast(n)) |k| {
+                const num = try std.fmt.allocPrint(c.a, "{d}", .{k});
+                const body = try c.a.alloc([]const u8, j - i - 1);
+                for (body, lines[i + 1 .. j]) |*b, l| b.* = try std.mem.replaceOwned(u8, c.a, l, &needle, num);
+                try c.expand(body, defs, out);
+            }
+            i = j;
+        }
+    }
+
+    fn lex(c: *Compiler, raw_src: []const u8, defs: []const Def) Error!void {
+        var in_lines: std.ArrayList([]const u8) = .empty;
+        var split = std.mem.splitScalar(u8, raw_src, '\n');
+        while (split.next()) |l| try in_lines.append(c.a, l);
+        var text: std.ArrayList(u8) = .empty;
+        try c.expand(in_lines.items, defs, &text);
+        const src = text.items;
         var skip: [16]bool = @splat(false);
         var depth: usize = 0;
         var line_no: u32 = 0;
@@ -694,6 +740,11 @@ const Compiler = struct {
             const cnt = try c.coerce(args[2], u32t);
             return c.res(if (args[0].ty.b == .int) 202 else 203, args[0].ty, &.{ args[0].id, off.id, cnt.id });
         }
+        if (eq(name, "subgroupClusteredAdd8")) {
+            const v = try c.mat(args[0]);
+            c.clustered = true;
+            return c.res(if (v.ty.b == .float) 350 else 349, v.ty, &.{ try c.cu(3), 3, v.id, try c.cu(8) });
+        }
         const sg = [_]struct { []const u8, u16, u16, u16, u32 }{ .{ "subgroupAdd", 350, 349, 349, 0 }, .{ "subgroupMax", 358, 357, 356, 0 }, .{ "subgroupMin", 355, 354, 353, 0 }, .{ "subgroupExclusiveAdd", 350, 349, 349, 2 } };
         for (sg) |g| if (eq(g[0], name)) {
             const v = try c.mat(args[0]);
@@ -1027,6 +1078,7 @@ const Compiler = struct {
         var o: std.ArrayList(u32) = .empty;
         try o.appendSlice(c.a, &.{ 0x07230203, 0x00010500, 0, 0, 0 });
         for ([_]u32{ 1, 61, 63 }) |cap| try c.put(&o, 17, &.{cap}); // Shader, GroupNonUniform, GroupNonUniformArithmetic
+        if (c.clustered) try c.put(&o, 17, &.{67}); // GroupNonUniformClustered
         var w: std.ArrayList(u32) = .empty;
         try w.append(c.a, c.glsl);
         try c.str(&w, "GLSL.std.450");
@@ -1083,9 +1135,15 @@ test "sl compiles control flow, functions, vectors and subgroups" {
         \\  if (row < n && !isnan(s)) { y[row] = subgroupAdd(acc[lidx]) + eps; } else { y[row] = -1.0; }
         \\  int q = bitfieldExtract(int(row), 8, 8);
         \\  y[row] += float(q) * (q < 0 ? 1.0 : 2.0);
+        \\  #rep k 2
+        \\  #rep j CNT
+        \\  const float v$k_$j = x[$k * CNT + $j].x;
+        \\  #end
+        \\  #end
+        \\  y[row] += subgroupClusteredAdd8(v0_2 + v1_1);
         \\}
     ;
-    var s = try compile(std.testing.allocator, "selftest", src, &.{.{ "SZ", "64" }});
+    var s = try compile(std.testing.allocator, "selftest", src, &.{ .{ "SZ", "64" }, .{ "CNT", "3" } });
     defer s.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0x07230203), s.words[0]);
     try std.testing.expectEqual(@as(u32, 2), s.bindings);

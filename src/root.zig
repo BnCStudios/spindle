@@ -4,6 +4,7 @@ pub const format = struct {
     pub const gguf = @import("format/gguf.zig");
     pub const ggml_asr = @import("format/ggml_asr.zig");
     pub const quant = @import("format/quant.zig");
+    pub const quant_pack = @import("format/quant_pack.zig");
     pub const quant_tables = @import("format/quant_tables.zig");
 };
 pub const text = struct {
@@ -27,6 +28,12 @@ pub const kernels = struct {
     pub const elementwise = @import("kernels/elementwise.zig");
     pub const attention = @import("kernels/attention.zig");
     pub const deltanet = @import("kernels/deltanet.zig");
+    pub const deltanet_batch = @import("kernels/deltanet_batch.zig");
+    pub const hyper_conn = @import("kernels/hyper_conn.zig");
+    pub const moe = @import("kernels/moe.zig");
+    pub const ngram_gate = @import("kernels/ngram_gate.zig");
+    pub const sparse_attn = @import("kernels/sparse_attn.zig");
+    pub const packed_matmul = @import("kernels/packed_matmul.zig");
 };
 pub const models = struct {
     pub const spec = @import("models/spec.zig");
@@ -40,6 +47,7 @@ test {
     _ = format.gguf;
     _ = format.ggml_asr;
     _ = format.quant;
+    _ = format.quant_pack;
     _ = text.bpe;
     _ = text.unicode_class;
     _ = audio.log_mel;
@@ -54,6 +62,12 @@ test {
     _ = kernels.elementwise;
     _ = kernels.attention;
     _ = kernels.deltanet;
+    _ = kernels.deltanet_batch;
+    _ = kernels.hyper_conn;
+    _ = kernels.moe;
+    _ = kernels.ngram_gate;
+    _ = kernels.sparse_attn;
+    _ = kernels.packed_matmul;
     _ = models.spec;
     _ = models.encdec_asr;
     _ = models.deltanet_gqa;

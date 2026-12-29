@@ -94,6 +94,23 @@ const VkPhysicalDeviceProperties2 = extern struct {
 };
 pub const GetProperties2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(.c) void;
 
+const VkPhysicalDeviceSubgroupProperties = extern struct {
+    sType: u32 = 1000094000,
+    pNext: ?*anyopaque = null,
+    subgroupSize: u32 = 0,
+    supportedStages: u32 = 0,
+    supportedOperations: u32 = 0,
+    quadOperationsInAllStages: u32 = 0,
+};
+
+/// Invocations per compute subgroup unless a pipeline asks for another size.
+pub fn subgroupSize(get: GetProperties2, phys: VkPhysicalDevice) u32 {
+    var sub = VkPhysicalDeviceSubgroupProperties{};
+    var props = VkPhysicalDeviceProperties2{ .pNext = &sub };
+    get(phys, &props);
+    return sub.subgroupSize;
+}
+
 pub fn physicalUuid(get: GetProperties2, phys: VkPhysicalDevice) [16]u8 {
     var id = VkPhysicalDeviceIDProperties{};
     var props = VkPhysicalDeviceProperties2{ .pNext = &id };
