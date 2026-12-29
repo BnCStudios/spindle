@@ -731,31 +731,28 @@ pub const Model = struct {
             return if (s.g == 0) s.own else 0;
         }
 
-        /// Products with the mixed inputs `x` that begin a stage, for `n` tokens from `at` on: all of them, or one of
-        /// two parts of about the same size.
+        /// Products with the mixed inputs `x` that begin a stage, for `n` tokens from `at` on.
         const Inputs = union(enum) { recurrent: *const Recurrent, attention: *const Attention, experts: *const Block, draft_keys: *const Attention };
-        const Part = enum { all, first, second };
 
-        fn inputs(s: *Recorder, in: Inputs, which: Part, at: u32, n: u32) !void {
+        fn inputs(s: *Recorder, in: Inputs, at: u32, n: u32) !void {
             const w = s.w;
             const x = range(w.x, EMBD, at, n);
             switch (in) {
                 .recurrent => |d| {
                     const all = HK * 768;
-                    try s.product(2048, d.proj, x, range(w.proj, all, at, n), half(which, .{ .n_tok = n, .rows = all, .y_stride = all }), 1);
-                    if (which != .first) try s.product(2048, d.rates, x, range(w.rates, HK * 4, at, n), .{ .n_tok = n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
+                    try s.product(2048, d.proj, x, range(w.proj, all, at, n), .{ .n_tok = n, .rows = all, .y_stride = all }, 1);
+                    try s.product(2048, d.rates, x, range(w.rates, HK * 4, at, n), .{ .n_tok = n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
                 },
                 .attention => |a| {
-                    try s.product(2048, a.proj, x, range(w.proj, sa.PROJ, at, n), half(which, .{ .n_tok = n, .rows = sa.PROJ, .y_stride = sa.PROJ }), 1);
-                    if (which != .first) try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
+                    try s.product(2048, a.proj, x, range(w.proj, sa.PROJ, at, n), .{ .n_tok = n, .rows = sa.PROJ, .y_stride = sa.PROJ }, 1);
+                    try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
                 },
                 .draft_keys => |a| {
-                    if (which != .second) try s.product(2048, a.proj, x, range(w.proj, sa.PROJ, at, n), .{ .n_tok = n, .rows = 512, .row0 = sa.PROJ - 512, .y_off = sa.PROJ - 512, .y_stride = sa.PROJ }, 1);
-                    if (which != .first) try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
+                    try s.product(2048, a.proj, x, range(w.proj, sa.PROJ, at, n), .{ .n_tok = n, .rows = 512, .row0 = sa.PROJ - 512, .y_off = sa.PROJ - 512, .y_stride = sa.PROJ }, 1);
+                    try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
                 },
                 .experts => |b| {
-                    if (which != .second) try s.product(2048, b.router, x, range(w.logit, moe.LOGITS, at, n), .{ .n_tok = n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
-                    if (which == .first) return;
+                    try s.product(2048, b.router, x, range(w.logit, moe.LOGITS, at, n), .{ .n_tok = n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
                     const push = mm.Push{ .n_tok = n, .rows = HID, .y_stride = HID };
                     const y = range(w.shared_hidden, HID, at, n);
                     if (s.tiled) {
@@ -769,16 +766,6 @@ pub const Model = struct {
             }
         }
 
-        fn half(which: Part, p: mm.Push) mm.Push {
-            var h = p;
-            if (which != .all) h.rows = p.rows / 2;
-            if (which == .second) {
-                h.row0 = p.rows / 2;
-                h.y_off = p.rows / 2;
-            }
-            return h;
-        }
-
         /// Begins a stage. If each GPU has mixed the inputs of its own tokens, both get all of them: they are FP16 values
         /// already. The products of the own tokens run during the transfers.
         fn begin(s: *Recorder, in: Inputs, label: []const u8) !void {
@@ -788,13 +775,13 @@ pub const Model = struct {
                 const n = s.n - s.own;
                 try ar.put(s.c, s.g, s.op, s.part(s.w.x, EMBD), s.own * EMBD, .half);
                 ar.publish(s.c, s.g, s.op);
-                try s.inputs(in, .all, s.at, s.own);
+                try s.inputs(in, s.at, s.own);
                 ar.receive(s.c, s.g, s.op);
                 try ar.get(s.c, s.g, s.op, range(s.w.x, EMBD, at, n), n * EMBD, .half);
                 s.op += 1;
                 try s.sync("gather");
-                try s.inputs(in, .all, at, n);
-            } else try s.inputs(in, .all, 0, s.n);
+                try s.inputs(in, at, n);
+            } else try s.inputs(in, 0, s.n);
             try s.sync(label);
         }
 
