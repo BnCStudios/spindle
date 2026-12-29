@@ -1,14 +1,14 @@
 //! Ends of a next-token draft block: its input from the previous token's residual streams and the current token's
 //! embedding, and the most likely token of its output.
-pub const InputPush = extern struct { eps: f32 };
+pub const InputPush = extern struct { eps: f32, t0: u32 = 0 };
 pub const PickPush = extern struct { rows: u32 };
 
-/// One workgroup per token `t`. RMS-normalises the embedding (2048 values) and the residual of the token before (all
+/// One workgroup per token `t`, from `t0` on. RMS-normalises the embedding (2048 values) and the residual of the token before (all
 /// 8192 values together). That residual is `res[t-1]`; for the first token it is row `prm[3]` of `hid`.
 /// `nw` holds the gammas `[embedding | residual]`.
 pub const input =
     \\local SG;
-    \\push { float eps; };
+    \\push { float eps; uint t0; };
     \\buffer(0) readonly vec4 emb[];
     \\buffer(1) readonly vec4 hid[];
     \\buffer(2) readonly vec4 res[];
@@ -17,7 +17,7 @@ pub const input =
     \\buffer(5) vec4 en[];
     \\buffer(6) vec4 hn[];
     \\void main() {
-    \\  const uint t = wid.x;
+    \\  const uint t = t0 + wid.x;
     \\  const uint at = sg_lid;
     \\  float ee = 0.0;
     \\#rep i NV

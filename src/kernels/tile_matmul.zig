@@ -264,7 +264,7 @@ pub const source =
     \\#rep m 4
     \\        s += xn[(o * 4 + $m) * rows + d] / (1.0 + exp(-c[t * 64 + $m * 16 + i]));
     \\#end
-    \\        y[to] = 0.25 * s;
+    \\        y[to] = unpackHalf2x16(packHalf2x16(vec2(clamp(0.25 * s, -65504.0, 65504.0), 0.0))).x;
     \\#endif
     \\      }
     \\    }

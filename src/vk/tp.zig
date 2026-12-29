@@ -441,8 +441,9 @@ pub const AllReduce = struct {
     gpus: *[2]Gpu,
     host: HostMem,
     spans: [2]Span,
-    put: [2]rt.Pipeline,
+    put_full: [2]rt.Pipeline,
     put_half: [2]rt.Pipeline,
+    get_half: [2]rt.Pipeline,
     max_floats: usize,
     /// Per GPU and reduction: set by the GPU when its partial is in host memory / set by the CPU when the peer's is.
     ready: [2][]VkEvent,
@@ -476,17 +477,32 @@ pub const AllReduce = struct {
         \\}
     ;
 
+    const src_get_half =
+        \\local 64;
+        \\push { uint n4; };
+        \\buffer(0) readonly uvec2 h[];
+        \\buffer(1) vec4 a[];
+        \\void main() {
+        \\  const uint i = gid.x;
+        \\  if (i < n4) {
+        \\    const uvec2 w = h[i];
+        \\    a[i] = vec4(unpackHalf2x16(w.x).x, unpackHalf2x16(w.x).y, unpackHalf2x16(w.y).x, unpackHalf2x16(w.y).y);
+        \\  }
+        \\}
+    ;
+
     pub const Precision = enum { full, half };
 
     /// `max_ops` is the largest number of reductions in one submission.
     pub fn init(gpa: Allocator, gpus: *[2]Gpu, max_floats: usize, max_ops: usize) !AllReduce {
         const slot = std.mem.alignForward(usize, max_floats * 4, 4096);
-        var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put = undefined, .put_half = undefined, .max_floats = slot / 4, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
+        var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put_full = undefined, .put_half = undefined, .get_half = undefined, .max_floats = slot / 4, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
         errdefer self.deinit();
         for (gpus, 0..) |*g, i| {
             self.spans[i] = try g.import(self.host);
-            self.put[i] = try g.pipeline("ar_put", src_put, &.{});
+            self.put_full[i] = try g.pipeline("ar_put", src_put, &.{});
             self.put_half[i] = try g.pipeline("ar_put_half", src_put_half, &.{});
+            self.get_half[i] = try g.pipeline("ar_get_half", src_get_half, &.{});
             for ([_]*[]VkEvent{ &self.ready[i], &self.go[i] }) |list| {
                 list.* = try gpa.alloc(VkEvent, max_ops);
                 @memset(list.*, 0);
@@ -507,22 +523,42 @@ pub const AllReduce = struct {
         self.* = undefined;
     }
 
-    /// Records reduction `idx` (0, 1, 2, … within a submission). The returned span holds the peer's partial and is
-    /// readable by shaders. `partial` must already be visible to shaders. `half` sends packed FP16, clamped to its range.
+    /// Records reduction `idx` (0, 1, 2, … within a submission): `put`, `signal` and `theirs`. The returned span holds the
+    /// peer's partial and is readable by shaders. `partial` must already be visible to shaders.
     pub fn exchange(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, partial: Span, n: u32, precision: Precision) !Span {
+        try self.put(cmd, me, idx, partial, n, precision);
+        self.signal(cmd, me, idx);
+        return self.theirs(me, idx, n, precision);
+    }
+
+    fn place(self: *AllReduce, me: usize, owner: usize, idx: u32, n: u32, precision: Precision) Span {
+        return self.spans[me].sub((owner * 2 + (idx & 1)) * self.max_floats * 4, @as(u64, n) * @as(u64, if (precision == .half) 2 else 4));
+    }
+
+    /// Values the peer sent in exchange `idx`, readable by shaders after `signal`.
+    pub fn theirs(self: *AllReduce, me: usize, idx: u32, n: u32, precision: Precision) Span {
+        return self.place(me, 1 - me, idx, n, precision);
+    }
+
+    /// Copies `n` values to host memory for exchange `idx`. `half` packs them to FP16, clamped to its range.
+    pub fn put(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, from: Span, n: u32, precision: Precision) !void {
+        try cmd.dispatch(if (precision == .half) &self.put_half[me] else &self.put_full[me], &.{ from, self.place(me, me, idx, n, precision) }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
+    }
+
+    /// Copies the `n` values of the peer to device memory.
+    pub fn get(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, to: Span, n: u32, precision: Precision) !void {
+        try cmd.dispatch(if (precision == .half) &self.get_half[me] else &self.put_full[me], &.{ self.theirs(me, idx, n, precision), to }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
+    }
+
+    /// Publishes everything `put` for exchange `idx`, then waits for the peer's values.
+    pub fn signal(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32) void {
         const g = &self.gpus[me];
-        const size = @as(u64, n) * @as(u64, if (precision == .half) 2 else 4);
-        const bank = (idx & 1) * self.max_floats * 4;
-        const mine = self.spans[me].sub(me * 2 * self.max_floats * 4 + bank, size);
-        const theirs = self.spans[me].sub((1 - me) * 2 * self.max_floats * 4 + bank, size);
-        try cmd.dispatch(if (precision == .half) &self.put_half[me] else &self.put[me], &.{ partial, mine }, std.mem.asBytes(&@as(u32, n / 4)), .{ (n / 4 + 63) / 64, 1, 1 });
         const flush = rt.VkMemoryBarrier{ .srcAccessMask = rt.VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = HOST_READ };
         const cs = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         g.ctx.vkCmdPipelineBarrier(cmd.buf, cs, HOST_STAGE, 0, 1, &flush, 0, null, 0, null);
         g.vkCmdSetEvent(cmd.buf, self.ready[me][idx], 0x10000); // ALL_COMMANDS
         const inval = rt.VkMemoryBarrier{ .srcAccessMask = HOST_WRITE, .dstAccessMask = rt.VK_ACCESS_SHADER_READ_BIT };
         g.vkCmdWaitEvents(cmd.buf, 1, @ptrCast(&self.go[me][idx]), HOST_STAGE, cs, 1, &inval, 0, null, 0, null);
-        return theirs;
     }
 
     /// Must run before submitting command buffers with `ops` reductions.

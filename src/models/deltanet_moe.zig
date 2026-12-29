@@ -313,7 +313,7 @@ pub const Model = struct {
         errdefer self.gpus[1].deinit();
         self.tiles = opts.matrices and self.gpus[0].ctx.matrices and self.gpus[1].ctx.matrices;
         const n_blocks = @min(opts.blocks orelse sp.trunkBlocks(), sp.trunkBlocks());
-        self.ar = try tp.AllReduce.init(gpa, &self.gpus, MAX_BATCH * EMBD, 2 * n_blocks + 2);
+        self.ar = try tp.AllReduce.init(gpa, &self.gpus, MAX_BATCH * EMBD, 4 * n_blocks + 4);
         errdefer self.ar.deinit();
         self.input = try tp.HostMem.alloc(INPUT_BYTES);
         errdefer self.input.free();
@@ -591,7 +591,11 @@ pub const Model = struct {
         /// Multiply with cooperative matrices.
         tiled: bool,
         op: u32 = 0,
-        peer: Span = undefined,
+        peer: Span = .{},
+        /// The GPUs hold and mix the residual streams of `own` tokens each, from token `at` on.
+        split: bool = false,
+        at: u32 = 0,
+        own: u32,
 
         fn product(s: *Recorder, cols: u32, w: Matrix, x: Span, y: Span, p: mm.Push, z: u32) !void {
             if (s.tiled) {
@@ -631,28 +635,77 @@ pub const Model = struct {
             return @intCast(s.m.version_bytes / 16);
         }
 
+        /// This GPU's tokens of a buffer with `floats` values per token.
+        fn part(s: *const Recorder, x: Span, floats: u64) Span {
+            return if (s.split) x.sub(s.at * floats * 4, s.own * floats * 4) else x;
+        }
+
+        /// From here on, each GPU mixes the streams of half of the tokens. That takes no more transfers than computing
+        /// everything twice: a reduction sends only what the peer needs, and the mixed inputs go back.
+        fn divide(s: *Recorder) void {
+            const first = std.mem.alignForward(u32, s.n / 2, 64);
+            s.split = true;
+            s.at = if (s.g == 0) 0 else first;
+            s.own = if (s.g == 0) first else s.n - first;
+        }
+
+        /// Gives both GPUs the mixed inputs of all tokens, which are FP16 values already.
+        fn gather(s: *Recorder) !void {
+            const ar = &s.m.ar;
+            try ar.put(s.c, s.g, s.op, s.part(s.w.x, EMBD), s.own * EMBD, .half);
+            ar.signal(s.c, s.g, s.op);
+            try ar.get(s.c, s.g, s.op, s.others(s.w.x), (s.n - s.own) * EMBD, .half);
+            s.op += 1;
+            try s.sync("gather");
+        }
+
+        /// The other GPU's tokens of a buffer with `EMBD` values per token.
+        fn others(s: *const Recorder, x: Span) Span {
+            return x.sub(if (s.g == 0) s.own * EMBD * 4 else 0, (s.n - s.own) * EMBD * 4);
+        }
+
+        /// Gives both GPUs the residual streams of the last token, and the second those before its first token.
+        fn boundary(s: *Recorder) !void {
+            const ar = &s.m.ar;
+            const row = struct {
+                fn f(r: *const Recorder, t: u32) Span {
+                    return r.w.res.sub(@as(u64, t) * STREAMS * 4, STREAMS * 4);
+                }
+            }.f;
+            const last = [2]u32{ if (s.g == 0) s.own - 1 else s.at - 1, s.n - 1 };
+            try ar.put(s.c, s.g, s.op, row(s, last[s.g]), STREAMS, .full);
+            ar.signal(s.c, s.g, s.op);
+            try ar.get(s.c, s.g, s.op, row(s, last[1 - s.g]), STREAMS, .full);
+            s.op += 1;
+            try s.sync("reduce");
+        }
+
         /// Low-rank gates of `h` from the normalised streams, then the gated mean of the streams in `work.x`.
         fn mixStreams(s: *Recorder, h: *const Hyper, rows: u32, n: u32) !void {
-            try s.product(2048, h.down, s.w.xn, s.w.part, .{ .n_tok = n, .rows = rows, .x_stride = STREAMS, .y_stride = 4 * hyper.LOW, .z_rows = rows, .z_x = EMBD, .z_y = hyper.LOW }, 4);
+            const xn = s.part(s.w.xn, STREAMS);
+            const low = s.part(s.w.part, 4 * hyper.LOW);
+            const x = s.part(s.w.x, EMBD);
+            try s.product(2048, h.down, xn, low, .{ .n_tok = n, .rows = rows, .x_stride = STREAMS, .y_stride = 4 * hyper.LOW, .z_rows = rows, .z_x = EMBD, .z_y = hyper.LOW }, 4);
             try s.sync("hc down");
             if (s.tiled) {
-                try s.c.dispatch(&s.r.pipes.low, &.{ s.w.part, s.w.low }, &.{}, .{ n, 1, 1 });
+                try s.c.dispatch(&s.r.pipes.low, &.{ low, s.w.low }, &.{}, .{ n, 1, 1 });
                 s.c.barrier();
                 const pipe = try s.pipeline(.{ .tiled = .{ .ty = h.up.ty, .mode = .mix_streams, .cols = LOW } });
                 const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = LOW };
-                try s.c.dispatch(pipe, &.{ h.up.data, h.up.head, s.w.low, s.w.x, s.w.xn }, bytesOf(&push), tm.groups(.mix_streams, EMBD, n, 1));
+                try s.c.dispatch(pipe, &.{ h.up.data, h.up.head, s.w.low, x, xn }, bytesOf(&push), tm.groups(.mix_streams, EMBD, n, 1));
             } else {
                 const o = mm.Options{ .ty = h.up.ty, .mode = .mix_streams, .cols = LOW, .k = BATCH_K, .rows_per_wg = 64 };
                 const push = mm.Push{ .n_tok = n, .rows = EMBD, .x_stride = 4 * hyper.LOW, .aux = hyper.LOW / 4 };
-                try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ h.up.data, h.up.head, s.w.part, s.w.x, s.w.xn }, bytesOf(&push), mm.groups(o, EMBD, n, 1));
+                try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ h.up.data, h.up.head, low, x, xn }, bytesOf(&push), mm.groups(o, EMBD, n, 1));
             }
             try s.sync("hc up");
         }
 
         fn streams(s: *Recorder, p: *const tp.Pipeline, mine: Span, gamma: Span, t0: u32, n: u32) !void {
             const push = hyper.Push{ .n_tok = n, .t0 = t0, .eps = s.m.spec.rms_eps };
-            const peer = if (s.op == 0) mine else s.peer;
-            try s.c.dispatch(p, &.{ s.w.res, mine, peer, s.w.part, s.w.xn, gamma }, bytesOf(&push), .{ n, 1, 1 });
+            const own = s.part(mine, EMBD);
+            const peer = if (s.peer.len == 0) own else s.peer;
+            try s.c.dispatch(p, &.{ s.part(s.w.res, STREAMS), own, peer, s.part(s.w.part, 4 * hyper.LOW), s.part(s.w.xn, STREAMS), gamma }, bytesOf(&push), .{ n, 1, 1 });
             try s.sync("hc combine");
         }
 
@@ -663,7 +716,11 @@ pub const Model = struct {
 
         fn reduce(s: *Recorder) !void {
             try s.sync("project");
-            s.peer = try s.m.ar.exchange(s.c, s.g, s.op, s.w.out, s.n * EMBD, s.precision());
+            if (s.split) {
+                try s.m.ar.put(s.c, s.g, s.op, s.others(s.w.out), (s.n - s.own) * EMBD, .half);
+                s.m.ar.signal(s.c, s.g, s.op);
+                s.peer = s.m.ar.theirs(s.g, s.op, s.own * EMBD, .half);
+            } else s.peer = try s.m.ar.exchange(s.c, s.g, s.op, s.w.out, s.n * EMBD, s.precision());
             s.op += 1;
             try s.c.mark("reduce");
         }
@@ -778,19 +835,20 @@ pub const Model = struct {
             const w = s.w;
             const p = &s.r.pipes;
             const joined = w.draft_embed.sub(MAX_BATCH * EMBD * 4, MAX_BATCH * EMBD * 4);
-            try s.c.dispatch(&p.draft_input, &.{ w.emb, w.hidden, w.res, d.norms, w.prm, w.draft_embed, w.draft_hidden }, bytesOf(&dh.InputPush{ .eps = s.m.spec.rms_eps }), .{ s.n, 1, 1 });
+            try s.c.dispatch(&p.draft_input, &.{ w.emb, w.hidden, w.res, d.norms, w.prm, w.draft_embed, w.draft_hidden }, bytesOf(&dh.InputPush{ .eps = s.m.spec.rms_eps, .t0 = s.at }), .{ s.own, 1, 1 });
             s.c.barrier();
             if (keep) {
                 const rows = if (s.track) s.n else 1;
                 s.c.copy(w.res.sub((s.n - rows) * STREAMS * 4, rows * STREAMS * 4), w.hidden);
                 s.c.barrier();
             }
-            try s.product(2048, d.embed, w.draft_embed, joined, .{ .n_tok = s.n, .rows = EMBD }, 1);
-            try s.product(2048, d.hidden, w.draft_hidden, w.res, .{ .n_tok = s.n, .rows = EMBD, .x_stride = STREAMS, .y_stride = STREAMS, .z_x = EMBD, .z_y = EMBD }, 4);
+            try s.product(2048, d.embed, s.part(w.draft_embed, EMBD), s.part(joined, EMBD), .{ .n_tok = s.own, .rows = EMBD }, 1);
+            try s.product(2048, d.hidden, s.part(w.draft_hidden, STREAMS), s.part(w.res, STREAMS), .{ .n_tok = s.own, .rows = EMBD, .x_stride = STREAMS, .y_stride = STREAMS, .z_x = EMBD, .z_y = EMBD }, 4);
             try s.sync("draft");
-            s.op = 0;
-            try s.streams(&p.draft_join, joined, d.block.mix.gamma, 0, s.n);
-            try s.mixStreams(&d.block.mix, hyper.LOW, s.n);
+            s.peer = .{};
+            try s.streams(&p.draft_join, joined, d.block.mix.gamma, 0, s.own);
+            try s.mixStreams(&d.block.mix, hyper.LOW, s.own);
+            if (s.split) try s.gather();
         }
 
         /// Fills the draft block's attention caches for the tokens of a trunk batch.
@@ -826,7 +884,7 @@ pub const Model = struct {
         const r = &self.ranks[g];
         const w = &r.work;
         const n = shape.n;
-        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .track = shape.tracked(), .tiled = n >= TILED and self.tiles };
+        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .own = n, .track = shape.tracked(), .tiled = n >= TILED and self.tiles };
         try c.begin();
         if (shape.kind == .draft) return self.recordDraft(&s);
         c.copy(r.input.sub(0, 16), w.prm);
@@ -842,10 +900,12 @@ pub const Model = struct {
                 try s.streams(&r.pipes.init_norm, w.emb, b.mix.gamma, 0, n);
             } else if (b.ngram) |*x| {
                 try s.streams(combine, w.out, b.mix.gamma, 0, n);
-                try s.inject(x);
-                try s.streams(&r.pipes.norm, w.out, b.mix.gamma, 0, n);
-            } else try s.streams(combine_norm, w.out, b.mix.gamma, 0, n);
-            try s.mixStreams(&b.mix, hyper.LOW, n);
+                try s.inject(x); // convolves the streams of successive tokens
+                if (s.tiled) s.divide();
+                try s.streams(&r.pipes.norm, w.out, b.mix.gamma, 0, s.own);
+            } else try s.streams(combine_norm, w.out, b.mix.gamma, 0, s.own);
+            try s.mixStreams(&b.mix, hyper.LOW, s.own);
+            if (s.split) try s.gather();
             switch (b.mixer) {
                 .recurrent => |*d| try s.recurrent(d),
                 .attention => |*a| try s.attention(a),
@@ -854,8 +914,9 @@ pub const Model = struct {
             if (self.trace_ops == s.op) return s.stop();
             // Without predictions, the last expert layer has no effect on any state.
             if (i + 1 == r.blocks.len and shape.logits == .none and r.draft == null) break;
-            try s.streams(combine_norm, w.out, b.ffn.gamma, 0, n);
-            try s.mixStreams(&b.ffn, hyper.LOW, n);
+            try s.streams(combine_norm, w.out, b.ffn.gamma, 0, s.own);
+            try s.mixStreams(&b.ffn, hyper.LOW, s.own);
+            if (s.split) try s.gather();
             try s.experts(b);
             try s.reduce();
             if (self.trace_ops == s.op) return s.stop();
@@ -865,8 +926,13 @@ pub const Model = struct {
             .last => 1,
             .each => n,
         };
-        const ops = s.op;
-        if (rows == n) {
+        const split = s.split;
+        if (split and (rows > 0 or r.draft != null)) {
+            try s.streams(combine, w.out, r.head.gamma, 0, s.own);
+            try s.boundary();
+            s.split = false;
+            if (rows > 0) try s.streams(&r.pipes.norm, w.out, r.head.gamma, n - 1, 1);
+        } else if (rows == n) {
             try s.streams(combine_norm, w.out, r.head.gamma, 0, n);
         } else if (r.draft != null) {
             try s.streams(combine, w.out, r.head.gamma, 0, n);
@@ -887,10 +953,11 @@ pub const Model = struct {
             c.barrier();
             try c.mark("output");
         }
+        s.split = split;
         if (r.draft) |*d| try s.draftKeys(d);
         c.barrier();
         try c.end();
-        return ops;
+        return s.op;
     }
 
     /// Output rows are split between the GPUs in two runs: tokens below `2 leadRows()`, which the draft block can
