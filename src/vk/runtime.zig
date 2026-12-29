@@ -545,7 +545,8 @@ pub const Context = struct {
         device_index: ?usize = null,
         /// Enables `VK_EXT_external_memory_host` so one host allocation can be shared by several devices.
         import_host_memory: bool = false,
-        /// Enables 16-bit floats and cooperative matrices if the device has those of `sl` (see `Context.matrices`).
+        /// Enables 16-bit floats, cooperative matrices and `vkCmdSetEvent2` if the device has the matrices of `sl` (see
+        /// `Context.matrices`).
         matrices: bool = false,
     };
 
@@ -637,7 +638,7 @@ pub const Context = struct {
 
         const prio: f32 = 1.0;
         const qci = VkDeviceQueueCreateInfo{ .queueFamilyIndex = qfi, .pQueuePriorities = &prio };
-        var exts: [2][*:0]const u8 = undefined;
+        var exts: [3][*:0]const u8 = undefined;
         var n_ext: u32 = 0;
         if (opts.import_host_memory) {
             exts[n_ext] = "VK_EXT_external_memory_host";
@@ -646,10 +647,12 @@ pub const Context = struct {
         const matrices = opts.matrices and loader.hasMatrices(&lib, instance, get2, phys);
         if (matrices) {
             exts[n_ext] = "VK_KHR_cooperative_matrix";
-            n_ext += 1;
+            exts[n_ext + 1] = "VK_KHR_synchronization2";
+            n_ext += 2;
         }
-        // `VkPhysicalDevice{16BitStorage, ShaderFloat16Int8, VulkanMemoryModel, CooperativeMatrix}Features`.
-        const matrix = FeatureBits(2){ .sType = 1000506000, .bits = .{ 1, 0 } };
+        // `VkPhysicalDevice{16BitStorage, ShaderFloat16Int8, VulkanMemoryModel, CooperativeMatrix, Synchronization2}Features`.
+        const sync2 = FeatureBits(1){ .sType = 1000314007, .bits = .{1} };
+        const matrix = FeatureBits(2){ .sType = 1000506000, .pNext = &sync2, .bits = .{ 1, 0 } };
         const model = FeatureBits(3){ .sType = 1000211000, .pNext = &matrix, .bits = .{ 1, 0, 0 } };
         const float16 = FeatureBits(2){ .sType = 1000082000, .pNext = &model, .bits = .{ 1, 0 } };
         const storage16 = FeatureBits(4){ .sType = 1000083000, .pNext = &float16, .bits = .{ 1, 0, 0, 0 } };

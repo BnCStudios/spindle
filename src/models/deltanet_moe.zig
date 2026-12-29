@@ -663,7 +663,8 @@ pub const Model = struct {
             }.f;
             const last = [2]u32{ if (s.g == 0) s.own - 1 else s.at - 1, s.n - 1 };
             try ar.put(s.c, s.g, s.op, row(s, last[s.g]), STREAMS, .full);
-            ar.signal(s.c, s.g, s.op);
+            ar.publish(s.c, s.g, s.op);
+            ar.receive(s.c, s.g, s.op);
             try ar.get(s.c, s.g, s.op, row(s, last[1 - s.g]), STREAMS, .full);
             s.op += 1;
             try s.sync("reduce");
@@ -778,10 +779,10 @@ pub const Model = struct {
                 const at = s.other();
                 const n = s.n - s.own;
                 try ar.put(s.c, s.g, s.op, s.part(s.w.x, EMBD), s.own * EMBD, .half);
-                try s.inputs(in, .first, s.at, s.own);
-                ar.signal(s.c, s.g, s.op);
+                ar.publish(s.c, s.g, s.op);
+                try s.inputs(in, .all, s.at, s.own);
+                ar.receive(s.c, s.g, s.op);
                 try ar.get(s.c, s.g, s.op, range(s.w.x, EMBD, at, n), n * EMBD, .half);
-                try s.inputs(in, .second, s.at, s.own);
                 s.op += 1;
                 try s.sync("gather");
                 try s.inputs(in, .all, at, n);
@@ -810,8 +811,10 @@ pub const Model = struct {
                 try s.output(o, s.other(), n);
                 try s.sync(label);
                 try ar.put(s.c, s.g, s.op, range(s.w.out, EMBD, s.other(), n), n * EMBD, .half);
+                ar.publish(s.c, s.g, s.op);
                 try s.output(o, s.at, s.own);
-                ar.signal(s.c, s.g, s.op);
+                s.c.sync();
+                ar.receive(s.c, s.g, s.op);
                 s.peer = ar.theirs(s.g, s.op, s.own * EMBD, .half);
             } else {
                 try s.output(o, 0, s.n);

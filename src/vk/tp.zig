@@ -27,6 +27,8 @@ const ImportHostInfo = extern struct { sType: u32 = 1000178000, pNext: ?*const a
 const HostPointerProps = extern struct { sType: u32 = 1000178001, pNext: ?*anyopaque = null, memoryTypeBits: u32 = 0 };
 const EventInfo = extern struct { sType: u32 = 10, pNext: ?*const anyopaque = null, flags: u32 = 0 };
 const VkEvent = u64;
+const MemoryBarrier2 = extern struct { sType: u32 = 1000314000, pNext: ?*const anyopaque = null, srcStage: u64, srcAccess: u64, dstStage: u64, dstAccess: u64 };
+const DependencyInfo = extern struct { sType: u32 = 1000314003, pNext: ?*const anyopaque = null, flags: u32 = 0, memoryCount: u32 = 1, memory: *const MemoryBarrier2, bufferCount: u32 = 0, buffers: ?*const anyopaque = null, imageCount: u32 = 0, images: ?*const anyopaque = null };
 const QueryPoolInfo = extern struct { sType: u32 = 11, pNext: ?*const anyopaque = null, flags: u32 = 0, queryType: u32 = 2, queryCount: u32, pipelineStatistics: u32 = 0 };
 
 /// Bytes the system can still commit (RAM plus pagefile). On Windows this also limits GPU memory. Null if unknown.
@@ -87,6 +89,8 @@ pub const Gpu = struct {
     vkSetEvent: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
     vkResetEvent: *const fn (rt.VkDevice, VkEvent) callconv(.c) i32,
     vkCmdSetEvent: *const fn (rt.VkCommandBuffer, VkEvent, u32) callconv(.c) void,
+    /// Null without cooperative matrices.
+    vkCmdSetEvent2: ?*const fn (rt.VkCommandBuffer, VkEvent, *const DependencyInfo) callconv(.c) void,
     vkCmdWaitEvents: *const fn (rt.VkCommandBuffer, u32, [*]const VkEvent, u32, u32, u32, ?*const rt.VkMemoryBarrier, u32, ?*const anyopaque, u32, ?*const anyopaque) callconv(.c) void,
     vkCreateQueryPool: *const fn (rt.VkDevice, *const QueryPoolInfo, ?*const anyopaque, *u64) callconv(.c) i32,
     vkDestroyQueryPool: *const fn (rt.VkDevice, u64, ?*const anyopaque) callconv(.c) void,
@@ -109,6 +113,7 @@ pub const Gpu = struct {
             .vkSetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkSetEvent"), "vkSetEvent"),
             .vkResetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkResetEvent"), "vkResetEvent"),
             .vkCmdSetEvent = try ctx.deviceProc(@FieldType(Gpu, "vkCmdSetEvent"), "vkCmdSetEvent"),
+            .vkCmdSetEvent2 = if (ctx.matrices) try ctx.deviceProc(@typeInfo(@FieldType(Gpu, "vkCmdSetEvent2")).optional.child, "vkCmdSetEvent2KHR") else null,
             .vkCmdWaitEvents = try ctx.deviceProc(@FieldType(Gpu, "vkCmdWaitEvents"), "vkCmdWaitEvents"),
             .vkCreateQueryPool = try ctx.deviceProc(@FieldType(Gpu, "vkCreateQueryPool"), "vkCreateQueryPool"),
             .vkDestroyQueryPool = try ctx.deviceProc(@FieldType(Gpu, "vkDestroyQueryPool"), "vkDestroyQueryPool"),
@@ -534,11 +539,12 @@ pub const AllReduce = struct {
         self.* = undefined;
     }
 
-    /// Records reduction `idx` (0, 1, 2, … within a submission): `put`, `signal` and `theirs`. The returned span holds the
+    /// Records reduction `idx` (0, 1, 2, … within a submission): `put`, `publish`, `receive` and `theirs`. The returned span holds the
     /// peer's partial and is readable by shaders. `partial` must already be visible to shaders.
     pub fn exchange(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32, partial: Span, n: u32, precision: Precision) !Span {
         try self.put(cmd, me, idx, partial, n, precision);
-        self.signal(cmd, me, idx);
+        self.publish(cmd, me, idx);
+        self.receive(cmd, me, idx);
         return self.theirs(me, idx, n, precision);
     }
 
@@ -546,7 +552,7 @@ pub const AllReduce = struct {
         return self.spans[me].sub((owner * 2 + (idx & 1)) * self.max_floats * 4, @as(u64, n) * @as(u64, if (precision == .half) 2 else 4));
     }
 
-    /// Values the peer sent in exchange `idx`, readable by shaders after `signal`.
+    /// Values the peer sent in exchange `idx`, readable by shaders after `receive`.
     pub fn theirs(self: *AllReduce, me: usize, idx: u32, n: u32, precision: Precision) Span {
         return self.place(me, 1 - me, idx, n, precision);
     }
@@ -566,13 +572,24 @@ pub const AllReduce = struct {
         try cmd.dispatch(if (precision == .half) &self.get_half[me] else &self.put_full[me], &.{ self.theirs(me, idx, n, precision), to }, std.mem.asBytes(&@as(u32, n / 4)), groupsOf(n, precision));
     }
 
-    /// Publishes everything `put` for exchange `idx`, then waits for the peer's values.
-    pub fn signal(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32) void {
+    /// Tells the CPU when everything `put` for exchange `idx` is in host memory. With `vkCmdSetEvent2` the GPU goes on in
+    /// the meantime, so work recorded between this and `receive` overlaps the transfer.
+    pub fn publish(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32) void {
         const g = &self.gpus[me];
+        if (g.vkCmdSetEvent2) |set| {
+            const b = MemoryBarrier2{ .srcStage = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, .srcAccess = rt.VK_ACCESS_SHADER_WRITE_BIT, .dstStage = HOST_STAGE, .dstAccess = HOST_READ };
+            return set(cmd.buf, self.ready[me][idx], &.{ .memory = &b });
+        }
         const flush = rt.VkMemoryBarrier{ .srcAccessMask = rt.VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = HOST_READ };
         const cs = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         g.ctx.vkCmdPipelineBarrier(cmd.buf, cs, HOST_STAGE, 0, 1, &flush, 0, null, 0, null);
         g.vkCmdSetEvent(cmd.buf, self.ready[me][idx], 0x10000); // ALL_COMMANDS
+    }
+
+    /// Waits for the peer's values of exchange `idx`, but not for earlier work of this GPU.
+    pub fn receive(self: *AllReduce, cmd: *Cmd, me: usize, idx: u32) void {
+        const g = &self.gpus[me];
+        const cs = rt.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         const inval = rt.VkMemoryBarrier{ .srcAccessMask = HOST_WRITE, .dstAccessMask = rt.VK_ACCESS_SHADER_READ_BIT };
         g.vkCmdWaitEvents(cmd.buf, 1, @ptrCast(&self.go[me][idx]), HOST_STAGE, cs, 1, &inval, 0, null, 0, null);
     }
