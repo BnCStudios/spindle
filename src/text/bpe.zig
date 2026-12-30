@@ -536,28 +536,47 @@ fn readStrSlice(bytes: []const u8, pos: *usize) ![]const u8 {
 }
 
 fn skipVal(bytes: []const u8, pos: *usize, vtype: u32) !void {
+    if (pos.* > bytes.len) return error.Truncated;
+    const rem = bytes.len - pos.*;
     switch (vtype) {
-        0, 1, 7 => pos.* += 1,
-        2, 3 => pos.* += 2,
-        4, 5, 6 => pos.* += 4,
-        10, 11, 12 => pos.* += 8,
+        0, 1, 7 => {
+            if (rem < 1) return error.Truncated;
+            pos.* += 1;
+        },
+        2, 3 => {
+            if (rem < 2) return error.Truncated;
+            pos.* += 2;
+        },
+        4, 5, 6 => {
+            if (rem < 4) return error.Truncated;
+            pos.* += 4;
+        },
+        10, 11, 12 => {
+            if (rem < 8) return error.Truncated;
+            pos.* += 8;
+        },
         8 => _ = try readStrSlice(bytes, pos),
         9 => {
             const et = try readU32(bytes, pos);
-            const cnt: usize = @intCast(try readU64(bytes, pos));
-            switch (et) {
-                0, 1, 7 => pos.* += cnt,
-                2, 3 => pos.* += cnt * 2,
-                4, 5, 6 => pos.* += cnt * 4,
-                10, 11, 12 => pos.* += cnt * 8,
-                else => {
-                    for (0..cnt) |_| try skipVal(bytes, pos, et);
-                },
+            const cnt_u64 = try readU64(bytes, pos);
+            const arr_rem = bytes.len - pos.*;
+            const elem_size: ?usize = switch (et) {
+                0, 1, 7 => 1,
+                2, 3 => 2,
+                4, 5, 6 => 4,
+                10, 11, 12 => 8,
+                else => null,
+            };
+            if (elem_size) |sz| {
+                if (cnt_u64 > arr_rem / sz) return error.Truncated;
+                pos.* += @as(usize, @intCast(cnt_u64)) * sz;
+            } else {
+                const cnt: usize = std.math.cast(usize, cnt_u64) orelse return error.Truncated;
+                for (0..cnt) |_| try skipVal(bytes, pos, et);
             }
         },
         else => return error.InvalidValueType,
     }
-    if (pos.* > bytes.len) return error.Truncated;
 }
 
 test "byte table is bijective" {

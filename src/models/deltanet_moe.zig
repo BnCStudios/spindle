@@ -1952,6 +1952,7 @@ pub const Model = struct {
                 const j = for (names[0..n], 0..) |x, j| {
                     if (std.mem.eql(u8, x, label)) break j;
                 } else blk: {
+                    if (n == names.len) continue;
                     names[n] = label;
                     n += 1;
                     break :blk n - 1;
