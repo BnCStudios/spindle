@@ -16,6 +16,10 @@ pub const text = struct {
 pub const server = struct {
     pub const chat = @import("server/chat.zig");
     pub const http = @import("server/server.zig");
+    pub const wire = @import("server/wire.zig");
+    pub const responses = @import("server/responses.zig");
+    pub const anthropic = @import("server/anthropic.zig");
+    pub const ollama = @import("server/ollama.zig");
 };
 pub const audio = struct {
     pub const log_mel = @import("audio/log_mel.zig");
@@ -68,6 +72,10 @@ test {
     _ = text.unicode_class;
     _ = server.chat;
     _ = server.http;
+    _ = server.wire;
+    _ = server.responses;
+    _ = server.anthropic;
+    _ = server.ollama;
     _ = audio.log_mel;
     _ = vk.loader;
     _ = vk.runtime;
