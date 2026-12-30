@@ -140,6 +140,19 @@ const MatrixProperties = extern struct {
 /// Whether one subgroup of 64 lanes can multiply 16x16 matrices of 16-bit floats and add the result to 32-bit floats.
 pub fn hasMatrices(lib: anytype, instance: VkInstance, get: GetProperties2, phys: VkPhysicalDevice) bool {
     if (subgroupSize(get, phys) != 64) return false;
+    const vkEnumExts = lib.lookup(PfnEnumerateDeviceExtensionProperties, "vkEnumerateDeviceExtensionProperties") orelse return false;
+    var exts: [MAX_EXTS]VkExtensionProperties = undefined;
+    var ext_count: u32 = MAX_EXTS;
+    const erc = vkEnumExts(phys, null, &ext_count, &exts);
+    if (erc != VK_SUCCESS and erc != VK_INCOMPLETE) return false;
+    var has_coop = false;
+    var has_sync2 = false;
+    for (exts[0..ext_count]) |*e| {
+        const ename = std.mem.sliceTo(&e.extensionName, 0);
+        if (std.mem.eql(u8, ename, "VK_KHR_cooperative_matrix")) has_coop = true;
+        if (std.mem.eql(u8, ename, "VK_KHR_synchronization2")) has_sync2 = true;
+    }
+    if (!has_coop or !has_sync2) return false;
     const proc = lib.lookup(*const fn (VkInstance, [*:0]const u8) callconv(.c) ?*const anyopaque, "vkGetInstanceProcAddr") orelse return false;
     const query: *const fn (VkPhysicalDevice, *u32, ?[*]MatrixProperties) callconv(.c) i32 = @ptrCast(@alignCast(proc(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") orelse return false));
     var list: [64]MatrixProperties = @splat(.{});

@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A,B] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] |\n  transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A,B] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
         return;
     }
 
@@ -171,11 +171,15 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "transcribe")) {
         if (args.len < 4) {
-            try out.print("usage: spindle transcribe <model.bin> <audio.wav>\n", .{});
+            try out.print("usage: spindle transcribe <model.bin> <audio.wav> [--device N]\n", .{});
             return;
         }
         const model_path = args[2];
         const wav_path = args[3];
+        const dev_idx: ?usize = if (args.len == 4) null else if (args.len == 6 and std.mem.eql(u8, args[4], "--device"))
+            try std.fmt.parseInt(usize, args[5], 10)
+        else
+            return error.InvalidArguments;
 
         const wav_file = try std.Io.Dir.cwd().openFile(io, wav_path, .{});
         defer wav_file.close(io);
@@ -189,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("loading {s} ...\n", .{model_path});
         try out.flush();
         const t0 = std.Io.Timestamp.now(io, .awake);
-        var asr = try spindle.models.encdec_asr.Model.load(gpa, io, model_path, null);
+        var asr = try spindle.models.encdec_asr.Model.load(gpa, io, model_path, dev_idx);
         defer asr.deinit();
         const t1 = std.Io.Timestamp.now(io, .awake);
         const load_ms = t0.durationTo(t1).toMilliseconds();
@@ -211,16 +215,20 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "edit")) {
         if (args.len < 4) {
-            try out.print("usage: spindle edit <model.gguf> <text>\n", .{});
+            try out.print("usage: spindle edit <model.gguf> <text> [--device N]\n", .{});
             return;
         }
         const model_path = args[2];
         const raw_text = args[3];
+        const dev_idx: ?usize = if (args.len == 4) null else if (args.len == 6 and std.mem.eql(u8, args[4], "--device"))
+            try std.fmt.parseInt(usize, args[5], 10)
+        else
+            return error.InvalidArguments;
 
         try out.print("loading {s} ...\n", .{model_path});
         try out.flush();
         const t0 = std.Io.Timestamp.now(io, .awake);
-        var lm = try text_model.Model.load(gpa, io, model_path, null, chat_config);
+        var lm = try text_model.Model.load(gpa, io, model_path, dev_idx, chat_config);
         defer lm.deinit();
         const t1 = std.Io.Timestamp.now(io, .awake);
         try out.print("loaded on {s} in {d} ms\n", .{ lm.ctx.deviceName(), t0.durationTo(t1).toMilliseconds() });
