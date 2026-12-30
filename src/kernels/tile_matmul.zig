@@ -39,17 +39,20 @@ pub fn defs(d: *mm.Defs, o: Options) void {
     d.add("TY", ty);
     // Vectors of `q` and words of `h` per sub-block.
     d.add("NQ", switch (ty) {
-        0...5 => 1,
+        0...5, 10, 11 => 1,
         6 => 2,
         7 => 8,
         else => 4,
     });
     d.add("NH", switch (ty) {
-        0...3 => 2,
+        0...3, 10 => 2,
+        11 => 3,
         4, 6 => 1,
         5 => 4,
         else => 0,
     });
+    // Two-bit payloads: sub-blocks per vector of `q`, as a power of two.
+    d.add("SHARE", @intFromBool(ty > 9));
     d.add("LUT", @intFromBool(o.ty == .iq4_xs or o.ty == .iq4_nl));
 }
 
@@ -111,6 +114,12 @@ pub const source =
     \\#if TY < 4
     \\  return (sb >> 3) * 5 + (k == 0 ? 0 : 1 + ((sb & 7) >> 1));
     \\#endif
+    \\#if TY == 10
+    \\  return (sb >> 3) * 5 + (k == 0 ? 0 : 1 + ((sb & 7) >> 1));
+    \\#endif
+    \\#if TY == 11
+    \\  return (sb >> 3) * 13 + (k == 0 ? 0 : (k == 1 ? 1 + ((sb & 7) >> 1) : 5 + (sb & 7)));
+    \\#endif
     \\#if TY == 5
     \\  return (sb >> 3) * 21 + (k == 0 ? 0 : (k == 1 ? 1 + ((sb & 7) >> 1) : 3 + k + (sb & 7) * 2));
     \\#endif
@@ -160,7 +169,7 @@ pub const source =
     \\#end
     // The next columns are loaded during the products of the present ones.
     \\#rep i NQ
-    \\  uvec4 nq$i = q[row * SUBS * NQ + $i];
+    \\  uvec4 nq$i = q[(row * SUBS * NQ + $i) >> SHARE];
     \\#end
     \\#rep i NH
     \\  uint nh$i = h[place(row * SUBS, $i)];
@@ -176,7 +185,7 @@ pub const source =
     \\    const uint after = min(s + 1, SUBS - 1);
     \\#rep i NQ
     \\    const uvec4 q$i = nq$i;
-    \\    nq$i = q[(row * SUBS + after) * NQ + $i];
+    \\    nq$i = q[((row * SUBS + after) * NQ + $i) >> SHARE];
     \\#end
     \\#rep i NH
     \\    const uint h$i = nh$i;
@@ -240,6 +249,25 @@ pub const source =
     \\#rep n 2
     \\    const vec4 f$p_$n = e$p_$n * A - vec4(B);
     \\#end
+    \\#end
+    \\#endif
+    \\#if TY > 9
+    \\    const uint t0 = (sb & 1) == 0 ? q0.x : q0.z;
+    \\    const uint t1 = (sb & 1) == 0 ? q0.y : q0.w;
+    \\    const vec2 hd = unpackHalf2x16(h0);
+    \\#rep p 4
+    \\    const uint tw$p = $p < 2 ? t0 : t1;
+    \\#if TY == 10
+    \\    const uint hs$p = h1 >> (16 * (sb & 1) + ($p < 2 ? 0 : 8));
+    \\#rep n 2
+    \\    const vec4 f$p_$n = bytes((tw$p >> (4 * ($p & 1) + 2 * $n)) & 0x03030303) * (hd.x * float(hs$p & 15)) - vec4(hd.y * float((hs$p >> 4) & 15));
+    \\#end
+    \\#else
+    \\    const float A$p = hd.x * float(bitfieldExtract(int(h1 >> (16 * (sb & 1) + ($p < 2 ? 0 : 8))), 0, 8));
+    \\#rep n 2
+    \\    const vec4 f$p_$n = (bytes(((tw$p >> (4 * ($p & 1) + 2 * $n)) & 0x03030303) | (((h2 >> (2 * $p + $n)) & 0x01010101) << 2)) - vec4(4.0)) * A$p;
+    \\#end
+    \\#endif
     \\#end
     \\#endif
     \\#if TY == 6

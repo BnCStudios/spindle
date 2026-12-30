@@ -5,6 +5,7 @@ const model_spec = spindle.models.spec;
 const text_model = spindle.models.deltanet_gqa;
 const vk_loader = spindle.vk.loader;
 const gpu_test = @import("gpu_test.zig");
+const bench = @import("bench.zig");
 
 const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
 
@@ -18,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A,B] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] |\n  transcribe <model.bin> <audio.wav> | edit <model.gguf> <text>>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B]] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B]] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
         return;
     }
 
@@ -165,17 +166,21 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, cmd, "bench") or std.mem.eql(u8, cmd, "run")) return @import("bench.zig").main(gpa, io, out, cmd[0] == 'b', args[2..]);
+    if (std.mem.eql(u8, cmd, "bench") or std.mem.eql(u8, cmd, "run")) return bench.main(gpa, io, out, cmd[0] == 'b', args[2..]);
 
     if (std.mem.eql(u8, cmd, "serve")) return serve(gpa, io, out, args[2..]);
 
     if (std.mem.eql(u8, cmd, "transcribe")) {
         if (args.len < 4) {
-            try out.print("usage: spindle transcribe <model.bin> <audio.wav>\n", .{});
+            try out.print("usage: spindle transcribe <model.bin> <audio.wav> [--device N]\n", .{});
             return;
         }
         const model_path = args[2];
         const wav_path = args[3];
+        const dev_idx: ?usize = if (args.len == 4) null else if (args.len == 6 and std.mem.eql(u8, args[4], "--device"))
+            try std.fmt.parseInt(usize, args[5], 10)
+        else
+            return error.InvalidArguments;
 
         const wav_file = try std.Io.Dir.cwd().openFile(io, wav_path, .{});
         defer wav_file.close(io);
@@ -189,7 +194,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("loading {s} ...\n", .{model_path});
         try out.flush();
         const t0 = std.Io.Timestamp.now(io, .awake);
-        var asr = try spindle.models.encdec_asr.Model.load(gpa, io, model_path, null);
+        var asr = try spindle.models.encdec_asr.Model.load(gpa, io, model_path, dev_idx);
         defer asr.deinit();
         const t1 = std.Io.Timestamp.now(io, .awake);
         const load_ms = t0.durationTo(t1).toMilliseconds();
@@ -211,16 +216,20 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "edit")) {
         if (args.len < 4) {
-            try out.print("usage: spindle edit <model.gguf> <text>\n", .{});
+            try out.print("usage: spindle edit <model.gguf> <text> [--device N]\n", .{});
             return;
         }
         const model_path = args[2];
         const raw_text = args[3];
+        const dev_idx: ?usize = if (args.len == 4) null else if (args.len == 6 and std.mem.eql(u8, args[4], "--device"))
+            try std.fmt.parseInt(usize, args[5], 10)
+        else
+            return error.InvalidArguments;
 
         try out.print("loading {s} ...\n", .{model_path});
         try out.flush();
         const t0 = std.Io.Timestamp.now(io, .awake);
-        var lm = try text_model.Model.load(gpa, io, model_path, null, chat_config);
+        var lm = try text_model.Model.load(gpa, io, model_path, dev_idx, chat_config);
         defer lm.deinit();
         const t1 = std.Io.Timestamp.now(io, .awake);
         try out.print("loaded on {s} in {d} ms\n", .{ lm.ctx.deviceName(), t0.durationTo(t1).toMilliseconds() });
@@ -283,10 +292,17 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
         } else if (std.mem.eql(u8, a, "--matrices")) {
             model.matrices = try std.fmt.parseInt(u1, v, 10) != 0;
         } else if (std.mem.eql(u8, a, "--gpus")) {
-            model.gpus = try @import("bench.zig").parseGpus(v);
+            if ((try bench.parseGpus(v, &model.gpus)).len != 2) return error.NeedsTwoAdapters;
         } else return error.InvalidArguments;
     }
-    const m = try spindle.models.deltanet_moe.Model.load(gpa, io, path orelse return error.InvalidArguments, model, out);
+    const file = path orelse return error.InvalidArguments;
+    const arch = try bench.archOf(gpa, io, file);
+    if (arch != .deltanet_moe) {
+        // The server batches several texts and saves their states, which only that engine can do.
+        try out.print("serve supports deltanet_moe models, not {s}{s}\n", .{ arch.name(), if (arch == .dense_swa) "; use run or bench" else "" });
+        return error.UnsupportedArchitecture;
+    }
+    const m = try spindle.models.deltanet_moe.Model.load(gpa, io, file, model, out);
     defer m.deinit();
     try spindle.server.http.run(gpa, io, m, o, out);
 }

@@ -17,6 +17,15 @@ pub const Q2_KBlock = extern struct {
     dmin: f16,
 };
 
+pub const Q3_KBlock = extern struct {
+    /// Upper bit of each element.
+    hmask: [32]u8,
+    /// Lower two bits.
+    qs: [64]u8,
+    scales: [12]u8,
+    d: f16,
+};
+
 pub const Q4_KBlock = extern struct {
     d: f16,
     dmin: f16,
@@ -86,6 +95,7 @@ comptime {
     std.debug.assert(@sizeOf(IQ4_NLBlock) == 18);
     std.debug.assert(@sizeOf(Q8_0Block) == 34);
     std.debug.assert(@sizeOf(Q2_KBlock) == 84);
+    std.debug.assert(@sizeOf(Q3_KBlock) == 110);
     std.debug.assert(@sizeOf(Q4_KBlock) == 144);
     std.debug.assert(@sizeOf(Q5_KBlock) == 176);
     std.debug.assert(@sizeOf(Q6_KBlock) == 210);
@@ -136,6 +146,23 @@ pub fn decodeQ4KScaleMin(j: usize, scales: *const [12]u8) struct { sc: u8, m: u8
         .sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4),
         .m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
     };
+}
+
+/// Signed scale of 16-element group `j` (0..16) of a `Q3_K` block.
+pub fn decodeQ3KScale(j: usize, scales: *const [12]u8) i8 {
+    const low = if (j < 8) scales[j] & 15 else scales[j - 8] >> 4;
+    const high = (scales[8 + j % 4] >> @intCast(2 * (j / 4))) & 3;
+    return @as(i8, @intCast(low | high << 4)) - 32;
+}
+
+/// Two-bit code of element `e` of a `Q2_K` block, and the lower two bits of one of a `Q3_K` block.
+pub fn crumb(qs: *const [64]u8, e: usize) u8 {
+    return (qs[e / 128 * 32 + e % 32] >> @intCast(e % 128 / 32 * 2)) & 3;
+}
+
+/// Three-bit code of element `e` of a `Q3_K` block. The element is `code - 4` times its scale.
+pub fn codeQ3K(b: *const Q3_KBlock, e: usize) u8 {
+    return crumb(&b.qs, e) | ((b.hmask[e % 32] >> @intCast(e / 32)) & 1) << 2;
 }
 
 pub fn dotQ4_KScalar(block: *const Q4_KBlock, x: *const [256]f32) f32 {
@@ -305,6 +332,21 @@ pub fn dequantRow(ty: gguf.GgmlType, src: []const u8, out: []f32) error{Unsuppor
             const b = blockAt(Q8_0Block, src, i);
             for (0..32) |j| out[i * 32 + j] = @as(f32, b.d) * @as(f32, @floatFromInt(b.qs[j]));
         },
+        .q2_k => for (0..out.len / 256) |i| {
+            const b = blockAt(Q2_KBlock, src, i);
+            for (out[i * 256 ..][0..256], 0..) |*o, e| {
+                const s = b.scales[e / 16];
+                const d = @as(f32, b.d) * @as(f32, @floatFromInt(s & 15));
+                o.* = d * @as(f32, @floatFromInt(crumb(&b.qs, e))) - @as(f32, b.dmin) * @as(f32, @floatFromInt(s >> 4));
+            }
+        },
+        .q3_k => for (0..out.len / 256) |i| {
+            const b = blockAt(Q3_KBlock, src, i);
+            for (out[i * 256 ..][0..256], 0..) |*o, e| {
+                const d = @as(f32, b.d) * @as(f32, @floatFromInt(decodeQ3KScale(e / 16, &b.scales)));
+                o.* = d * (@as(f32, @floatFromInt(codeQ3K(&b, e))) - 4);
+            }
+        },
         .q4_k => for (0..out.len / 256) |i| {
             const b = blockAt(Q4_KBlock, src, i);
             for (0..8) |j| {
@@ -381,4 +423,86 @@ test "dequantRow agrees with the per-block dot references" {
     try dequantRow(.iq3_s, std.mem.asBytes(&q3), &w);
     try std.testing.expectEqual(@as(f32, 0.5), w[0]);
     try std.testing.expectEqual(@as(f32, -0.5), w[1]);
+}
+
+test "Q2_K golden values cover both halves, all four shifts and the split scale byte" {
+    var b = Q2_KBlock{ .scales = @splat(0), .qs = @splat(0b11_10_01_00), .d = 0.5, .dmin = 0.25 };
+    // Scale 3 and minimum 2 for the first group, 15 and 15 for the last.
+    b.scales[0] = 0x23;
+    b.scales[15] = 0xff;
+    // The second half starts at byte 32: code 3 for its element 0 only.
+    b.scales[8] = 0x01;
+    b.qs[32] = 0b11;
+    var w: [256]f32 = undefined;
+    try dequantRow(.q2_k, std.mem.asBytes(&b), &w);
+    // The code of a run of 32 elements is its index, so elements 0..16 have code 0.
+    for (w[0..16]) |x| try std.testing.expectEqual(@as(f32, -0.5), x);
+    for (w[16..128]) |x| try std.testing.expectEqual(@as(f32, 0), x);
+    try std.testing.expectEqual(@as(f32, 1.5), w[128]);
+    try std.testing.expectEqual(@as(f32, 0), w[129]);
+    for (w[240..]) |x| try std.testing.expectEqual(@as(f32, 0.5 * 15 * 3 - 0.25 * 15), x);
+}
+
+test "Q3_K golden values cover the scale encoding, the sign offset and every mask bit" {
+    // Scale codes 0, 1, 2, ... 15 with upper bits 0..3: the 6-bit code of group j is j | (j % 4) << 4.
+    var b = Q3_KBlock{ .hmask = undefined, .qs = @splat(0b11_10_01_00), .scales = undefined, .d = 0.5 };
+    for (0..8) |j| b.scales[j] = @intCast(j | (j + 8) << 4);
+    for (0..4) |j| b.scales[8 + j] = @intCast(j * 0b01_01_01_01);
+    for (0..16) |j| try std.testing.expectEqual(@as(i8, @intCast(j + 16 * (j % 4))) - 32, decodeQ3KScale(j, &b.scales));
+    // Mask bit k belongs to elements 32k..32k + 32. It is set for the even runs.
+    b.hmask = @splat(0b01010101);
+    var w: [256]f32 = undefined;
+    try dequantRow(.q3_k, std.mem.asBytes(&b), &w);
+    for (w, 0..) |x, e| {
+        const run = e / 32;
+        const code: f32 = @floatFromInt(run % 4 + if (run % 2 == 0) @as(usize, 4) else 0);
+        const j = e / 16;
+        try std.testing.expectEqual(0.5 * (@as(f32, @floatFromInt(j + 16 * (j % 4))) - 32) * (code - 4), x);
+    }
+}
+
+/// The published reference decoder, which walks the block in memory order.
+fn referenceCrumbs(comptime three: bool, block: anytype, out: *[256]f32) void {
+    var at: usize = 0;
+    var group: usize = 0;
+    var bit: u3 = 0;
+    for (0..2) |half| for (0..4) |j| {
+        for (0..2) |side| {
+            for (0..16) |l| {
+                const low: i32 = (block.qs[half * 32 + side * 16 + l] >> @intCast(2 * j)) & 3;
+                if (three) {
+                    const set = block.hmask[side * 16 + l] & (@as(u8, 1) << bit) != 0;
+                    const s: i32 = decodeQ3KScale(group, &block.scales);
+                    out[at] = @as(f32, block.d) * @as(f32, @floatFromInt(s)) * @as(f32, @floatFromInt(low - if (set) @as(i32, 0) else 4));
+                } else {
+                    const s = block.scales[group];
+                    out[at] = @as(f32, block.d) * @as(f32, @floatFromInt(s & 15)) * @as(f32, @floatFromInt(low)) - @as(f32, block.dmin) * @as(f32, @floatFromInt(s >> 4));
+                }
+                at += 1;
+            }
+            group += 1;
+        }
+        bit +%= 1;
+    };
+}
+
+test "Q2_K and Q3_K agree with the reference decoding order on random blocks" {
+    var prng = std.Random.DefaultPrng.init(23);
+    for (0..32) |_| {
+        var w: [256]f32 = undefined;
+        var ref: [256]f32 = undefined;
+        var two: Q2_KBlock = undefined;
+        prng.random().bytes(std.mem.asBytes(&two));
+        two.d = 0.01;
+        two.dmin = 0.02;
+        try dequantRow(.q2_k, std.mem.asBytes(&two), &w);
+        referenceCrumbs(false, two, &ref);
+        try std.testing.expectEqualSlices(f32, &ref, &w);
+        var three: Q3_KBlock = undefined;
+        prng.random().bytes(std.mem.asBytes(&three));
+        three.d = 0.01;
+        try dequantRow(.q3_k, std.mem.asBytes(&three), &w);
+        referenceCrumbs(true, three, &ref);
+        try std.testing.expectEqualSlices(f32, &ref, &w);
+    }
 }

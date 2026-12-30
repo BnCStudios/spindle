@@ -5,6 +5,8 @@
 //!   - 4-bit (`q4_k`, `iq3_s`, `iq4_xs`, `iq4_nl`): 4 payload words. Byte `b` of word `p` holds element `8p+b%4` in its low
 //!     nibble and `8p+4+b` in its high nibble. `iq3_s` codebook entries are signed odd integers, `2n-15` for a nibble `n`.
 //!   - 6-bit (`q6_k`): the low nibbles as above, the upper two bits in `head`.
+//!   - 2-bit (`q2_k`): 2 payload words. Element `j` is at bit `8 * (j % 4) + 2 * (j / 4 % 4)` of word `j / 16`.
+//!   - 3-bit (`q3_k`): the lower two bits as above, the upper one at bit `8 * (j % 4) + j / 4` of a word in `head`.
 //!   - 8-bit (`q8_0`): 8 payload words, biased by 128 so that the bytes are unsigned.
 //!   - `f32`, `f16`, `bf16`: unchanged, 32/16/16 payload words.
 const std = @import("std");
@@ -29,6 +31,8 @@ pub const Layout = struct {
 
 pub fn layout(ty: Type) ?Layout {
     return switch (ty) {
+        .q2_k => .{ .data = 2, .head = 5, .unit = 256 },
+        .q3_k => .{ .data = 2, .head = 13, .unit = 256 },
         .q4_k, .iq3_s, .iq4_xs => .{ .data = 4, .head = 5, .unit = 256 },
         .iq4_nl => .{ .data = 4, .head = 1, .unit = 64 },
         .q6_k => .{ .data = 4, .head = 21, .unit = 256 },
@@ -55,10 +59,38 @@ fn putNibbles(q: *const [32]u8, out: []u32) void {
     }
 }
 
+/// Bit position of the lower two bits of element `j` of a sub-block in their word, `j / 16`.
+fn crumbShift(j: usize) u5 {
+    return @intCast(8 * (j % 4) + 2 * (j / 4 % 4));
+}
+
 /// Repacks one row slice of `cols` elements (whole native blocks, a multiple of 64 elements).
 pub fn packRow(ty: Type, src: []const u8, cols: usize, data: []u32, head: []u32) error{UnsupportedQuant}!void {
     var q: [32]u8 = undefined;
     switch (ty) {
+        .q2_k => for (0..cols / 256) |i| {
+            const b = at(quant.Q2_KBlock, src, i);
+            const h = head[i * 5 ..][0..5];
+            h[0] = pair(b.d, b.dmin);
+            for (h[1..], 0..) |*w, j| w.* = std.mem.readInt(u32, b.scales[j * 4 ..][0..4], .little);
+            const out = data[i * 16 ..][0..16];
+            @memset(out, 0);
+            for (0..256) |e| out[e / 16] |= @as(u32, quant.crumb(&b.qs, e)) << crumbShift(e % 32);
+        },
+        .q3_k => for (0..cols / 256) |i| {
+            const b = at(quant.Q3_KBlock, src, i);
+            const h = head[i * 13 ..][0..13];
+            h.* = @splat(0);
+            h[0] = pair(b.d, 0);
+            for (0..16) |s| h[1 + s / 4] |= @as(u32, @as(u8, @bitCast(quant.decodeQ3KScale(s, &b.scales)))) << @intCast(8 * (s % 4));
+            const out = data[i * 16 ..][0..16];
+            @memset(out, 0);
+            for (0..256) |e| {
+                const code: u32 = quant.codeQ3K(&b, e);
+                out[e / 16] |= (code & 3) << crumbShift(e % 32);
+                h[5 + e / 32] |= (code >> 2) << @intCast(8 * (e % 4) + e % 32 / 4);
+            }
+        },
         .q4_k => for (0..cols / 256) |i| {
             const b = at(quant.Q4_KBlock, src, i);
             const h = head[i * 5 ..][0..5];
@@ -165,11 +197,24 @@ pub fn unpackRow(ty: Type, cols: usize, data: []const u32, head: []const u32, ou
     for (0..cols) |e| {
         const s = e / 32;
         const j = e % 32;
-        const nib = if (ty == .q8_0 or ty == .f32 or ty == .f16 or ty == .bf16) 0 else f.byte((data[s * 4 + j / 8] >> @intCast(4 * ((j / 4) % 2))) & 0x0f0f0f0f, j % 4);
+        const small = ty == .q2_k or ty == .q3_k;
+        const two: u32 = if (small) (data[e / 16] >> crumbShift(j)) & 3 else 0;
+        const nib = if (small or ty == .q8_0 or ty == .f32 or ty == .f16 or ty == .bf16) 0 else f.byte((data[s * 4 + j / 8] >> @intCast(4 * ((j / 4) % 2))) & 0x0f0f0f0f, j % 4);
         const n: f32 = @floatFromInt(nib);
         const h = if (ty == .q4_k or ty == .iq3_s or ty == .iq4_xs) head[s / 8 * 5 ..] else head;
         const hs = if (ty == .q4_k or ty == .iq3_s or ty == .iq4_xs) h[1 + (s % 8) / 2] >> @intCast(16 * (s % 2)) else 0;
         out[e] = switch (ty) {
+            .q2_k => blk: {
+                const g = head[s / 8 * 5 ..];
+                const sm = f.byte(g[1 + s % 8 / 2], 2 * (s % 2) + j / 16);
+                break :blk f.half(g[0], 0) * @as(f32, @floatFromInt(sm & 15)) * @as(f32, @floatFromInt(two)) - f.half(g[0], 1) * @as(f32, @floatFromInt(sm >> 4));
+            },
+            .q3_k => blk: {
+                const g = head[s / 8 * 13 ..];
+                const sc: i8 = @bitCast(@as(u8, @truncate(f.byte(g[1 + s % 8 / 2], 2 * (s % 2) + j / 16))));
+                const code = two | ((g[5 + s % 8] >> @intCast(8 * (j % 4) + j / 4)) & 1) << 2;
+                break :blk f.half(g[0], 0) * @as(f32, @floatFromInt(sc)) * (@as(f32, @floatFromInt(code)) - 4);
+            },
             .q4_k => f.half(h[0], 0) * @as(f32, @floatFromInt(hs & 63)) * n - f.half(h[0], 1) * @as(f32, @floatFromInt((hs >> 8) & 63)),
             .iq3_s => f.half(h[0], 0) * @as(f32, @floatFromInt(1 + 2 * (hs & 15))) * (2 * n - 15),
             .iq4_xs => f.half(h[0], 0) * (@as(f32, @floatFromInt(hs & 63)) - 32) * @as(f32, @floatFromInt(quant.iq4nl_values[nib])),
@@ -205,6 +250,11 @@ pub fn randomBlocks(ty: Type, r: std.Random, bytes: []u8) void {
             .f32 => std.mem.writeInt(u32, b[0..4], @bitCast(r.float(f32) - 0.5), .little),
             .bf16 => std.mem.writeInt(u16, b[0..2], @truncate(@as(u32, @bitCast(r.float(f32) - 0.5)) >> 16), .little),
             .f16 => Fix.set(b, 0, @floatCast(r.float(f32) - 0.5)),
+            .q2_k => {
+                Fix.set(b, 80, v);
+                Fix.set(b, 82, v * 3);
+            },
+            .q3_k => Fix.set(b, 108, v),
             .q6_k => Fix.set(b, 208, v),
             .q4_k => {
                 Fix.set(b, 0, v);
@@ -215,7 +265,7 @@ pub fn randomBlocks(ty: Type, r: std.Random, bytes: []u8) void {
     }
 }
 
-pub const all_types = [_]Type{ .q4_k, .iq3_s, .iq4_xs, .iq4_nl, .q6_k, .q8_0, .f32, .f16, .bf16 };
+pub const all_types = [_]Type{ .q2_k, .q3_k, .q4_k, .iq3_s, .iq4_xs, .iq4_nl, .q6_k, .q8_0, .f32, .f16, .bf16 };
 
 test "packing is lossless for every kernel type" {
     var prng = std.Random.DefaultPrng.init(11);

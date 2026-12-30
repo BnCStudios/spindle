@@ -52,6 +52,7 @@ const STREAMS = 4 * EMBD;
 const LOW = 256;
 const HK = 8; // key heads per GPU
 const TOPK = 512; // attention blocks
+const KV_ROWS = 512; // key and value rows per GPU
 const HID = 256; // hidden units per GPU of every expert
 /// Largest batch evaluated token by token as far as state and predictions are concerned.
 pub const MAX_TRACK = 8;
@@ -94,7 +95,8 @@ pub const Options = struct {
 const Matrix = struct { data: Span = .{}, head: Span = .{}, ty: Type = .f32 };
 const Hyper = struct { gamma: Span, down: Matrix, up: Matrix };
 const Recurrent = struct { proj: Matrix, rates: Matrix, taps: Span, a_dt: Span, norm: Span, out: Matrix, state: Span, hist: Span };
-const Attention = struct { proj: Matrix, index: Matrix, norm: Span, index_norm: Span, out: Matrix, keys: Span, values: Span, pool: Span, tail: Span };
+/// Queries are a matrix of their own, because files often store them in another format than keys and values.
+const Attention = struct { query: Matrix, kv: Matrix, index: Matrix, norm: Span, index_norm: Span, out: Matrix, keys: Span, values: Span, pool: Span, tail: Span };
 const Ngram = struct { key: Matrix, value: Matrix, norms: Span, taps: Span, hist: Span };
 
 const Block = struct {
@@ -830,11 +832,13 @@ pub const Model = struct {
                     try s.product(2048, d.rates, x, range(w.rates, HK * 4, at, n), .{ .n_tok = n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
                 },
                 .attention => |a| {
-                    try s.product(2048, a.proj, x, range(w.proj, sa.PROJ, at, n), .{ .n_tok = n, .rows = sa.PROJ, .y_stride = sa.PROJ }, 1);
+                    const y = range(w.proj, sa.PROJ, at, n);
+                    try s.product(2048, a.query, x, y, .{ .n_tok = n, .rows = sa.PROJ - KV_ROWS, .y_stride = sa.PROJ }, 1);
+                    try s.product(2048, a.kv, x, y, .{ .n_tok = n, .rows = KV_ROWS, .y_off = sa.PROJ - KV_ROWS, .y_stride = sa.PROJ }, 1);
                     try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
                 },
                 .draft_keys => |a| {
-                    try s.product(2048, a.proj, x, range(w.proj, sa.PROJ, at, n), .{ .n_tok = n, .rows = 512, .row0 = sa.PROJ - 512, .y_off = sa.PROJ - 512, .y_stride = sa.PROJ }, 1);
+                    try s.product(2048, a.kv, x, range(w.proj, sa.PROJ, at, n), .{ .n_tok = n, .rows = KV_ROWS, .y_off = sa.PROJ - KV_ROWS, .y_stride = sa.PROJ }, 1);
                     try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
                 },
                 .experts => |b| {
@@ -1948,6 +1952,7 @@ pub const Model = struct {
                 const j = for (names[0..n], 0..) |x, j| {
                     if (std.mem.eql(u8, x, label)) break j;
                 } else blk: {
+                    if (n == names.len) continue;
                     names[n] = label;
                     n += 1;
                     break :blk n - 1;
@@ -2142,10 +2147,7 @@ const Loader = struct {
         try l.files.read(t, 0, raw);
         const out = try l.arena.alloc(f32, @intCast(try t.info.elementCount()));
         switch (t.info.ggml_type) {
-            .f32 => @memcpy(std.mem.sliceAsBytes(out), raw),
-            .f16 => for (out, 0..) |*o, i| {
-                o.* = @as(f16, @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little)));
-            },
+            .f32, .f16, .bf16 => try quant.dequantRow(t.info.ggml_type, raw, out),
             else => return error.UnsupportedQuant,
         }
         return out;
@@ -2302,10 +2304,11 @@ const Loader = struct {
         const q = try l.tensor("attn_q.weight", &.{ EMBD, 4 * EMBD });
         const k = try l.tensor("attn_k.weight", &.{ EMBD, 512 });
         const v = try l.tensor("attn_v.weight", &.{ EMBD, 512 });
-        const proj = try l.matrix(&.{ q, k, v }, EMBD, 1, &.{
-            .{ .rows = 2 * EMBD, .row = .{ 0, 2 * EMBD } },
-            .{ .src = 1, .rows = 256, .row = .{ 0, 256 } },
-            .{ .src = 2, .rows = 256, .row = .{ 0, 256 } },
+        comptime std.debug.assert(sa.PROJ == 2 * EMBD + KV_ROWS);
+        const query = try l.matrix(&.{q}, EMBD, 1, &.{.{ .rows = 2 * EMBD, .row = .{ 0, 2 * EMBD } }});
+        const kv = try l.matrix(&.{ k, v }, EMBD, 1, &.{
+            .{ .rows = KV_ROWS / 2, .row = .{ 0, KV_ROWS / 2 } },
+            .{ .src = 1, .rows = KV_ROWS / 2, .row = .{ 0, KV_ROWS / 2 } },
         });
         const index = try l.matrix(&.{ try l.tensor("indexer.q_proj.weight", &.{ EMBD, 512 }), try l.tensor("indexer.k_proj.weight", &.{ EMBD, 128 }) }, EMBD, 1, &.{
             .{ .rows = 512, .row = .{ 0, 0 } },
@@ -2315,7 +2318,8 @@ const Loader = struct {
         const norm = try std.mem.concat(l.arena, f32, &.{ try l.floats("attn_q_norm.weight", &.{256}), try l.floats("attn_k_norm.weight", &.{256}) });
         const index_norm = try std.mem.concat(l.arena, f32, &.{ try l.floats("indexer.q_norm.weight", &.{128}), try l.floats("indexer.k_norm.weight", &.{128}) });
         for (b, 0..) |x, g| x.mixer = .{ .attention = .{
-            .proj = proj[g],
+            .query = query[g],
+            .kv = kv[g],
             .index = index[g],
             .out = out[g],
             .norm = try l.put(g, norm),

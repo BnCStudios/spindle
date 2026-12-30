@@ -116,12 +116,15 @@ pub fn typeCode(ty: Type) u32 {
         .f32 => 7,
         .f16 => 8,
         .bf16 => 9,
+        .q2_k => 10,
+        .q3_k => 11,
         else => unreachable,
     };
 }
 
 pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
-    std.debug.assert(subgroup == 32 or subgroup == 64);
+    // Real adapters have 32 or 64 lanes. Software drivers, on which the checks can run too, have fewer.
+    std.debug.assert(std.math.isPowerOfTwo(subgroup) and subgroup >= 4 and subgroup <= 64);
     const subs = o.cols / 32;
     const rp = if (subgroup > subs) subgroup / subs else 1;
     d.add("SG", subgroup);
@@ -142,6 +145,7 @@ pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
     d.add("SWAP", @intFromBool(swapped(o)));
     d.add("TY", typeCode(o.ty));
     d.add("LUT", @intFromBool(o.ty == .iq4_xs or o.ty == .iq4_nl));
+    d.add("FLOATS", @intFromBool(o.ty == .f32 or o.ty == .f16 or o.ty == .bf16));
 }
 
 pub const source =
@@ -178,9 +182,9 @@ pub const source =
     \\#endif
     \\#if LUT
     // Bytes of the shared 16-entry codebook, biased by 127.
-    \\  if (lidx < 16) {
-    \\    const uint lw = lidx < 8 ? (lidx < 4 ? 0x3e2c1700 : 0x75695c4e) : (lidx < 12 ? 0xa5988c80 : 0xf0d8c4b4);
-    \\    lut[lidx] = float((lw >> (8 * (lidx & 3))) & 255) - 127.0;
+    \\  for (uint li = lidx; li < 16; li += LOCAL) {
+    \\    const uint lw = li < 8 ? (li < 4 ? 0x3e2c1700 : 0x75695c4e) : (li < 12 ? 0xa5988c80 : 0xf0d8c4b4);
+    \\    lut[li] = float((lw >> (8 * (li & 3))) & 255) - 127.0;
     \\  }
     \\  barrier();
     \\#endif
@@ -340,6 +344,26 @@ pub const source =
     \\    const vec4 v$m_$b_$p_1 = uintBitsToFloat(uvec4(w$m_$b_$p.z << 16, w$m_$b_$p.z & 0xffff0000, w$m_$b_$p.w << 16, w$m_$b_$p.w & 0xffff0000));
     \\#end
     \\#endif
+    \\#if TY > 9
+    // Two bits per element: a sub-block is half a vector.
+    \\    const uvec4 w$m_$b = q[s$m_$b >> 1];
+    \\    const uint t$m_$b_0 = (s$m_$b & 1) == 0 ? w$m_$b.x : w$m_$b.z;
+    \\    const uint t$m_$b_1 = (s$m_$b & 1) == 0 ? w$m_$b.y : w$m_$b.w;
+    \\#if TY == 11
+    \\    const uint hb$m_$b = (s$m_$b >> 3) * 13;
+    \\    const uint hu$m_$b = h[hb$m_$b + 5 + (s$m_$b & 7)];
+    \\#endif
+    \\#rep p 4
+    \\    const uint tw$m_$b_$p = $p < 2 ? t$m_$b_0 : t$m_$b_1;
+    \\#rep n 2
+    \\#if TY == 10
+    \\    const vec4 v$m_$b_$p_$n = bytes((tw$m_$b_$p >> (4 * ($p & 1) + 2 * $n)) & 0x03030303);
+    \\#else
+    \\    const vec4 v$m_$b_$p_$n = bytes(((tw$m_$b_$p >> (4 * ($p & 1) + 2 * $n)) & 0x03030303) | (((hu$m_$b >> (2 * $p + $n)) & 0x01010101) << 2));
+    \\#endif
+    \\#end
+    \\#end
+    \\#endif
     \\#rep k K
     \\#rep p 2
     \\#rep n 2
@@ -351,7 +375,7 @@ pub const source =
     \\    d$k_$m_$b += dot(v$m_$b_3_0, x$k_$b_3_0);
     \\    d$k_$m_$b += dot(v$m_$b_3_1, x$k_$b_3_1);
     \\#end
-    // Scales: value = A * code - B (separate A for the two halves of a 6-bit sub-block).
+    // Scales: value = A * code - B. The two halves of 2, 3 and 6-bit sub-blocks have scales A and B of their own.
     \\#if TY < 4
     \\    const uint hb$m_$b = (s$m_$b >> 3) * 5;
     \\    const vec2 hd$m_$b = unpackHalf2x16(h[hb$m_$b]);
@@ -381,6 +405,21 @@ pub const source =
     \\    const float A$m_$b = hd$m_$b * float(bitfieldExtract(hs$m_$b, 0, 8));
     \\    const float B$m_$b = hd$m_$b * float(bitfieldExtract(hs$m_$b, 8, 8));
     \\#endif
+    \\#if TY == 10
+    \\    const uint hb$m_$b = (s$m_$b >> 3) * 5;
+    \\    const vec2 hd$m_$b = unpackHalf2x16(h[hb$m_$b]);
+    \\    const uint hs$m_$b = h[hb$m_$b + 1 + ((s$m_$b & 7) >> 1)] >> (16 * (s$m_$b & 1));
+    \\    const float A$m_$b = hd$m_$b.x * float(hs$m_$b & 15);
+    \\    const float B$m_$b = hd$m_$b.x * float((hs$m_$b >> 8) & 15);
+    \\    const float C$m_$b = hd$m_$b.y * float((hs$m_$b >> 4) & 15);
+    \\    const float D$m_$b = hd$m_$b.y * float((hs$m_$b >> 12) & 15);
+    \\#endif
+    \\#if TY == 11
+    \\    const float hd$m_$b = unpackHalf2x16(h[hb$m_$b]).x;
+    \\    const int hs$m_$b = int(h[hb$m_$b + 1 + ((s$m_$b & 7) >> 1)] >> (16 * (s$m_$b & 1)));
+    \\    const float A$m_$b = hd$m_$b * float(bitfieldExtract(hs$m_$b, 0, 8));
+    \\    const float B$m_$b = hd$m_$b * float(bitfieldExtract(hs$m_$b, 8, 8));
+    \\#endif
     // The results must not depend on the token's place `k`, so no choice between products to fuse is left to the compiler.
     \\#rep k K
     \\#if TY < 3
@@ -395,7 +434,13 @@ pub const source =
     \\#if TY == 5
     \\    a$k_$m = fma(B$m_$b, fma(-32.0, sb$k_$b, d$k_$m_$b), fma(A$m_$b, fma(-32.0, sa$k_$b, c$k_$m_$b), a$k_$m));
     \\#endif
-    \\#if TY > 6
+    \\#if TY == 10
+    \\    a$k_$m = fma(-D$m_$b, sb$k_$b, fma(B$m_$b, d$k_$m_$b, fma(-C$m_$b, sa$k_$b, fma(A$m_$b, c$k_$m_$b, a$k_$m))));
+    \\#endif
+    \\#if TY == 11
+    \\    a$k_$m = fma(B$m_$b, fma(-4.0, sb$k_$b, d$k_$m_$b), fma(A$m_$b, fma(-4.0, sa$k_$b, c$k_$m_$b), a$k_$m));
+    \\#endif
+    \\#if FLOATS
     \\    a$k_$m += c$k_$m_$b + d$k_$m_$b;
     \\#endif
     \\#end
