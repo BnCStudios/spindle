@@ -94,11 +94,61 @@ const VkPhysicalDeviceProperties2 = extern struct {
 };
 pub const GetProperties2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(.c) void;
 
+const VkPhysicalDeviceSubgroupProperties = extern struct {
+    sType: u32 = 1000094000,
+    pNext: ?*anyopaque = null,
+    subgroupSize: u32 = 0,
+    supportedStages: u32 = 0,
+    supportedOperations: u32 = 0,
+    quadOperationsInAllStages: u32 = 0,
+};
+
+/// Invocations per compute subgroup unless a pipeline asks for another size.
+/// Nanoseconds per timestamp tick.
+pub fn timestampPeriod(get: GetProperties2, phys: VkPhysicalDevice) f32 {
+    var props = VkPhysicalDeviceProperties2{ .pNext = null };
+    get(phys, &props);
+    return std.mem.bytesToValue(f32, std.mem.asBytes(&props.properties.limits)[424..428]);
+}
+
+pub fn subgroupSize(get: GetProperties2, phys: VkPhysicalDevice) u32 {
+    var sub = VkPhysicalDeviceSubgroupProperties{};
+    var props = VkPhysicalDeviceProperties2{ .pNext = &sub };
+    get(phys, &props);
+    return sub.subgroupSize;
+}
+
 pub fn physicalUuid(get: GetProperties2, phys: VkPhysicalDevice) [16]u8 {
     var id = VkPhysicalDeviceIDProperties{};
     var props = VkPhysicalDeviceProperties2{ .pNext = &id };
     get(phys, &props);
     return id.deviceUUID;
+}
+
+const MatrixProperties = extern struct {
+    sType: u32 = 1000506001,
+    pNext: ?*anyopaque = null,
+    rows: u32 = 0,
+    cols: u32 = 0,
+    depth: u32 = 0,
+    /// Component types of `a * b + c = r`: 0 is FP16, 1 FP32.
+    types: [4]u32 = @splat(0),
+    saturating: u32 = 0,
+    scope: u32 = 0,
+};
+
+/// Whether one subgroup of 64 lanes can multiply 16x16 matrices of 16-bit floats and add the result to 32-bit floats.
+pub fn hasMatrices(lib: anytype, instance: VkInstance, get: GetProperties2, phys: VkPhysicalDevice) bool {
+    if (subgroupSize(get, phys) != 64) return false;
+    const proc = lib.lookup(*const fn (VkInstance, [*:0]const u8) callconv(.c) ?*const anyopaque, "vkGetInstanceProcAddr") orelse return false;
+    const query: *const fn (VkPhysicalDevice, *u32, ?[*]MatrixProperties) callconv(.c) i32 = @ptrCast(@alignCast(proc(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") orelse return false));
+    var list: [64]MatrixProperties = @splat(.{});
+    var n: u32 = list.len;
+    const rc = query(phys, &n, &list);
+    if (rc != VK_SUCCESS and rc != VK_INCOMPLETE) return false;
+    return for (list[0..n]) |p| {
+        if (p.rows == 16 and p.cols == 16 and p.depth == 16 and p.scope == 3 and std.mem.eql(u32, &p.types, &.{ 0, 0, 1, 1 })) break true;
+    } else false;
 }
 
 const PfnCreateInstance = *const fn (*const VkInstanceCreateInfo, ?*const VkAllocationCallbacks, *VkInstance) callconv(.c) i32;
@@ -254,6 +304,7 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
 
 test "64-bit Vulkan loader ABI" {
     if (@sizeOf(usize) != 8) return error.SkipZigTest;
+    try std.testing.expectEqual(56, @sizeOf(MatrixProperties));
     const abi = @import("abi.zig").expect;
     try std.testing.expectEqual(8, @sizeOf(VkInstance));
     try abi(VkApplicationInfo, 48, 8, 0, .{ .sType = 0, .pNext = 8, .pApplicationName = 16, .applicationVersion = 24, .pEngineName = 32, .engineVersion = 40, .apiVersion = 44 });

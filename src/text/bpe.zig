@@ -1,11 +1,23 @@
 //! Pure-Zig byte-level BPE tokenizer loaded directly from GGUF header bytes.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const classOf = @import("unicode_class.zig").classOf;
 
 /// Reserved IDs supplied by the adapter in addition to controls declared in GGUF.
 pub const Config = struct {
     first_special_id: u32 = std.math.maxInt(u32),
     special_ids: []const u32 = &.{},
+    split: Split = .ascii_words,
+    /// A pre-token that is itself a vocabulary entry is emitted without running the merges.
+    whole_chunks: bool = false,
+};
+
+/// How text is cut into pre-tokens before merging.
+pub const Split = enum {
+    /// Letters, digits and punctuation of ASCII; everything else counts as punctuation.
+    ascii_words,
+    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+    unicode_words,
 };
 
 /// Exact bytes-to-unicode mapping (maps all 256 byte values bijectively to printable Unicode codepoints).
@@ -44,6 +56,8 @@ pub const Tokenizer = struct {
     merge_keys: [][]u8,
     special: []bool,
     eos_token_id: ?u32,
+    split: Split = .ascii_words,
+    whole_chunks: bool = false,
 
     /// Stream-parses `tokenizer.ggml.tokens` and `tokenizer.ggml.merges` directly from raw GGUF header bytes.
     pub fn loadFromGgufBytes(gpa: Allocator, header_bytes: []const u8, config: Config) !Tokenizer {
@@ -169,6 +183,8 @@ pub const Tokenizer = struct {
             .merge_keys = ms,
             .special = special,
             .eos_token_id = eos_id,
+            .split = config.split,
+            .whole_chunks = config.whole_chunks,
         };
     }
 
@@ -194,68 +210,120 @@ pub const Tokenizer = struct {
     pub fn encodeInto(self: *const Tokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
         var i: usize = 0;
         while (i < text.len) {
-            const chunk_end = nextPreTokenEnd(text, i);
+            const chunk_end = switch (self.split) {
+                .ascii_words => nextPreTokenEnd(text, i),
+                .unicode_words => nextUnicodeWordEnd(text, i),
+            };
             try self.encodeChunk(gpa, text[i..chunk_end], out);
             i = chunk_end;
         }
     }
 
+    /// Like `encodeInto`, but control-token spellings in `text` become their IDs. Only for trusted, pre-rendered text.
+    pub fn encodeWithControls(self: *const Tokenizer, gpa: Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+        var plain: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            if (text[i] != '<') continue;
+            var best: ?u32 = null;
+            for (self.special, 0..) |reserved, id| if (reserved and std.mem.startsWith(u8, text[i..], self.vocab[id])) {
+                if (self.vocab[id].len > (if (best) |b| self.vocab[b].len else 0)) best = @intCast(id);
+            };
+            const id = best orelse continue;
+            try self.encodeInto(gpa, text[plain..i], out);
+            try out.append(gpa, id);
+            i += self.vocab[id].len - 1;
+            plain = i + 1;
+        }
+        try self.encodeInto(gpa, text[plain..], out);
+    }
+
+    /// The reserved token spelled exactly `text`.
+    pub fn controlId(self: *const Tokenizer, text: []const u8) ?u32 {
+        for (self.special, self.vocab, 0..) |reserved, s, i| if (reserved and std.mem.eql(u8, s, text)) return @intCast(i);
+        return null;
+    }
+
+    const Pair = struct {
+        rank: u32,
+        left: u32,
+        /// End of the right symbol when queued; a mismatch means the pair is stale.
+        end: u32,
+
+        fn order(_: void, a: Pair, b: Pair) std.math.Order {
+            return std.math.order(a.rank, b.rank).differ() orelse std.math.order(a.left, b.left);
+        }
+    };
+
+    /// Merges the lowest-ranked, leftmost pair until none is left.
     fn encodeChunk(self: *const Tokenizer, gpa: Allocator, raw: []const u8, out: *std.ArrayList(u32)) !void {
-        // Convert each raw byte into its Unicode UTF-8 slice.
-        var syms: std.ArrayList([]u8) = .empty;
-        defer {
-            for (syms.items) |s| gpa.free(s);
-            syms.deinit(gpa);
+        // A symbol is a slice of the mapped chunk, identified by its start. `next[start]` is its end.
+        const text = try gpa.alloc(u8, raw.len * 2);
+        defer gpa.free(text);
+        var n: usize = 0;
+        for (raw) |b| n += std.unicode.utf8Encode(TABLES.byte_to_cp[b], text[n..]) catch unreachable;
+        if (self.whole_chunks) if (self.text_to_id.get(text[0..n])) |id| return out.append(gpa, id);
+
+        const next = try gpa.alloc(u32, n + 1);
+        defer gpa.free(next);
+        const prev = try gpa.alloc(u32, n + 1);
+        defer gpa.free(prev);
+        const none = std.math.maxInt(u32);
+        @memset(next, none);
+        prev[0] = none;
+        var key: std.ArrayList(u8) = .empty;
+        defer key.deinit(gpa);
+        var queue: std.PriorityQueue(Pair, void, Pair.order) = .empty;
+        defer queue.deinit(gpa);
+        var at: usize = 0;
+        while (at < n) {
+            const end = at + (std.unicode.utf8ByteSequenceLength(text[at]) catch unreachable);
+            next[at] = @intCast(end);
+            prev[end] = @intCast(at);
+            at = end;
         }
-
-        for (raw) |b| {
-            var u8_buf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(TABLES.byte_to_cp[b], &u8_buf) catch unreachable;
-            try syms.append(gpa, try gpa.dupe(u8, u8_buf[0..n]));
-        }
-
-        // Greedy lowest-rank BPE merge loop.
-        var pair_buf: std.ArrayList(u8) = .empty;
-        defer pair_buf.deinit(gpa);
-
-        while (syms.items.len >= 2) {
-            var best_rank: u32 = std.math.maxInt(u32);
-            var best_idx: ?usize = null;
-            for (0..syms.items.len - 1) |i| {
-                pair_buf.clearRetainingCapacity();
-                try pair_buf.appendSlice(gpa, syms.items[i]);
-                try pair_buf.append(gpa, ' ');
-                try pair_buf.appendSlice(gpa, syms.items[i + 1]);
-                if (self.merges.get(pair_buf.items)) |rank| {
-                    if (rank < best_rank) {
-                        best_rank = rank;
-                        best_idx = i;
-                    }
-                }
+        const add = struct {
+            fn f(t: *const Tokenizer, g: Allocator, q: anytype, k: *std.ArrayList(u8), txt: []const u8, nx: []const u32, left: u32) !void {
+                const mid = nx[left];
+                if (mid == txt.len) return;
+                k.clearRetainingCapacity();
+                try k.appendSlice(g, txt[left..mid]);
+                try k.append(g, ' ');
+                try k.appendSlice(g, txt[mid..nx[mid]]);
+                if (t.merges.get(k.items)) |rank| try q.push(g, .{ .rank = rank, .left = left, .end = nx[mid] });
             }
-            const idx = best_idx orelse break;
-            const merged = try gpa.alloc(u8, syms.items[idx].len + syms.items[idx + 1].len);
-            @memcpy(merged[0..syms.items[idx].len], syms.items[idx]);
-            @memcpy(merged[syms.items[idx].len..], syms.items[idx + 1]);
-            gpa.free(syms.items[idx]);
-            gpa.free(syms.items[idx + 1]);
-            syms.items[idx] = merged;
-            _ = syms.orderedRemove(idx + 1);
+        }.f;
+        at = 0;
+        while (at < n) : (at = next[at]) try add(self, gpa, &queue, &key, text[0..n], next, @intCast(at));
+        while (queue.pop()) |p| {
+            const mid = next[p.left];
+            if (mid == none or mid == n or next[mid] != p.end) continue;
+            // A stale entry can only match if both symbols are unchanged, or the same bytes were regrouped.
+            key.clearRetainingCapacity();
+            try key.appendSlice(gpa, text[p.left..mid]);
+            try key.append(gpa, ' ');
+            try key.appendSlice(gpa, text[mid..p.end]);
+            if (self.merges.get(key.items) != p.rank) continue;
+            next[p.left] = p.end;
+            next[mid] = none;
+            prev[p.end] = p.left;
+            try add(self, gpa, &queue, &key, text[0..n], next, p.left);
+            if (prev[p.left] != none) try add(self, gpa, &queue, &key, text[0..n], next, prev[p.left]);
         }
 
-        for (syms.items) |s| {
+        at = 0;
+        while (at < n) : (at = next[at]) {
+            const s = text[at..next[at]];
             if (self.text_to_id.get(s)) |id| {
                 try out.append(gpa, id);
-            } else {
-                // Fallback: single byte tokens.
-                var k: usize = 0;
-                while (k < s.len) {
-                    const clen = std.unicode.utf8ByteSequenceLength(s[k]) catch 1;
-                    const end = @min(k + clen, s.len);
-                    const bid = self.text_to_id.get(s[k..end]) orelse return error.MissingByteToken;
-                    try out.append(gpa, bid);
-                    k = end;
-                }
+                continue;
+            }
+            // Fallback: single byte tokens.
+            var k: usize = 0;
+            while (k < s.len) {
+                const end = k + (std.unicode.utf8ByteSequenceLength(s[k]) catch unreachable);
+                try out.append(gpa, self.text_to_id.get(s[k..end]) orelse return error.MissingByteToken);
+                k = end;
             }
         }
     }
@@ -264,22 +332,23 @@ pub const Tokenizer = struct {
     pub fn decode(self: *const Tokenizer, gpa: Allocator, tokens: []const u32) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
-        for (tokens) |tok| {
-            if (tok >= self.vocab.len or self.special[tok]) continue;
-            const s = self.vocab[tok];
-            var view = std.unicode.Utf8View.initUnchecked(s);
-            var it = view.iterator();
-            while (it.nextCodepoint()) |cp| {
-                if (cp < TABLES.cp_to_byte.len and TABLES.cp_to_byte[cp] >= 0) {
-                    try out.append(gpa, @intCast(TABLES.cp_to_byte[cp]));
-                } else {
-                    var buf: [4]u8 = undefined;
-                    const n = std.unicode.utf8Encode(cp, &buf) catch continue;
-                    try out.appendSlice(gpa, buf[0..n]);
-                }
+        for (tokens) |tok| try self.appendBytes(gpa, tok, &out);
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// Appends the raw bytes of one token, which may end inside a UTF-8 sequence. Reserved IDs add nothing.
+    pub fn appendBytes(self: *const Tokenizer, gpa: Allocator, tok: u32, out: *std.ArrayList(u8)) !void {
+        if (tok >= self.vocab.len or self.special[tok]) return;
+        var it = std.unicode.Utf8View.initUnchecked(self.vocab[tok]).iterator();
+        while (it.nextCodepoint()) |cp| {
+            if (cp < TABLES.cp_to_byte.len and TABLES.cp_to_byte[cp] >= 0) {
+                try out.append(gpa, @intCast(TABLES.cp_to_byte[cp]));
+            } else {
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &buf) catch continue;
+                try out.appendSlice(gpa, buf[0..n]);
             }
         }
-        return out.toOwnedSlice(gpa);
     }
 };
 
@@ -326,6 +395,63 @@ fn nextPreTokenEnd(text: []const u8, start: usize) usize {
     var e = start + 1;
     while (e < text.len and !isAsciiLetter(text[e]) and !isAsciiDigit(text[e]) and !isSpaceOrTab(text[e]) and text[e] != '\n' and text[e] != '\r') e += 1;
     return e;
+}
+
+const Char = struct {
+    cp: u21,
+    end: usize,
+    word: bool = false,
+    number: bool = false,
+    space: bool = false,
+
+    fn symbol(c: Char) bool {
+        return !c.word and !c.number and !c.space;
+    }
+    fn newline(c: Char) bool {
+        return c.cp == '\n' or c.cp == '\r';
+    }
+};
+
+/// Invalid UTF-8 counts as one symbol per byte.
+fn charAt(text: []const u8, i: usize) ?Char {
+    if (i >= text.len) return null;
+    const n = std.unicode.utf8ByteSequenceLength(text[i]) catch return .{ .cp = 0xfffd, .end = i + 1 };
+    if (i + n > text.len) return .{ .cp = 0xfffd, .end = i + 1 };
+    const cp = std.unicode.utf8Decode(text[i..][0..n]) catch return .{ .cp = 0xfffd, .end = i + 1 };
+    const class = classOf(cp);
+    return .{ .cp = cp, .end = i + n, .word = class == .letter or class == .mark, .number = class == .number, .space = class == .space };
+}
+
+fn nextUnicodeWordEnd(text: []const u8, start: usize) usize {
+    const c = charAt(text, start).?;
+    if (c.cp == '\'') {
+        const rest = text[start + 1 ..];
+        for ([_][]const u8{ "s", "t", "m", "d", "re", "ve", "ll" }) |x| if (std.ascii.startsWithIgnoreCase(rest, x)) return start + 1 + x.len;
+    }
+    const second = charAt(text, c.end);
+    if (c.word or (!c.newline() and !c.number and second != null and second.?.word)) {
+        var e = c.end;
+        while (charAt(text, e)) |x| : (e = x.end) if (!x.word) break;
+        return e;
+    }
+    if (c.number) return c.end;
+    if (c.symbol() or (c.cp == ' ' and second != null and second.?.symbol())) {
+        var e = c.end;
+        while (charAt(text, e)) |x| : (e = x.end) if (!x.symbol()) break;
+        while (e < text.len and (text[e] == '\n' or text[e] == '\r')) e += 1;
+        return e;
+    }
+    var e = start;
+    var last = start;
+    var after_newline: usize = 0;
+    while (charAt(text, e)) |x| : (e = x.end) {
+        if (!x.space) break;
+        if (x.newline()) after_newline = x.end;
+        last = e;
+    }
+    if (after_newline > 0) return after_newline;
+    // A run of spaces leaves its last one to the following word.
+    return if (e < text.len and last > start) last else e;
 }
 
 fn readU32(bytes: []const u8, pos: *usize) !u32 {
@@ -380,6 +506,18 @@ test "byte table is bijective" {
         const cp = TABLES.byte_to_cp[i];
         try std.testing.expectEqual(@as(i16, @intCast(i)), TABLES.cp_to_byte[cp]);
     }
+}
+
+test "unicode word splitting" {
+    const text = "Za\u{17c}\u{f3}\u{142}\u{107} g\u{119}\u{15b}l  x+=1;\r\n\u{1F642} caf\u{e9}\u{2019}s 12 won't I'LL \t\n\n  end \xff ";
+    const want = [_][]const u8{ "Za\u{17c}\u{f3}\u{142}\u{107}", " g\u{119}\u{15b}l", " ", " x", "+=", "1", ";\r\n", "\u{1F642}", " caf\u{e9}", "\u{2019}s", " ", "1", "2", " won", "'t", " I", "'LL", " \t\n\n", " ", " end", " \xff", " " };
+    var i: usize = 0;
+    for (want) |w| {
+        const e = nextUnicodeWordEnd(text, i);
+        try std.testing.expectEqualStrings(w, text[i..e]);
+        i = e;
+    }
+    try std.testing.expectEqual(text.len, i);
 }
 
 fn writeTestString(w: *std.Io.Writer, s: []const u8) !void {

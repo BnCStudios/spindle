@@ -182,6 +182,9 @@ pub const KvEntry = struct {
     str_len: u16 = 0,
     bool_array: BoolArray = .{},
     array_len: u64 = 0,
+    array_type: ValueType = .array,
+    /// Byte offset of the first element in the parsed header.
+    array_at: usize = 0,
 
     pub const ValueTag = enum {
         uint,
@@ -291,6 +294,35 @@ pub const Header = struct {
         const e = self.findKv(k) orelse return null;
         if (e.tag != .bool_array) return null;
         return e.bool_array.items[0..e.bool_array.len];
+    }
+
+    /// Reads a scalar integer array out of `bytes`, the buffer this header was parsed from.
+    pub fn readIntArray(self: *const Header, bytes: []const u8, k: []const u8, out: []u64) ParseError!?[]u64 {
+        const e = self.findKv(k) orelse return null;
+        const size: usize = switch (e.array_type) {
+            .uint32, .int32 => 4,
+            .uint64, .int64 => 8,
+            else => return null,
+        };
+        if (e.array_len > out.len) return error.Overflow;
+        const n: usize = @intCast(e.array_len);
+        if (e.array_at > bytes.len or bytes.len - e.array_at < n * size) return error.Truncated;
+        for (out[0..n], 0..) |*o, i| {
+            const at = bytes[e.array_at + i * size ..];
+            const negative = switch (e.array_type) {
+                .int32 => std.mem.readInt(i32, at[0..4], .little) < 0,
+                .int64 => std.mem.readInt(i64, at[0..8], .little) < 0,
+                else => false,
+            };
+            if (negative) return error.Overflow;
+            o.* = if (size == 4) std.mem.readInt(u32, at[0..4], .little) else std.mem.readInt(u64, at[0..8], .little);
+        }
+        return out[0..n];
+    }
+
+    pub fn findTensor(self: *const Header, wanted: []const u8) ?*const TensorInfo {
+        for (self.tensors[0..self.tensor_len]) |*t| if (std.mem.eql(u8, t.name(), wanted)) return t;
+        return null;
     }
 
     pub fn totalTensorBytes(self: *const Header) ParseError!u64 {
@@ -482,6 +514,8 @@ pub fn parseInto(bytes: []const u8, out: *Header) ParseError!void {
                 const elem_vt: ValueType = @fromBackingInt(@intCast(try r.readInt(u32)));
                 const count_u64 = try r.readInt(u64);
                 const count = std.math.cast(usize, count_u64) orelse return error.Truncated;
+                entry.array_type = elem_vt;
+                entry.array_at = r.pos;
                 if (elem_vt == .bool_ and count <= MAX_BOOL_ARRAY) {
                     entry.tag = .bool_array;
                     entry.bool_array.len = count;

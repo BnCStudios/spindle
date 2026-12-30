@@ -45,12 +45,13 @@ The compute runtime targets **Vulkan 1.2 with SPIR-V 1.5**. It loads `vulkan-1.d
 
 ### Source layout
 
-- [`src/format/`](src/format/) parses GGUF v3 headers and GGML speech model files and provides quantized block layouts and CPU reference kernels.
-- [`src/text/bpe.zig`](src/text/bpe.zig) loads byte-level BPE from GGUF. [`src/audio/log_mel.zig`](src/audio/log_mel.zig) extracts log-Mel features from 16 kHz mono audio.
-- [`src/vk/`](src/vk/) probes devices, manages compute resources and emits SPIR-V.
-- [`src/kernels/`](src/kernels/) groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation.
-- [`src/models/`](src/models/) contains architecture metadata and TP=2 planning in `spec.zig`, encoder-decoder ASR in `encdec_asr.zig` and hybrid text generation in `deltanet_gqa.zig`.
-- [`src/root.zig`](src/root.zig) exports these six namespaces. [`src/main.zig`](src/main.zig) implements the CLI.
+- [`src/format/`](src/format/) parses GGUF v3 headers, looks up tensors across shards (`shards.zig`), reads GGML speech model files and provides quantized block layouts and CPU reference kernels.
+- [`src/text/bpe.zig`](src/text/bpe.zig) loads byte-level BPE from GGUF. [`src/text/sampler.zig`](src/text/sampler.zig) picks tokens. [`src/audio/log_mel.zig`](src/audio/log_mel.zig) extracts log-Mel features from 16 kHz mono audio.
+- [`src/vk/`](src/vk/) probes devices, manages compute resources, emits SPIR-V, compiles the shader language in `sl.zig` and exchanges data between two GPUs (`tp.zig`).
+- [`src/kernels/`](src/kernels/) groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation. The packed batch kernels cover matrix products, expert routing, hyper-connections, n-gram gates, indexed attention and the draft block.
+- [`src/models/`](src/models/) contains architecture metadata and TP=2 planning in `spec.zig`, encoder-decoder ASR in `encdec_asr.zig`, hybrid text generation in `deltanet_gqa.zig` and the two-GPU mixture-of-experts runtime in `deltanet_moe.zig`.
+- [`src/server/`](src/server/) implements the OpenAI-compatible HTTP server. [`src/bench.zig`](src/bench.zig) implements `bench` and `run`.
+- [`src/root.zig`](src/root.zig) exports these namespaces. [`src/main.zig`](src/main.zig) implements the CLI.
 
 ## Verify
 
@@ -62,9 +63,9 @@ zig build test --summary all
 .\zig-out\bin\spindle.exe dump-spv shaders
 ```
 
-For dual-GPU verification, match each run's UUID to the corresponding entry in `devices` and confirm that the two UUIDs differ. Without `--device`, the runtime prefers a discrete adapter with the most device-local memory. Each run uses a fixed seed and checks 21 shaders against CPU references, including 32 recurrent steps.
+For dual-GPU verification, match each run's UUID to the corresponding entry in `devices` and confirm that the two UUIDs differ. Without `--device`, the runtime prefers a discrete adapter with the most device-local memory. Each run uses a fixed seed and checks 21 shaders and the packed batch kernels against CPU references, including 32 recurrent steps.
 
-`dump-spv` writes those same 21 modules without opening a Vulkan device. To validate a fresh dump with SPIRV-Tools in PowerShell, run
+`dump-spv` writes the 21 single-token modules without opening a Vulkan device. To validate a fresh dump with SPIRV-Tools in PowerShell, run
 
 ```powershell
 Get-ChildItem shaders -Filter *.spv | ForEach-Object {
@@ -72,6 +73,24 @@ Get-ChildItem shaders -Filter *.spv | ForEach-Object {
     if ($LASTEXITCODE) { throw $_.Name }
 }
 ```
+
+## Serve a model on two GPUs
+
+```powershell
+.\zig-out\bin\spindle.exe serve model-00001-of-00002.gguf --port 18089 --alias my-model --reasoning-budget 768
+.\zig-out\bin\spindle.exe bench model-00001-of-00002.gguf --pp 512,8192 -n 64 --profile
+.\zig-out\bin\spindle.exe run model-00001-of-00002.gguf --prompt "The capital of France is" -n 32
+```
+
+`serve`, `bench` and `run` need two different Vulkan adapters with 16 GiB each. Pass the first shard; the others are found next to it. The default address is `127.0.0.1:18089`, the default context is 16,384 tokens, and `/health` answers once the model is loaded.
+
+- Endpoints: `/health`, `/v1/models`, `/v1/chat/completions` and `/v1/completions`, with streaming, tool calls, stop strings, sampling options and usage counts.
+- Up to four requests run at the same time, others wait in arrival order. The next tokens of all running requests share one batch, which loads the weights once for all of them. Prompts take turns with these batches. An answer does not depend on what else is running; `bench --parallel` with several `--file` arguments checks that. With `--sequences 1`, requests run one at a time. A request can lower the server's `--reasoning-budget` with `reasoning_budget`. Shared prompt prefixes are reused from the last four conversations (`--sequences`), or fewer if RAM plus pagefile run short. The load message reports the number.
+- Decoding is speculative: a next-token draft block in the model file and repeated text supply guesses, which are checked several at a time. The output is the same as without. If the answer will resemble a known text, such as the last answer about the same file, send that text as `"prediction": {"type": "content", "content": "..."}` for more guesses. `--draft 0` and `--lookup 0` turn either off. `bench --file prompt.txt` compares speed and output with token-by-token decoding.
+- Prompts are evaluated in batches of up to 1024 tokens. Batches of 96 or more use `VK_KHR_cooperative_matrix` where both GPUs have it. Its FP16 rounding can turn near ties in the text that follows; `--matrices 0` uses FP32 products instead, and `bench --file prompt.txt --parity` measures the difference from token-by-token evaluation.
+- The GPUs wait for each other between command buffers, which the CPU submits one by one (`--sync submit`). `--sync event` uses events that the CPU sets while command buffers already wait for them. That decodes about 1.5 times as fast on RDNA3 under Windows, where each submission takes 55 µs, but Vulkan forbids it (`VUID-vkSetEvent-event-09543`), so a driver update may break it. Check it first with `tp-test`.
+- `response_format` other than text, forced `tool_choice` and `n > 1` return status 400.
+- Windows counts GPU memory against the commit limit. Loading fails with `OutOfDeviceMemory` if RAM plus pagefile cannot cover the GPU memory of both cards.
 
 ## Contributing
 
