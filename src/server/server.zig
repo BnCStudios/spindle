@@ -89,17 +89,17 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
     }
 }
 
-const READ_TIMEOUT_SECONDS: i64 = 30;
+const READ_TIMEOUT_MS: i64 = 30 * 1000;
 
-/// Buffered socket reader backed by `Io.net.Socket.receiveTimeout` so idle
-/// clients return `error.ReadFailed` cleanly without tripping POSIX `EAGAIN`.
+/// Buffered socket reader that races `net_read` against a deadline via `Io.Select`
+/// so idle clients return `error.ReadFailed` cleanly on Windows, Linux, and macOS.
 const TimedReader = struct {
     io: Io,
     stream: Io.net.Stream,
     interface: Io.Reader,
-    timeout: Io.Timeout,
+    timeout: Io.Duration,
 
-    fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_s: i64) TimedReader {
+    fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_ms: i64) TimedReader {
         return .{
             .io = io,
             .stream = stream,
@@ -109,18 +109,46 @@ const TimedReader = struct {
                 .seek = 0,
                 .end = 0,
             },
-            .timeout = .{ .duration = .{ .raw = .fromSeconds(timeout_s), .clock = .awake } },
+            .timeout = .fromMilliseconds(timeout_ms),
         };
+    }
+
+    fn doRead(io: Io, handle: Io.net.Socket.Handle, buf: []u8) (Io.Operation.NetRead.Error || Io.Cancelable)!Io.net.Stream.ReadResult {
+        var iov = [_][]u8{buf};
+        const res = try io.operate(.{ .net_read = .{
+            .socket_handle = handle,
+            .data = &iov,
+        } });
+        return res.net_read;
+    }
+
+    fn doTimeout(io: Io, duration: Io.Duration) Io.Cancelable!void {
+        try Io.sleep(io, duration, .awake);
     }
 
     fn streamImpl(io_r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
         const self: *TimedReader = @alignCast(@fieldParentPtr("interface", io_r));
         var buf: [4096]u8 = undefined;
         const max = limit.minInt(buf.len);
-        const msg = self.stream.socket.receiveTimeout(self.io, buf[0..max], self.timeout) catch return error.ReadFailed;
-        if (msg.data.len == 0) return error.EndOfStream;
-        try w.writeAll(msg.data);
-        return msg.data.len;
+        const Outcome = union(enum) {
+            read: (Io.Operation.NetRead.Error || Io.Cancelable)!Io.net.Stream.ReadResult,
+            timeout: Io.Cancelable!void,
+        };
+        var select_buf: [2]Outcome = undefined;
+        var select: Io.Select(Outcome) = .init(self.io, &select_buf);
+        defer select.cancelDiscard();
+        select.concurrent(.read, doRead, .{ self.io, self.stream.socket.handle, buf[0..max] }) catch return error.ReadFailed;
+        select.concurrent(.timeout, doTimeout, .{ self.io, self.timeout }) catch return error.ReadFailed;
+        const outcome = select.await() catch return error.ReadFailed;
+        switch (outcome) {
+            .timeout => return error.ReadFailed,
+            .read => |r| {
+                const read_res = r catch return error.ReadFailed;
+                if (read_res.data_len == 0) return error.EndOfStream;
+                try w.writeAll(buf[0..read_res.data_len]);
+                return read_res.data_len;
+            },
+        }
     }
 };
 
@@ -131,7 +159,7 @@ fn connection(s: *Server, stream: Io.net.Stream) void {
     }
     var in_buf: [32 << 10]u8 = undefined;
     var out_buf: [16 << 10]u8 = undefined;
-    var reader: TimedReader = .init(stream, s.io, &in_buf, READ_TIMEOUT_SECONDS);
+    var reader: TimedReader = .init(stream, s.io, &in_buf, READ_TIMEOUT_MS);
     var writer = stream.writer(s.io, &out_buf);
     var http: std.http.Server = .init(&reader.interface, &writer.interface);
     while (http.reader.state == .ready) {
@@ -824,4 +852,33 @@ test "overlapping stop strings truncate at the earliest match" {
         try std.testing.expect(try g.release(true));
         try std.testing.expectEqualStrings("", g.content.items);
     }
+}
+
+test "TimedReader reads data and times out cleanly on idle loopback TCP" {
+    const t = std.testing;
+    const io = t.io;
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+
+    const server_stream = try listener.accept(io);
+    defer server_stream.close(io);
+
+    var send_buf: [16]u8 = undefined;
+    var cw = client.writer(io, &send_buf);
+    try cw.interface.writeAll("ping");
+    try cw.interface.flush();
+
+    var in_buf: [64]u8 = undefined;
+    var reader: TimedReader = .init(server_stream, io, &in_buf, 50);
+    var got: [4]u8 = undefined;
+    try reader.interface.readSliceAll(&got);
+    try t.expectEqualStrings("ping", &got);
+
+    // No more bytes sent; idle read must time out with error.ReadFailed rather than hanging or panicking.
+    var extra: [1]u8 = undefined;
+    try t.expectError(error.ReadFailed, reader.interface.readSliceAll(&extra));
 }
