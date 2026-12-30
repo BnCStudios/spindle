@@ -141,7 +141,7 @@ const MatrixProperties = extern struct {
 pub fn hasMatrices(lib: anytype, instance: VkInstance, get: GetProperties2, phys: VkPhysicalDevice) bool {
     if (subgroupSize(get, phys) != 64) return false;
     const proc = lib.lookup(*const fn (VkInstance, [*:0]const u8) callconv(.c) ?*const anyopaque, "vkGetInstanceProcAddr") orelse return false;
-    const query: *const fn (VkPhysicalDevice, *u32, ?[*]MatrixProperties) callconv(.c) i32 = @ptrCast(proc(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") orelse return false);
+    const query: *const fn (VkPhysicalDevice, *u32, ?[*]MatrixProperties) callconv(.c) i32 = @ptrCast(@alignCast(proc(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") orelse return false));
     var list: [64]MatrixProperties = @splat(.{});
     var n: u32 = list.len;
     const rc = query(phys, &n, &list);
