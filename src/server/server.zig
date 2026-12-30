@@ -67,8 +67,10 @@ const Server = struct {
     counter: std.atomic.Value(u64) = .init(1),
     lock: Io.Mutex = .init,
     turn: Io.Condition = .init,
-    tickets: u64 = 0,
-    finished: u64 = 0,
+    active: u32 = 0,
+    queued: u32 = 0,
+    next_ticket: u64 = 0,
+    serving_ticket: u64 = 0,
     draining: std.atomic.Value(bool) = .init(false),
     /// One request at a time, under `lock`.
     log: *Io.Writer,
@@ -78,17 +80,22 @@ const Server = struct {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         if (s.draining.load(.acquire)) return error.ShuttingDown;
-        if (s.tickets - s.finished >= MAX_QUEUE) return error.Busy;
-        const mine = s.tickets;
-        s.tickets += 1;
-        while (mine >= s.finished + s.model.places) {
+        if (s.active + s.queued >= MAX_QUEUE) return error.Busy;
+        const mine = s.next_ticket;
+        s.next_ticket += 1;
+        s.queued += 1;
+        while (s.active >= s.model.places or mine != s.serving_ticket) {
             if (s.draining.load(.acquire)) {
-                s.finished += 1;
+                s.queued -= 1;
+                if (mine == s.serving_ticket) s.serving_ticket += 1;
                 s.turn.broadcast(s.io);
                 return error.ShuttingDown;
             }
             s.turn.waitUncancelable(s.io, &s.lock);
         }
+        s.queued -= 1;
+        s.serving_ticket += 1;
+        s.active += 1;
     }
     fn beginDrain(s: *Server) void {
         s.lock.lockUncancelable(s.io);
@@ -96,10 +103,15 @@ const Server = struct {
         s.draining.store(true, .release);
         s.turn.broadcast(s.io);
     }
+    fn activeCount(s: *Server) u32 {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        return s.active;
+    }
     fn release(s: *Server) void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        s.finished += 1;
+        s.active -= 1;
         s.turn.broadcast(s.io);
     }
 };
@@ -114,10 +126,19 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
     defer listener.deinit(io);
     try log.print("listening on http://{s}:{d} as {s}\n", .{ o.host, o.port, o.alias });
     try log.flush();
-    while (!shutdown_requested.load(.acquire)) {
+    var drain_deadline: ?i64 = null;
+    while (true) {
+        if (shutdown_requested.load(.acquire)) {
+            if (drain_deadline == null) {
+                s.beginDrain();
+                drain_deadline = Io.Timestamp.now(io, .awake).toMilliseconds() + 8_000;
+            }
+            if (Io.Timestamp.now(io, .awake).toMilliseconds() >= drain_deadline.?) break;
+            if (s.activeCount() == 0) break;
+        }
         if (builtin.os.tag == .linux and !waitReadable(listener.socket.handle, 100)) continue;
         const stream = listener.accept(io) catch |e| {
-            if (shutdown_requested.load(.acquire)) break;
+            if (shutdown_requested.load(.acquire) and s.activeCount() == 0) break;
             std.debug.print("accept: {s}\n", .{@errorName(e)});
             Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
             continue;
@@ -134,12 +155,17 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
         };
         t.detach();
     }
-    s.beginDrain();
-    const drain_deadline = Io.Timestamp.now(io, .awake).toMilliseconds() + 8_000;
-    while (s.connections.load(.acquire) > 0 and Io.Timestamp.now(io, .awake).toMilliseconds() < drain_deadline) {
+    const final_deadline = drain_deadline orelse (Io.Timestamp.now(io, .awake).toMilliseconds() + 1_000);
+    while (s.connections.load(.acquire) > 0 and Io.Timestamp.now(io, .awake).toMilliseconds() < final_deadline) {
         Io.sleep(io, .fromMilliseconds(25), .awake) catch break;
     }
-    try log.print("shutdown complete (remaining connections={d})\n", .{s.connections.load(.acquire)});
+    const remaining = s.connections.load(.acquire);
+    if (remaining > 0) {
+        try log.print("shutdown timeout with {d} connection(s) still active; exiting without tearing down model\n", .{remaining});
+        try log.flush();
+        std.process.exit(1);
+    }
+    try log.print("shutdown complete\n", .{});
     try log.flush();
 }
 
