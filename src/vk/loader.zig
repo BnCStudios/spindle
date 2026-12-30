@@ -111,11 +111,53 @@ pub fn timestampPeriod(get: GetProperties2, phys: VkPhysicalDevice) f32 {
     return std.mem.bytesToValue(f32, std.mem.asBytes(&props.properties.limits)[424..428]);
 }
 
-pub fn subgroupSize(get: GetProperties2, phys: VkPhysicalDevice) u32 {
+pub const SubgroupInfo = struct {
+    size: u32 = 0,
+    supported_stages: u32 = 0,
+    supported_operations: u32 = 0,
+};
+
+pub fn subgroupInfo(get: GetProperties2, phys: VkPhysicalDevice) SubgroupInfo {
     var sub = VkPhysicalDeviceSubgroupProperties{};
     var props = VkPhysicalDeviceProperties2{ .pNext = &sub };
     get(phys, &props);
-    return sub.subgroupSize;
+    return .{
+        .size = sub.subgroupSize,
+        .supported_stages = sub.supportedStages,
+        .supported_operations = sub.supportedOperations,
+    };
+}
+
+pub fn subgroupSize(get: GetProperties2, phys: VkPhysicalDevice) u32 {
+    return subgroupInfo(get, phys).size;
+}
+
+const VkPhysicalDeviceExternalMemoryHostPropertiesEXT = extern struct {
+    sType: u32 = 1000178002,
+    pNext: ?*anyopaque = null,
+    minImportedHostPointerAlignment: u64 = 0,
+};
+
+pub fn minHostImportAlignment(get: GetProperties2, phys: VkPhysicalDevice) u64 {
+    var host = VkPhysicalDeviceExternalMemoryHostPropertiesEXT{};
+    var props = VkPhysicalDeviceProperties2{ .pNext = &host };
+    get(phys, &props);
+    return host.minImportedHostPointerAlignment;
+}
+
+pub fn hasExtension(lib: anytype, phys: VkPhysicalDevice, name: []const u8) bool {
+    const vkEnumExts = lib.lookup(PfnEnumerateDeviceExtensionProperties, "vkEnumerateDeviceExtensionProperties") orelse return false;
+    var ext_count: u32 = 0;
+    if (vkEnumExts(phys, null, &ext_count, null) != VK_SUCCESS or ext_count == 0) return false;
+    var exts: [MAX_EXTS]VkExtensionProperties = undefined;
+    var ext_got: u32 = @intCast(@min(@as(usize, ext_count), MAX_EXTS));
+    const erc = vkEnumExts(phys, null, &ext_got, &exts);
+    if (erc != VK_SUCCESS and erc != VK_INCOMPLETE) return false;
+    for (exts[0..ext_got]) |*ext| {
+        const ez = std.mem.indexOfScalar(u8, &ext.extensionName, 0) orelse ext.extensionName.len;
+        if (std.mem.eql(u8, ext.extensionName[0..ez], name)) return true;
+    }
+    return false;
 }
 
 pub fn physicalUuid(get: GetProperties2, phys: VkPhysicalDevice) [16]u8 {
@@ -137,9 +179,37 @@ const MatrixProperties = extern struct {
     scope: u32 = 0,
 };
 
+fn MatrixFeatureBits(comptime n: usize) type {
+    return extern struct { sType: u32, pNext: ?*anyopaque = null, bits: [n]u32 = @splat(0) };
+}
+
+const VkPhysicalDeviceFeatures2 = extern struct {
+    sType: u32 = 1000059000,
+    pNext: ?*anyopaque = null,
+    features: [55]u32 = @splat(0),
+};
+
+const GetFeatures2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures2) callconv(.c) void;
+
+/// Whether all five feature bits required by `Context.initOpts` for cooperative matrices are supported.
+pub fn hasMatrixFeatures(lib: anytype, phys: VkPhysicalDevice) bool {
+    const get_features = lib.lookup(GetFeatures2, "vkGetPhysicalDeviceFeatures2") orelse return false;
+    var sync2 = MatrixFeatureBits(1){ .sType = 1000314007 };
+    var matrix = MatrixFeatureBits(2){ .sType = 1000506000, .pNext = &sync2 };
+    var model = MatrixFeatureBits(3){ .sType = 1000211000, .pNext = &matrix };
+    var float16 = MatrixFeatureBits(2){ .sType = 1000082000, .pNext = &model };
+    var storage16 = MatrixFeatureBits(4){ .sType = 1000083000, .pNext = &float16 };
+    var f2 = VkPhysicalDeviceFeatures2{ .pNext = &storage16 };
+    get_features(phys, &f2);
+    return storage16.bits[0] != 0 and float16.bits[0] != 0 and model.bits[0] != 0 and matrix.bits[0] != 0 and sync2.bits[0] != 0;
+}
+
 /// Whether one subgroup of 64 lanes can multiply 16x16 matrices of 16-bit floats and add the result to 32-bit floats.
 pub fn hasMatrices(lib: anytype, instance: VkInstance, get: GetProperties2, phys: VkPhysicalDevice) bool {
     if (subgroupSize(get, phys) != 64) return false;
+    if (!hasExtension(lib, phys, "VK_KHR_cooperative_matrix")) return false;
+    if (!hasExtension(lib, phys, "VK_KHR_synchronization2")) return false;
+    if (!hasMatrixFeatures(lib, phys)) return false;
     const proc = lib.lookup(*const fn (VkInstance, [*:0]const u8) callconv(.c) ?*const anyopaque, "vkGetInstanceProcAddr") orelse return false;
     const query: *const fn (VkPhysicalDevice, *u32, ?[*]MatrixProperties) callconv(.c) i32 = @ptrCast(@alignCast(proc(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") orelse return false));
     var list: [64]MatrixProperties = @splat(.{});
@@ -169,6 +239,13 @@ pub const DeviceInfo = struct {
     driver_version: u32 = 0,
     vram_mib: u64 = 0,
     has_coopmat: bool = false,
+    has_coopmat_usable: bool = false,
+    has_sync2: bool = false,
+    has_ext_mem_host: bool = false,
+    min_host_import_align: u64 = 0,
+    subgroup_size: u32 = 0,
+    subgroup_stages: u32 = 0,
+    subgroup_ops: u32 = 0,
     has_fp16_int8: bool = false,
     has_int_dot: bool = false,
     has_subgroup_size_ctrl: bool = false,
@@ -291,12 +368,20 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
                     const ez = std.mem.indexOfScalar(u8, &ext.extensionName, 0) orelse ext.extensionName.len;
                     const ename = ext.extensionName[0..ez];
                     if (std.mem.eql(u8, ename, "VK_KHR_cooperative_matrix")) info.has_coopmat = true;
+                    if (std.mem.eql(u8, ename, "VK_KHR_synchronization2")) info.has_sync2 = true;
+                    if (std.mem.eql(u8, ename, "VK_EXT_external_memory_host")) info.has_ext_mem_host = true;
                     if (std.mem.eql(u8, ename, "VK_KHR_shader_float16_int8")) info.has_fp16_int8 = true;
                     if (std.mem.eql(u8, ename, "VK_KHR_shader_integer_dot_product")) info.has_int_dot = true;
                     if (std.mem.eql(u8, ename, "VK_EXT_subgroup_size_control")) info.has_subgroup_size_ctrl = true;
                 }
             }
         }
+        const sub = subgroupInfo(get2, devs[i]);
+        info.subgroup_size = sub.size;
+        info.subgroup_stages = sub.supported_stages;
+        info.subgroup_ops = sub.supported_operations;
+        if (info.has_ext_mem_host) info.min_host_import_align = minHostImportAlignment(get2, devs[i]);
+        info.has_coopmat_usable = info.has_coopmat and info.has_sync2 and hasMatrices(&lib, instance, get2, devs[i]);
         out[i] = info;
     }
     return got;

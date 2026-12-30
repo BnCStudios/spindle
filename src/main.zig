@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
             const maj = d.api_version >> 22;
             const min = (d.api_version >> 12) & 0x3FF;
             try out.print(
-                "  [{d}] {s} uuid={s} ({s}, {d} MiB VRAM, vk {d}.{d}) coopmat={} fp16_int8={} int_dot={} subgroup_ctrl={}\n",
+                "  [{d}] {s} uuid={s} ({s}, {d} MiB VRAM, vk {d}.{d}) subgroup={d} ops=0x{x} ext_mem_host={} min_host_align={d} coopmat_ext={} coopmat_usable={} sync2={} fp16_int8={} int_dot={} subgroup_ctrl={}\n",
                 .{
                     i,
                     d.name(),
@@ -49,7 +49,13 @@ pub fn main(init: std.process.Init) !void {
                     d.vram_mib,
                     maj,
                     min,
+                    d.subgroup_size,
+                    d.subgroup_ops,
+                    d.has_ext_mem_host,
+                    d.min_host_import_align,
                     d.has_coopmat,
+                    d.has_coopmat_usable,
+                    d.has_sync2,
                     d.has_fp16_int8,
                     d.has_int_dot,
                     d.has_subgroup_size_ctrl,
@@ -68,8 +74,21 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "tp-test")) {
-        const ids = [2]usize{ if (args.len > 2) try std.fmt.parseInt(usize, args[2], 10) else 0, if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 1 };
-        return gpu_test.allReduce(gpa, io, out, ids);
+        var ids = [2]usize{ 0, 1 };
+        var id_count: usize = 0;
+        var sync: spindle.vk.tp.Sync = .submit;
+        var ai: usize = 2;
+        while (ai < args.len) : (ai += 1) {
+            if (std.mem.eql(u8, args[ai], "--sync")) {
+                ai += 1;
+                if (ai >= args.len) return error.InvalidArguments;
+                sync = std.meta.stringToEnum(spindle.vk.tp.Sync, args[ai]) orelse return error.InvalidArguments;
+            } else if (id_count < 2) {
+                ids[id_count] = try std.fmt.parseInt(usize, args[ai], 10);
+                id_count += 1;
+            } else return error.InvalidArguments;
+        }
+        return gpu_test.allReduce(gpa, io, out, ids, sync);
     }
 
     if (std.mem.eql(u8, cmd, "tokenize")) {

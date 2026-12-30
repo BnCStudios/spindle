@@ -642,6 +642,7 @@ pub const Context = struct {
         var exts: [3][*:0]const u8 = undefined;
         var n_ext: u32 = 0;
         if (opts.import_host_memory) {
+            if (!loader.hasExtension(&lib, phys, "VK_EXT_external_memory_host")) return error.VulkanFailed;
             exts[n_ext] = "VK_EXT_external_memory_host";
             n_ext += 1;
         }
