@@ -89,29 +89,49 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
     }
 }
 
-fn setReceiveTimeout(handle: Io.net.Socket.Handle, seconds: u32) void {
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) {
-        const ms: u32 = seconds * 1000;
-        const ws = struct {
-            extern "ws2_32" fn setsockopt(s: std.os.windows.ws2_32.SOCKET, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
+const READ_TIMEOUT_SECONDS: i64 = 30;
+
+/// Buffered socket reader backed by `Io.net.Socket.receiveTimeout` so idle
+/// clients return `error.ReadFailed` cleanly without tripping POSIX `EAGAIN`.
+const TimedReader = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    interface: Io.Reader,
+    timeout: Io.Timeout,
+
+    fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_s: i64) TimedReader {
+        return .{
+            .io = io,
+            .stream = stream,
+            .interface = .{
+                .vtable = &.{ .stream = streamImpl },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(timeout_s), .clock = .awake } },
         };
-        _ = ws.setsockopt(handle, 0xffff, 0x1006, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
-    } else if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
-        const tv = std.posix.timeval{ .sec = @intCast(seconds), .usec = 0 };
-        std.posix.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
     }
-}
+
+    fn streamImpl(io_r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const self: *TimedReader = @alignCast(@fieldParentPtr("interface", io_r));
+        var buf: [4096]u8 = undefined;
+        const max = limit.minInt(buf.len);
+        const msg = self.stream.socket.receiveTimeout(self.io, buf[0..max], self.timeout) catch return error.ReadFailed;
+        if (msg.data.len == 0) return error.EndOfStream;
+        try w.writeAll(msg.data);
+        return msg.data.len;
+    }
+};
 
 fn connection(s: *Server, stream: Io.net.Stream) void {
     defer {
         stream.close(s.io);
         _ = s.connections.fetchSub(1, .acq_rel);
     }
-    setReceiveTimeout(stream.socket.handle, 30);
     var in_buf: [32 << 10]u8 = undefined;
     var out_buf: [16 << 10]u8 = undefined;
-    var reader = stream.reader(s.io, &in_buf);
+    var reader: TimedReader = .init(stream, s.io, &in_buf, READ_TIMEOUT_SECONDS);
     var writer = stream.writer(s.io, &out_buf);
     var http: std.http.Server = .init(&reader.interface, &writer.interface);
     while (http.reader.state == .ready) {
