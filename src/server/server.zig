@@ -245,6 +245,12 @@ const Fields = struct {
     }
 };
 
+fn parseMaxTokens(f: Fields, is_chat: bool) !usize {
+    const unlimited: f64 = 1e9;
+    const raw = try f.number(if (f.get("max_completion_tokens") != null) "max_completion_tokens" else "max_tokens", if (is_chat) unlimited else 16, -1, unlimited);
+    return @intFromFloat(@trunc(if (raw < 0) unlimited else raw));
+}
+
 fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem: *chat.Problem) !Job {
     const root = std.json.parseFromSliceLeaky(Value, arena, body, .{}) catch {
         problem.text = "the request body is not valid JSON";
@@ -264,7 +270,7 @@ fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem:
     var job = Job{
         .chat = is_chat,
         .ids = undefined,
-        .max_tokens = @trunc(try f.number(if (f.get("max_completion_tokens") != null) "max_completion_tokens" else "max_tokens", if (is_chat) unlimited else 16, -1, unlimited)),
+        .max_tokens = try parseMaxTokens(f, is_chat),
         .sampling = .{
             .temperature = @floatCast(try f.number("temperature", 1, 0, 100)),
             .top_k = @trunc(try f.number("top_k", 20, 0, unlimited)),
@@ -444,18 +450,19 @@ const Generation = struct {
 
     /// Releases decoded text up to the first stop string. Returns true if one was found.
     fn release(g: *Generation, last: bool) !bool {
-        var text = g.pending.items;
-        if (!g.thinking) for (g.job.stop) |stop| if (std.mem.indexOf(u8, text, stop)) |at| {
-            text = text[0..at];
-            var first = text;
-            for (g.job.stop) |other| if (std.mem.indexOf(u8, first, other)) |b| {
-                first = first[0..b];
+        const text = g.pending.items;
+        if (!g.thinking) {
+            var earliest: ?usize = null;
+            for (g.job.stop) |stop| if (std.mem.indexOf(u8, text, stop)) |at| {
+                earliest = if (earliest) |prev| @min(prev, at) else at;
             };
-            const safe = try validUtf8(g.arena, first);
-            g.pending.clearRetainingCapacity();
-            try g.emit(safe);
-            return true;
-        };
+            if (earliest) |at| {
+                const safe = try validUtf8(g.arena, text[0..at]);
+                g.pending.clearRetainingCapacity();
+                try g.emit(safe);
+                return true;
+            }
+        }
         var n = text.len;
         if (!last) {
             n = completeUtf8(text);
@@ -744,4 +751,42 @@ test "partial characters are held back" {
     try std.testing.expectEqual(4, completeUtf8("a\xe2\x82\xac"));
     try std.testing.expectEqual(0, completeUtf8("\xf0\x9f\x99"));
     try std.testing.expectEqual(1, completeUtf8("\xff"));
+}
+
+test "negative max_tokens maps to unlimited without crashing" {
+    const t = std.testing;
+    for ([_][]const u8{ "{\"max_tokens\":-1}", "{\"max_completion_tokens\":-1}" }) |body| {
+        const parsed = try std.json.parseFromSlice(Value, t.allocator, body, .{});
+        defer parsed.deinit();
+        var problem = chat.Problem{};
+        const f = Fields{ .o = parsed.value.object, .problem = &problem };
+        try t.expectEqual(@as(usize, 1_000_000_000), try parseMaxTokens(f, true));
+    }
+    const parsed0 = try std.json.parseFromSlice(Value, t.allocator, "{\"max_tokens\":0}", .{});
+    defer parsed0.deinit();
+    var problem0 = chat.Problem{};
+    const f0 = Fields{ .o = parsed0.value.object, .problem = &problem0 };
+    try t.expectEqual(@as(usize, 0), try parseMaxTokens(f0, true));
+}
+
+test "overlapping stop strings truncate at the earliest match" {
+    for ([_][2][]const u8{ .{ "bc", "abc" }, .{ "abc", "bc" } }) |stops| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var job: Job = undefined;
+        job.stop = &stops;
+        job.stream = false;
+        job.chat = true;
+        var g: Generation = undefined;
+        g.arena = a;
+        g.job = &job;
+        g.thinking = false;
+        g.pending = .empty;
+        g.content = .empty;
+        g.reasoning = .empty;
+        try g.pending.appendSlice(a, "abc");
+        try std.testing.expect(try g.release(true));
+        try std.testing.expectEqualStrings("", g.content.items);
+    }
 }

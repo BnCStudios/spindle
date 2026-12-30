@@ -275,7 +275,11 @@ pub fn parseCall(arena: Allocator, text: []const u8, tools: []const Value) !?Cal
     while (true) {
         rest = std.mem.trimStart(u8, rest, " \t\r\n");
         const p = "<parameter=";
-        if (std.mem.startsWith(u8, rest, "</function>")) break;
+        if (std.mem.startsWith(u8, rest, "</function>")) {
+            rest = rest["</function>".len..];
+            if (std.mem.trim(u8, rest, " \t\r\n").len != 0) return null;
+            break;
+        }
         if (!std.mem.startsWith(u8, rest, p)) return null;
         const e = std.mem.indexOfScalar(u8, rest, '>') orelse return null;
         const key = rest[p.len..e];
@@ -324,6 +328,7 @@ test "tool call markup becomes typed JSON arguments" {
     try std.testing.expectEqualStrings("grep", c.name);
     try std.testing.expectEqualStrings("{\"q\":\"12\\n\\\"x\\\"\",\"n\":7}", c.arguments);
     try std.testing.expectEqual(null, try parseCall(a, "<function=grep>\n<parameter=q>\nunfinished", tools.array.items));
+    try std.testing.expectEqual(null, try parseCall(a, "<function=grep>\n<parameter=q>\na\n</parameter>\n</function>\n<function=grep>\n<parameter=q>\nb\n</parameter>\n</function>", tools.array.items));
     try std.testing.expectEqualStrings("{}", (try parseCall(a, "<function=f>\n</function>", &.{})).?.arguments);
 }
 

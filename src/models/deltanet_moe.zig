@@ -368,6 +368,12 @@ pub const Model = struct {
         self.embed_type = emb_t.info.ggml_type;
         self.table_type = table_t.info.ggml_type;
 
+        self.input = try tp.HostMem.alloc(INPUT_BYTES);
+        errdefer self.input.free();
+        self.host_logits = try tp.HostMem.alloc(self.n_slot * self.n_vocab * 4);
+        errdefer self.host_logits.free();
+        self.host_picks = try tp.HostMem.alloc(2 * MAX_STREAMS * PICK_BYTES);
+        errdefer self.host_picks.free();
         self.gpus[0] = try tp.Gpu.init(gpa, opts.gpus[0]);
         errdefer self.gpus[0].deinit();
         self.gpus[1] = try tp.Gpu.init(gpa, opts.gpus[1]);
@@ -377,12 +383,6 @@ pub const Model = struct {
         // Large batches are sent as FP16 (see `Recorder.precision`), the streams of one token as FP32.
         self.ar = try tp.AllReduce.init(gpa, &self.gpus, @max(MAX_BATCH * EMBD * 2, MAX_TRACK * EMBD * 4, STREAMS * 4), 4 * n_blocks + 5);
         errdefer self.ar.deinit();
-        self.input = try tp.HostMem.alloc(INPUT_BYTES);
-        errdefer self.input.free();
-        self.host_logits = try tp.HostMem.alloc(self.n_slot * self.n_vocab * 4);
-        errdefer self.host_logits.free();
-        self.host_picks = try tp.HostMem.alloc(2 * MAX_STREAMS * PICK_BYTES);
-        errdefer self.host_picks.free();
         self.embeddings = try .open(io, &files, emb_t);
         errdefer self.embeddings.map.destroy(io);
         self.table = try .open(io, &files, table_t);
@@ -411,11 +411,21 @@ pub const Model = struct {
         errdefer self.cache.deinit(gpa);
         try loader.run(opts.loaders);
         for (&self.gpus) |*g| g.freeStage();
+        var rec_cmds: usize = 0;
+        errdefer {
+            var k: usize = 0;
+            for (&self.recordings) |*r| for (&r.cmd) |*c| {
+                if (k >= rec_cmds) break;
+                c.deinit();
+                k += 1;
+            };
+        }
         for (&self.recordings, 0..) |*r, i| {
             r.* = .{ .cmd = undefined };
             for (&r.cmd, &self.gpus) |*c, *g| {
                 c.* = try tp.Cmd.init(g, .{ .max_sets = if (i < DRAFTS) 4096 else 256, .profile = opts.profile });
                 c.how = opts.sync;
+                rec_cmds += 1;
             }
         }
         try self.reset();
@@ -1168,7 +1178,7 @@ pub const Model = struct {
 
     /// Turns cooperative matrices on or off, if the GPUs have them.
     pub fn useTiles(self: *Model, on: bool) void {
-        self.tiles = on;
+        self.tiles = on and self.gpus[0].ctx.matrices and self.gpus[1].ctx.matrices;
         for (&self.recordings) |*r| r.shape = null;
     }
 
@@ -1585,20 +1595,29 @@ pub const Model = struct {
             }
             g.* = .{};
         }
+        var assigned: [MAX_STREAMS]usize = @splat(1);
+        var committed = false;
+        errdefer if (!committed) {
+            for (set, assigned[0..set.len]) |s, k| s.n = k;
+        };
         const drafts = try self.guess(set, limit);
         var runs: [MAX_STREAMS]Run = undefined;
         var total: usize = 0;
         {
             self.gate.lockUncancelable(self.io);
             defer self.gate.unlock(self.io);
-            for (set, runs[0..set.len]) |s, *r| {
-                for (s.slots[1..s.n]) |*x| x.* = self.takeSlot();
-                r.* = s.run(s.toks[0..s.n]);
-                total += s.n;
+            for (set, runs[0..set.len], assigned[0..set.len]) |s, *r, *a| {
                 // Appending cannot fail once the batch is done.
                 try self.tokens(s.seq).ensureUnusedCapacity(self.gpa, 1);
+                for (s.slots[1..s.n]) |*x| {
+                    x.* = self.takeSlot();
+                    a.* += 1;
+                }
+                r.* = s.run(s.toks[0..s.n]);
+                total += s.n;
             }
         }
+        committed = true;
         try self.step(runs[0..set.len], .each);
         for (set) |s| {
             s.guesses.texts = set.len;
