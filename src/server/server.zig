@@ -3,6 +3,7 @@
 //! Each connection has its own thread. Up to `Model.places` requests are generated at the same time, others wait in arrival
 //! order; `/health` and `/v1/models` answer immediately. Prompt prefixes shared with earlier requests are reused through
 //! state checkpoints.
+const builtin = @import("builtin");
 const std = @import("std");
 const engine = @import("../models/deltanet_moe.zig");
 const sampler = @import("../text/sampler.zig");
@@ -10,6 +11,33 @@ const chat = @import("chat.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Io = std.Io;
+
+var shutdown_requested: std.atomic.Value(bool) = .init(false);
+
+fn onShutdownSignal(_: std.os.linux.SIG) callconv(.c) void {
+    shutdown_requested.store(true, .release);
+}
+
+fn installSignalHandlers() void {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    const act: linux.Sigaction = .{
+        .handler = .{ .handler = onShutdownSignal },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(.TERM, &act, null);
+    _ = linux.sigaction(.INT, &act, null);
+}
+
+fn waitReadable(fd: std.posix.fd_t, timeout_ms: i32) bool {
+    if (builtin.os.tag != .linux) return true;
+    const linux = std.os.linux;
+    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&fds, 1, timeout_ms);
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return false;
+    return (fds[0].revents & linux.POLL.IN) != 0;
+}
 
 pub const Options = struct {
     host: []const u8 = "127.0.0.1",
@@ -39,8 +67,11 @@ const Server = struct {
     counter: std.atomic.Value(u64) = .init(1),
     lock: Io.Mutex = .init,
     turn: Io.Condition = .init,
-    tickets: u64 = 0,
-    finished: u64 = 0,
+    active: u32 = 0,
+    queued: u32 = 0,
+    next_ticket: u64 = 0,
+    serving_ticket: u64 = 0,
+    draining: std.atomic.Value(bool) = .init(false),
     /// One request at a time, under `lock`.
     log: *Io.Writer,
 
@@ -48,20 +79,46 @@ const Server = struct {
     fn acquire(s: *Server) !void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        if (s.tickets - s.finished >= MAX_QUEUE) return error.Busy;
-        const mine = s.tickets;
-        s.tickets += 1;
-        while (mine >= s.finished + s.model.places) s.turn.waitUncancelable(s.io, &s.lock);
+        if (s.draining.load(.acquire)) return error.ShuttingDown;
+        if (s.active + s.queued >= MAX_QUEUE) return error.Busy;
+        const mine = s.next_ticket;
+        s.next_ticket += 1;
+        s.queued += 1;
+        while (s.active >= s.model.places or mine != s.serving_ticket) {
+            if (s.draining.load(.acquire)) {
+                s.queued -= 1;
+                if (mine == s.serving_ticket) s.serving_ticket += 1;
+                s.turn.broadcast(s.io);
+                return error.ShuttingDown;
+            }
+            s.turn.waitUncancelable(s.io, &s.lock);
+        }
+        s.queued -= 1;
+        s.serving_ticket += 1;
+        s.active += 1;
+    }
+    fn beginDrain(s: *Server) void {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        s.draining.store(true, .release);
+        s.turn.broadcast(s.io);
+    }
+    fn activeCount(s: *Server) u32 {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        return s.active;
     }
     fn release(s: *Server) void {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
-        s.finished += 1;
+        s.active -= 1;
         s.turn.broadcast(s.io);
     }
 };
 
 pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Writer) !void {
+    shutdown_requested.store(false, .release);
+    installSignalHandlers();
     var s = Server{ .gpa = gpa, .io = io, .model = model, .o = o, .controls = try .find(&model.tok), .log = log };
     try model.warmUp();
     const address = try Io.net.IpAddress.parseIp4(o.host, o.port);
@@ -69,8 +126,19 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
     defer listener.deinit(io);
     try log.print("listening on http://{s}:{d} as {s}\n", .{ o.host, o.port, o.alias });
     try log.flush();
+    var drain_deadline: ?i64 = null;
     while (true) {
+        if (shutdown_requested.load(.acquire)) {
+            if (drain_deadline == null) {
+                s.beginDrain();
+                drain_deadline = Io.Timestamp.now(io, .awake).toMilliseconds() + 8_000;
+            }
+            if (Io.Timestamp.now(io, .awake).toMilliseconds() >= drain_deadline.?) break;
+            if (s.activeCount() == 0) break;
+        }
+        if (builtin.os.tag == .linux and !waitReadable(listener.socket.handle, 100)) continue;
         const stream = listener.accept(io) catch |e| {
+            if (shutdown_requested.load(.acquire) and s.activeCount() == 0) break;
             std.debug.print("accept: {s}\n", .{@errorName(e)});
             Io.sleep(io, .fromMilliseconds(50), .awake) catch {};
             continue;
@@ -87,6 +155,18 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
         };
         t.detach();
     }
+    const final_deadline = drain_deadline orelse (Io.Timestamp.now(io, .awake).toMilliseconds() + 1_000);
+    while (s.connections.load(.acquire) > 0 and Io.Timestamp.now(io, .awake).toMilliseconds() < final_deadline) {
+        Io.sleep(io, .fromMilliseconds(25), .awake) catch break;
+    }
+    const remaining = s.connections.load(.acquire);
+    if (remaining > 0) {
+        try log.print("shutdown timeout with {d} connection(s) still active; exiting without tearing down model\n", .{remaining});
+        try log.flush();
+        std.process.exit(1);
+    }
+    try log.print("shutdown complete\n", .{});
+    try log.flush();
 }
 
 fn connection(s: *Server, stream: Io.net.Stream) void {
@@ -133,8 +213,15 @@ fn route(s: *Server, req: *std.http.Server.Request) !void {
     const target = req.head.target;
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
     const get = req.head.method == .GET or req.head.method == .HEAD;
-    if (std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz")) {
+    if (std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/healthz")) {
         if (!get) return replyError(arena, req, .method_not_allowed, "use GET");
+        return reply(req, .ok, "{\"status\":\"ok\"}");
+    }
+    if (std.mem.eql(u8, path, "/readyz")) {
+        if (!get) return replyError(arena, req, .method_not_allowed, "use GET");
+        if (s.draining.load(.acquire) or shutdown_requested.load(.acquire)) {
+            return reply(req, .service_unavailable, "{\"status\":\"draining\"}");
+        }
         return reply(req, .ok, "{\"status\":\"ok\"}");
     }
     if (std.mem.eql(u8, path, "/v1/models")) {
@@ -164,7 +251,7 @@ fn route(s: *Server, req: *std.http.Server.Request) !void {
     };
     if (job.ids.len >= s.model.opts.context) return replyError(arena, req, .bad_request, try std.fmt.allocPrint(arena, "the prompt has {d} tokens, which exceeds the context size of {d}", .{ job.ids.len, s.model.opts.context }));
 
-    s.acquire() catch return replyError(arena, req, .service_unavailable, "too many queued requests");
+    s.acquire() catch |e| return replyError(arena, req, .service_unavailable, if (e == error.ShuttingDown) "server shutting down" else "too many queued requests");
     defer s.release();
     var g = Generation{ .s = s, .arena = arena, .job = &job, .req = req, .id = s.counter.fetchAdd(1, .monotonic), .created = now(s.io) };
     if (job.stream) try g.open();
