@@ -517,6 +517,10 @@ pub const Model = struct {
         const EmbPc = extern struct { d: u32, tok: u32, pos: u32 };
         const CopyPc = extern struct { d: u32, pos: u32 };
 
+        // Coalesce encoder layers into a single batch when cancellation is unused,
+        // or chunk every 8 layers to avoid per-layer submit/fence stalls.
+        const chunk: usize = if (opts.cancelled == null) self.enc_layers.len else 8;
+        var batch_open = true;
         try self.ctx.beginBatch();
         const c1_pc: ConvPc = .{ .c_in = n_mels, .c_out = d_audio, .t_in = mel.N_FRAMES, .t_out = mel.N_FRAMES, .stride = 1, .in_layout = 0 };
         try self.ctx.dispatch(&self.pipes.conv1d_f16, &.{ &self.mel_buf, &self.conv1_w, &self.conv1_b, &self.enc_c1 }, std.mem.asBytes(&c1_pc), (d_audio + 63) / 64, mel.N_FRAMES, 1);
@@ -524,11 +528,15 @@ pub const Model = struct {
         try self.ctx.dispatch(&self.pipes.conv1d_f16, &.{ &self.enc_c1, &self.conv2_w, &self.conv2_b, &self.enc_x }, std.mem.asBytes(&c2_pc), (d_audio + 63) / 64, t_enc, 1);
         const enc_elems: u32 = t_enc * d_audio;
         try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.enc_x, &self.enc_pos }, std.mem.asBytes(&enc_elems), (enc_elems + 63) / 64, 1, 1);
-        try self.ctx.endBatch();
 
-        for (self.enc_layers) |*l| {
-            if (opts.cancelled) |cf| if (cf.load(.acquire)) return error.Canceled;
-            try self.ctx.beginBatch();
+        for (self.enc_layers, 0..) |*l, li| {
+            if (opts.cancelled != null and li > 0 and li % chunk == 0) {
+                try self.ctx.endBatch();
+                batch_open = false;
+                if (opts.cancelled.?.load(.acquire)) return error.Canceled;
+                try self.ctx.beginBatch();
+                batch_open = true;
+            }
             const ln_pc: LnPc = .{ .rows = t_enc, .d = d_audio, .eps = eps };
             try self.ctx.dispatch(&self.pipes.layernorm, &.{ &self.enc_x, &l.attn_ln_w, &l.attn_ln_b, &self.enc_n }, std.mem.asBytes(&ln_pc), (t_enc + 63) / 64, 1, 1);
             const qkv_pc: LinPc = .{ .m = t_enc, .n = d_audio, .k = d_audio, .has_bias = 1 };
@@ -549,10 +557,9 @@ pub const Model = struct {
             const f2_pc: LinPc = .{ .m = t_enc, .n = d_audio, .k = n_ff, .has_bias = 1 };
             try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_ff, &l.mlp2_w, &l.mlp2_b, &self.enc_proj }, std.mem.asBytes(&f2_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
             try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.enc_x, &self.enc_proj }, std.mem.asBytes(&enc_elems), (enc_elems + 63) / 64, 1, 1);
-            try self.ctx.endBatch();
         }
 
-        try self.ctx.beginBatch();
+        if (!batch_open) try self.ctx.beginBatch();
         const ln_post_pc: LnPc = .{ .rows = t_enc, .d = d_audio, .eps = eps };
         try self.ctx.dispatch(&self.pipes.layernorm, &.{ &self.enc_x, &self.enc_ln_w, &self.enc_ln_b, &self.enc_n }, std.mem.asBytes(&ln_post_pc), (t_enc + 63) / 64, 1, 1);
         // 3. Precompute cross-attention K and V for all decoder layers once.
