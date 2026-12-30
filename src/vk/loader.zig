@@ -179,11 +179,37 @@ const MatrixProperties = extern struct {
     scope: u32 = 0,
 };
 
+fn MatrixFeatureBits(comptime n: usize) type {
+    return extern struct { sType: u32, pNext: ?*anyopaque = null, bits: [n]u32 = @splat(0) };
+}
+
+const VkPhysicalDeviceFeatures2 = extern struct {
+    sType: u32 = 1000059000,
+    pNext: ?*anyopaque = null,
+    features: [55]u32 = @splat(0),
+};
+
+const GetFeatures2 = *const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures2) callconv(.c) void;
+
+/// Whether all five feature bits required by `Context.initOpts` for cooperative matrices are supported.
+pub fn hasMatrixFeatures(lib: anytype, phys: VkPhysicalDevice) bool {
+    const get_features = lib.lookup(GetFeatures2, "vkGetPhysicalDeviceFeatures2") orelse return false;
+    var sync2 = MatrixFeatureBits(1){ .sType = 1000314007 };
+    var matrix = MatrixFeatureBits(2){ .sType = 1000506000, .pNext = &sync2 };
+    var model = MatrixFeatureBits(3){ .sType = 1000211000, .pNext = &matrix };
+    var float16 = MatrixFeatureBits(2){ .sType = 1000082000, .pNext = &model };
+    var storage16 = MatrixFeatureBits(4){ .sType = 1000083000, .pNext = &float16 };
+    var f2 = VkPhysicalDeviceFeatures2{ .pNext = &storage16 };
+    get_features(phys, &f2);
+    return storage16.bits[0] != 0 and float16.bits[0] != 0 and model.bits[0] != 0 and matrix.bits[0] != 0 and sync2.bits[0] != 0;
+}
+
 /// Whether one subgroup of 64 lanes can multiply 16x16 matrices of 16-bit floats and add the result to 32-bit floats.
 pub fn hasMatrices(lib: anytype, instance: VkInstance, get: GetProperties2, phys: VkPhysicalDevice) bool {
     if (subgroupSize(get, phys) != 64) return false;
     if (!hasExtension(lib, phys, "VK_KHR_cooperative_matrix")) return false;
     if (!hasExtension(lib, phys, "VK_KHR_synchronization2")) return false;
+    if (!hasMatrixFeatures(lib, phys)) return false;
     const proc = lib.lookup(*const fn (VkInstance, [*:0]const u8) callconv(.c) ?*const anyopaque, "vkGetInstanceProcAddr") orelse return false;
     const query: *const fn (VkPhysicalDevice, *u32, ?[*]MatrixProperties) callconv(.c) i32 = @ptrCast(@alignCast(proc(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") orelse return false));
     var list: [64]MatrixProperties = @splat(.{});

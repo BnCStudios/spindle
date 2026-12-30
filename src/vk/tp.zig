@@ -881,7 +881,35 @@ pub fn benchAllReduce(gpa: Allocator, io: std.Io, gpus: *[2]Gpu, n: u32, chain: 
     const gain = std.math.pow(f32, 2, @floatFromInt(chain - 1));
     for (0..n) |j| {
         const want = @as(f32, @floatFromInt(j % 97)) * 0.75;
-        for (0..2) |i| max_err = @max(max_err, @abs(hosts[i].slice(f32, n * 4, n)[j] / gain - want));
+        for (0..2) |i| {
+            const err = elementError(hosts[i].slice(f32, n * 4, n)[j], gain, want);
+            if (!std.math.isFinite(err)) return .{ .us = @as(f64, @floatFromInt(total_ns)) / 1000.0 / @as(f64, @floatFromInt(reps * chain)), .max_err = std.math.nan(f32) };
+            max_err = @max(max_err, err);
+        }
     }
     return .{ .us = @as(f64, @floatFromInt(total_ns)) / 1000.0 / @as(f64, @floatFromInt(reps * chain)), .max_err = max_err };
+}
+
+pub fn elementError(got: f32, gain: f32, want: f32) f32 {
+    if (!std.math.isFinite(got)) return std.math.nan(f32);
+    const diff = @abs(got / gain - want);
+    if (!std.math.isFinite(diff)) return std.math.nan(f32);
+    return diff;
+}
+
+test "elementError rejects NaN and Inf instead of letting @max discard NaN" {
+    try std.testing.expectEqual(@as(f32, 0), elementError(3.0, 2.0, 1.5));
+    try std.testing.expect(!std.math.isFinite(elementError(std.math.nan(f32), 2.0, 1.5)));
+    try std.testing.expect(!std.math.isFinite(elementError(std.math.inf(f32), 2.0, 1.5)));
+    var max_err: f32 = 0;
+    const samples = [_]f32{ 3.0, std.math.nan(f32), 3.0 };
+    for (samples) |s| {
+        const err = elementError(s, 2.0, 1.5);
+        if (!std.math.isFinite(err)) {
+            max_err = std.math.nan(f32);
+            break;
+        }
+        max_err = @max(max_err, err);
+    }
+    try std.testing.expect(!std.math.isFinite(max_err));
 }
