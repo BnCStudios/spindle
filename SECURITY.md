@@ -1,6 +1,6 @@
 # Security Policy
 
-`William-BnCRocks/spindle` is MIT-licensed open source software. Security fixes land on `main`.
+`BnCStudios/spindle` is MIT-licensed open source software. Security fixes land on `main`.
 
 ## Reporting a vulnerability
 
@@ -12,4 +12,4 @@ Include the affected commit, your operating system and Vulkan driver, reproducti
 
 ## Scope
 
-Model files, tokenizer data, and audio files are untrusted input. Memory safety errors, out-of-bounds GPU access, and unbounded resource use caused by malformed input are in scope.
+Model files, tokenizer data, audio files, and HTTP server requests (including tool schemas and JSON payloads) are untrusted input. Memory safety errors, out-of-bounds GPU access, and unbounded resource use caused by malformed input are in scope.

@@ -70,10 +70,16 @@ pub fn render(arena: Allocator, tok: *const bpe.Tokenizer, c: Controls, messages
             const bare = t.object.get("function") == null;
             const typed = if (t.object.get("type")) |x| x == .string and std.mem.eql(u8, x.string, "function") else false;
             if (!bare and typed) {
-                try writeJson(&b.text.writer, t);
+                writeJson(&b.text.writer, t) catch |e| switch (e) {
+                    error.JsonTooDeep => return fail(problem, "JSON nesting too deep"),
+                    error.WriteFailed => |we| return we,
+                };
             } else {
                 try b.put("{\"type\": \"function\", \"function\": ");
-                try writeJson(&b.text.writer, t.object.get("function") orelse t);
+                writeJson(&b.text.writer, t.object.get("function") orelse t) catch |e| switch (e) {
+                    error.JsonTooDeep => return fail(problem, "JSON nesting too deep"),
+                    error.WriteFailed => |we| return we,
+                };
                 try b.put("}");
             }
             try b.put("\n");
@@ -180,7 +186,10 @@ fn putCall(b: *Builder, arena: Allocator, call: Value, problem: *Problem) !void 
             try b.put("<parameter=");
             try b.put(k);
             try b.put(">\n");
-            if (v == .string) try b.put(v.string) else try writeJson(&b.text.writer, v);
+            if (v == .string) try b.put(v.string) else writeJson(&b.text.writer, v) catch |e| switch (e) {
+                error.JsonTooDeep => return fail(problem, "JSON nesting too deep"),
+                error.WriteFailed => |we| return we,
+            };
             try b.put("\n</parameter>\n");
         },
         else => return fail(problem, "tool call arguments must be an object"),
@@ -231,14 +240,21 @@ fn callIndex(calls: []const Value, m: Value) ?usize {
     return null;
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 /// JSON with `, ` and `: ` separators, the form tool schemas had in training.
-fn writeJson(w: *std.Io.Writer, v: Value) std.Io.Writer.Error!void {
+fn writeJson(w: *std.Io.Writer, v: Value) (std.Io.Writer.Error || error{JsonTooDeep})!void {
+    return writeJsonDepth(w, v, 0);
+}
+
+fn writeJsonDepth(w: *std.Io.Writer, v: Value, depth: usize) (std.Io.Writer.Error || error{JsonTooDeep})!void {
+    if (depth > MAX_JSON_DEPTH) return error.JsonTooDeep;
     switch (v) {
         .array => |a| {
             try w.writeAll("[");
             for (a.items, 0..) |x, i| {
                 if (i > 0) try w.writeAll(", ");
-                try writeJson(w, x);
+                try writeJsonDepth(w, x, depth + 1);
             }
             try w.writeAll("]");
         },
@@ -248,13 +264,27 @@ fn writeJson(w: *std.Io.Writer, v: Value) std.Io.Writer.Error!void {
                 if (i > 0) try w.writeAll(", ");
                 try std.json.Stringify.encodeJsonString(k, .{}, w);
                 try w.writeAll(": ");
-                try writeJson(w, x);
+                try writeJsonDepth(w, x, depth + 1);
             }
             try w.writeAll("}");
         },
         .number_string => |s| try w.writeAll(s),
         else => try std.json.Stringify.value(v, .{}, w),
     }
+}
+
+test "writeJson rejects deeply nested values" {
+    var cur: Value = .{ .integer = 1 };
+    var lists: [MAX_JSON_DEPTH + 2]std.json.Array = undefined;
+    for (&lists) |*list| {
+        list.* = .init(std.testing.allocator);
+        try list.append(cur);
+        cur = .{ .array = list.* };
+    }
+    defer for (&lists) |*list| list.deinit();
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try std.testing.expectError(error.JsonTooDeep, writeJson(&w, cur));
 }
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };

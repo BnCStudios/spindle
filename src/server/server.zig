@@ -89,11 +89,26 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
     }
 }
 
+fn setReceiveTimeout(handle: Io.net.Socket.Handle, seconds: u32) void {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) {
+        const ms: u32 = seconds * 1000;
+        const ws = struct {
+            extern "ws2_32" fn setsockopt(s: std.os.windows.ws2_32.SOCKET, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
+        };
+        _ = ws.setsockopt(handle, 0xffff, 0x1006, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
+    } else if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        const tv = std.posix.timeval{ .sec = @intCast(seconds), .usec = 0 };
+        std.posix.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    }
+}
+
 fn connection(s: *Server, stream: Io.net.Stream) void {
     defer {
         stream.close(s.io);
         _ = s.connections.fetchSub(1, .acq_rel);
     }
+    setReceiveTimeout(stream.socket.handle, 30);
     var in_buf: [32 << 10]u8 = undefined;
     var out_buf: [16 << 10]u8 = undefined;
     var reader = stream.reader(s.io, &in_buf);
