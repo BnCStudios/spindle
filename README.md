@@ -8,19 +8,19 @@ Most local inference stacks ask you to bring the toolchain. Spindle asks for a V
 
 - **Speech to text.** Transcribe a WAV file of up to 30 seconds with an FP16 encoder-decoder speech model in GGML format.
 - **Dictation cleanup.** Remove filler words and fix grammar with a hybrid DeltaNet and GQA text model in GGUF format (Q4_K and Q6_K weights).
-- **Local processing.** Models, audio and text are read from disk and processed on your machine. Spindle contains no networking code.
+- **Local processing.** Models, audio and text are read from disk and processed on your machine. Includes an optional local OpenAI-compatible HTTP server (`serve`).
 - **No SDK or package dependencies.** You need Zig to build and a Vulkan 1.2 driver to run. You do not need CUDA, Python or the Vulkan SDK.
 - **A GPU check you can run yourself.** `gpu-test` compares all 21 shaders with CPU references on the adapter you choose.
 - **Model planning before loading.** `inspect` reads a GGUF header and shows quantization, a two-GPU weight split and, for supported dense models, the memory needed for a 64K context.
 
-Spindle is at version 0.1.0 and supports specific model architectures, not every GGUF or GGML file. Inference runs on one GPU. The two-GPU split is a planning report only.
+Spindle is at version 0.1.0 and supports specific model architectures, not every GGUF or GGML file. It supports single-GPU Vulkan compute and two-GPU tensor-parallel inference (`serve`, `bench`, `run`).
 
 ## Quick Start
 
 You need [Zig 0.17.1](https://ziglang.org/download/), Git and a GPU driver with Vulkan 1.2 support. Model files are not included.
 
 ```powershell
-git clone https://github.com/William-BnCRocks/spindle.git
+git clone https://github.com/BnCStudios/spindle.git
 cd spindle
 zig build -Doptimize=ReleaseFast
 .\zig-out\bin\spindle.exe devices
