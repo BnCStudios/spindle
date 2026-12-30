@@ -374,10 +374,11 @@ pub const Model = struct {
         errdefer self.host_logits.free();
         self.host_picks = try tp.HostMem.alloc(2 * MAX_STREAMS * PICK_BYTES);
         errdefer self.host_picks.free();
-        self.gpus[0] = try tp.Gpu.init(gpa, opts.gpus[0]);
+        self.gpus[0] = try tp.Gpu.initOpts(gpa, opts.gpus[0], opts.matrices);
         errdefer self.gpus[0].deinit();
-        self.gpus[1] = try tp.Gpu.init(gpa, opts.gpus[1]);
+        self.gpus[1] = try tp.Gpu.initOpts(gpa, opts.gpus[1], opts.matrices);
         errdefer self.gpus[1].deinit();
+        if (std.mem.eql(u8, &self.gpus[0].ctx.uuid, &self.gpus[1].ctx.uuid)) return error.DuplicateAdapter;
         self.tiles = opts.matrices and self.gpus[0].ctx.matrices and self.gpus[1].ctx.matrices;
         const n_blocks = @min(opts.blocks orelse sp.trunkBlocks(), sp.trunkBlocks());
         // Large batches are sent as FP16 (see `Recorder.precision`), the streams of one token as FP32.
@@ -1265,7 +1266,10 @@ pub const Model = struct {
     fn prepareRecording(self: *Model, rec: *Recording, shape: Shape) !void {
         if (std.meta.eql(rec.shape, @as(?Shape, shape))) return;
         rec.shape = null;
-        for (0..2) |g| rec.ops = try self.record(g, &rec.cmd[g], shape);
+        const ops0 = try self.record(0, &rec.cmd[0], shape);
+        const ops1 = try self.record(1, &rec.cmd[1], shape);
+        if (ops0 != ops1) return error.VulkanFailed;
+        rec.ops = ops0;
         rec.shape = shape;
     }
 

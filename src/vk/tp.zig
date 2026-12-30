@@ -111,7 +111,11 @@ pub const Gpu = struct {
     vkGetQueryPoolResults: *const fn (rt.VkDevice, u64, u32, u32, usize, *anyopaque, u64, u32) callconv(.c) i32,
 
     pub fn init(gpa: Allocator, index: usize) !Gpu {
-        var ctx = try rt.Context.initOpts(gpa, .{ .device_index = index, .import_host_memory = true, .matrices = true });
+        return initOpts(gpa, index, true);
+    }
+
+    pub fn initOpts(gpa: Allocator, index: usize, want_matrices: bool) !Gpu {
+        var ctx = try rt.Context.initOpts(gpa, .{ .device_index = index, .import_host_memory = true, .matrices = want_matrices });
         errdefer ctx.deinit();
         return .{
             .gpa = gpa,
@@ -606,6 +610,7 @@ pub const AllReduce = struct {
     /// `max_bytes` is the size of the largest partial as it is sent, `max_ops` the largest number of reductions in one
     /// submission.
     pub fn init(gpa: Allocator, gpus: *[2]Gpu, max_bytes: usize, max_ops: usize) !AllReduce {
+        if (std.mem.eql(u8, &gpus[0].ctx.uuid, &gpus[1].ctx.uuid)) return error.DuplicateAdapter;
         const slot = std.mem.alignForward(usize, max_bytes, 4096);
         var self: AllReduce = .{ .gpa = gpa, .gpus = gpus, .host = try HostMem.alloc(4 * slot), .spans = @splat(.{}), .put_full = undefined, .put_half = undefined, .get_half = undefined, .slot = slot, .ready = .{ &.{}, &.{} }, .go = .{ &.{}, &.{} } };
         errdefer self.deinit();

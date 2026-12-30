@@ -133,7 +133,7 @@ fn route(s: *Server, req: *std.http.Server.Request) !void {
     const target = req.head.target;
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
     const get = req.head.method == .GET or req.head.method == .HEAD;
-    if (std.mem.eql(u8, path, "/health")) {
+    if (std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz")) {
         if (!get) return replyError(arena, req, .method_not_allowed, "use GET");
         return reply(req, .ok, "{\"status\":\"ok\"}");
     }

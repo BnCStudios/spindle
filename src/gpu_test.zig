@@ -41,23 +41,22 @@ pub fn run(gpa: Allocator, io: std.Io, out: *std.Io.Writer, index: ?usize) !void
 }
 
 /// Correctness and latency of the host-memory all-reduce between two adapters.
-pub fn allReduce(gpa: Allocator, io: std.Io, out: *std.Io.Writer, ids: [2]usize) !void {
+pub fn allReduce(gpa: Allocator, io: std.Io, out: *std.Io.Writer, ids: [2]usize, sync: spindle.vk.tp.Sync) !void {
     const tp = spindle.vk.tp;
     var gpus: [2]tp.Gpu = undefined;
-    gpus[0] = try tp.Gpu.init(gpa, ids[0]);
+    gpus[0] = try tp.Gpu.initOpts(gpa, ids[0], false);
     defer gpus[0].deinit();
-    gpus[1] = try tp.Gpu.init(gpa, ids[1]);
+    gpus[1] = try tp.Gpu.initOpts(gpa, ids[1], false);
     defer gpus[1].deinit();
-    for ([_]tp.Sync{ .submit, .event }) |how| {
-        try tp.checkRecovery(gpa, io, &gpus, how);
-        try out.print("{t}: recovers from a refused submission and a missing reduction\n", .{how});
-        for ([_]u32{ 2048, 16384, 131072 }) |n| {
-            for ([_]u32{ 1, 80 }) |chain| {
-                const r = try tp.benchAllReduce(gpa, io, &gpus, n, chain, if (chain == 1) 200 else 20, how);
-                try out.print("{t}: all-reduce {d} floats, {d} per submit: {d:.1} us each, max_err={d:.6}\n", .{ how, n, chain, r.us, r.max_err });
-                try out.flush();
-                if (r.max_err > 1e-4) return error.Mismatch;
-            }
+    if (std.mem.eql(u8, &gpus[0].ctx.uuid, &gpus[1].ctx.uuid)) return error.DuplicateAdapter;
+    try tp.checkRecovery(gpa, io, &gpus, sync);
+    try out.print("{t}: recovers from a refused submission and a missing reduction\n", .{sync});
+    for ([_]u32{ 2048, 16384, 131072 }) |n| {
+        for ([_]u32{ 1, 80 }) |chain| {
+            const r = try tp.benchAllReduce(gpa, io, &gpus, n, chain, if (chain == 1) 200 else 20, sync);
+            try out.print("{t}: all-reduce {d} floats, {d} per submit: {d:.1} us each, max_err={d:.6}\n", .{ sync, n, chain, r.us, r.max_err });
+            try out.flush();
+            if (!std.math.isFinite(r.max_err) or r.max_err > 1e-4) return error.Mismatch;
         }
     }
 }
