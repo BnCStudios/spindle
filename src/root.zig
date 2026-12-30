@@ -41,12 +41,14 @@ pub const kernels = struct {
     pub const draft_head = @import("kernels/draft_head.zig");
     pub const ngram_gate = @import("kernels/ngram_gate.zig");
     pub const sparse_attn = @import("kernels/sparse_attn.zig");
+    pub const window_attn = @import("kernels/window_attn.zig");
     pub const packed_matmul = @import("kernels/packed_matmul.zig");
     pub const tile_matmul = @import("kernels/tile_matmul.zig");
 };
 pub const models = struct {
     pub const spec = @import("models/spec.zig");
     pub const encdec_asr = @import("models/encdec_asr.zig");
+    pub const dense_swa = @import("models/dense_swa.zig");
     pub const deltanet_gqa = @import("models/deltanet_gqa.zig");
     pub const deltanet_moe = @import("models/deltanet_moe.zig");
     pub const guess_policy = @import("models/guess_policy.zig");
@@ -85,10 +87,12 @@ test {
     _ = kernels.moe;
     _ = kernels.ngram_gate;
     _ = kernels.sparse_attn;
+    _ = kernels.window_attn;
     _ = kernels.packed_matmul;
     _ = kernels.tile_matmul;
     _ = models.spec;
     _ = models.encdec_asr;
+    _ = models.dense_swa;
     _ = models.deltanet_gqa;
     _ = models.deltanet_moe;
     _ = models.guess_policy;

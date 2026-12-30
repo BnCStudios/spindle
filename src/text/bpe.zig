@@ -18,6 +18,10 @@ pub const Split = enum {
     ascii_words,
     /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
     unicode_words,
+    /// Words also end where the case goes from lower to upper, and numbers have up to three digits. With `U` for letters
+    /// except a-z and `L` for letters except A-Z, and `end` for `(?i:'s|'t|'re|'ve|'m|'ll|'d)?`:
+    /// `[^\r\n\p{L}\p{N}]?U*L+end|[^\r\n\p{L}\p{N}]?U+L*end|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+    cased_words,
 };
 
 /// Exact bytes-to-unicode mapping (maps all 256 byte values bijectively to printable Unicode codepoints).
@@ -213,6 +217,7 @@ pub const Tokenizer = struct {
             const chunk_end = switch (self.split) {
                 .ascii_words => nextPreTokenEnd(text, i),
                 .unicode_words => nextUnicodeWordEnd(text, i),
+                .cased_words => nextCasedWordEnd(text, i),
             };
             try self.encodeChunk(gpa, text[i..chunk_end], out);
             i = chunk_end;
@@ -424,10 +429,8 @@ fn charAt(text: []const u8, i: usize) ?Char {
 
 fn nextUnicodeWordEnd(text: []const u8, start: usize) usize {
     const c = charAt(text, start).?;
-    if (c.cp == '\'') {
-        const rest = text[start + 1 ..];
-        for ([_][]const u8{ "s", "t", "m", "d", "re", "ve", "ll" }) |x| if (std.ascii.startsWithIgnoreCase(rest, x)) return start + 1 + x.len;
-    }
+    const short = contractionEnd(text, start);
+    if (short > start) return short;
     const second = charAt(text, c.end);
     if (c.word or (!c.newline() and !c.number and second != null and second.?.word)) {
         var e = c.end;
@@ -441,6 +444,62 @@ fn nextUnicodeWordEnd(text: []const u8, start: usize) usize {
         while (e < text.len and (text[e] == '\n' or text[e] == '\r')) e += 1;
         return e;
     }
+    return spacesEnd(text, start);
+}
+
+/// End of `'s`, `'ll` and the like at `start`, or `start`.
+fn contractionEnd(text: []const u8, start: usize) usize {
+    if (start >= text.len or text[start] != '\'') return start;
+    for ([_][]const u8{ "s", "t", "m", "d", "re", "ve", "ll" }) |x| if (std.ascii.startsWithIgnoreCase(text[start + 1 ..], x)) return start + 1 + x.len;
+    return start;
+}
+
+fn nextCasedWordEnd(text: []const u8, start: usize) usize {
+    const c = charAt(text, start).?;
+    // Marks are symbols here.
+    const letter = struct {
+        fn f(x: ?Char) bool {
+            return if (x) |y| classOf(y.cp) == .letter else false;
+        }
+    }.f;
+    const symbol = struct {
+        fn f(x: ?Char) bool {
+            return if (x) |y| !y.space and !y.number and classOf(y.cp) != .letter else false;
+        }
+    }.f;
+    const second = charAt(text, c.end);
+    if (letter(c) or (!c.newline() and !c.number and letter(second))) {
+        const first = if (letter(c)) start else c.end;
+        var e = first;
+        var both: usize = 0; // end of the last letter that counts as `U` and `L`
+        while (charAt(text, e)) |x| : (e = x.end) {
+            if (!letter(x) or (x.cp >= 'a' and x.cp <= 'z')) break;
+            if (x.cp >= 0x80) both = x.end;
+        }
+        const upper = e;
+        while (charAt(text, e)) |x| : (e = x.end) if (!letter(x) or (x.cp >= 'A' and x.cp <= 'Z')) break;
+        // Without a letter after the `U`s, `L+` takes the last of them that it can.
+        if (e == upper and both > 0) e = both;
+        return contractionEnd(text, e);
+    }
+    if (c.number) {
+        var e = c.end;
+        for (0..2) |_| if (charAt(text, e)) |x| if (x.number) {
+            e = x.end;
+        };
+        return e;
+    }
+    if (symbol(c) or (c.cp == ' ' and symbol(second))) {
+        var e = c.end;
+        while (charAt(text, e)) |x| : (e = x.end) if (!symbol(x)) break;
+        while (e < text.len and (text[e] == '\n' or text[e] == '\r' or text[e] == '/')) e += 1;
+        return e;
+    }
+    return spacesEnd(text, start);
+}
+
+/// `\s*[\r\n]+|\s+(?!\S)|\s+`
+fn spacesEnd(text: []const u8, start: usize) usize {
     var e = start;
     var last = start;
     var after_newline: usize = 0;
@@ -514,6 +573,18 @@ test "unicode word splitting" {
     var i: usize = 0;
     for (want) |w| {
         const e = nextUnicodeWordEnd(text, i);
+        try std.testing.expectEqualStrings(w, text[i..e]);
+        i = e;
+    }
+    try std.testing.expectEqual(text.len, i);
+}
+
+test "cased word splitting" {
+    const text = "HTTPServer getURL's I'LL x=12345;//\n/a  b\u{c9}T\u{c9} \u{c9}AB cafe\u{301}s \t\n\n  end ";
+    const want = [_][]const u8{ "HTTPServer", " get", "URL's", " I'LL", " x", "=", "123", "45", ";//\n/", "a", " ", " b\u{c9}", "T\u{c9}", " \u{c9}", "AB", " cafe", "\u{301}s", " \t\n\n", " ", " end", " " };
+    var i: usize = 0;
+    for (want) |w| {
+        const e = nextCasedWordEnd(text, i);
         try std.testing.expectEqualStrings(w, text[i..e]);
         i = e;
     }

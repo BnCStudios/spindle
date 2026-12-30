@@ -48,6 +48,17 @@ pub const DenseSwaSpec = struct {
     sliding_window: u32,
     swa_layers: u32,
     global_layers: u32,
+    /// Rotated dimensions of each head, and the frequency base in the layers with a sliding window. Others use no positions.
+    rope_dim: u32 = 128,
+    rope_freq_base_swa: f64 = 500000.0,
+
+    /// Tokenizer rules that go with this architecture.
+    pub const tokenizer: bpe.Config = .{ .split = .cased_words };
+
+    /// Whether each block attends to the sliding window only.
+    pub fn windowed(h: *const gguf.Header) ?[]const bool {
+        return h.getBoolArray(dense_swa_key ++ ".attention.sliding_window_pattern");
+    }
 
     pub fn fromHeader(h: *const gguf.Header) ?DenseSwaSpec {
         const arch = h.getString("general.architecture") orelse return null;
@@ -62,6 +73,8 @@ pub const DenseSwaSpec = struct {
         } else {
             global = blocks;
         }
+        const head_dim = count(h, dense_swa_key ++ ".attention.key_length", 128) catch return null;
+        const freq_base = h.getF64(dense_swa_key ++ ".rope.freq_base") orelse 500000.0;
         const result: DenseSwaSpec = .{
             .block_count = blocks,
             .context_length = count(h, dense_swa_key ++ ".context_length", 65536) catch return null,
@@ -69,15 +82,17 @@ pub const DenseSwaSpec = struct {
             .n_ff = count(h, dense_swa_key ++ ".feed_forward_length", null) catch return null,
             .n_head = count(h, dense_swa_key ++ ".attention.head_count", null) catch return null,
             .n_head_kv = count(h, dense_swa_key ++ ".attention.head_count_kv", null) catch return null,
-            .head_dim_k = count(h, dense_swa_key ++ ".attention.key_length", 128) catch return null,
+            .head_dim_k = head_dim,
             .head_dim_v = count(h, dense_swa_key ++ ".attention.value_length", 128) catch return null,
-            .rope_freq_base = h.getF64(dense_swa_key ++ ".rope.freq_base") orelse 500000.0,
+            .rope_freq_base = freq_base,
             .rms_eps = h.getF64(dense_swa_key ++ ".attention.layer_norm_rms_epsilon") orelse 1e-5,
             .logit_scale = h.getF64(dense_swa_key ++ ".logit_scale") orelse 1.0,
             .final_logit_softcapping = h.getF64(dense_swa_key ++ ".final_logit_softcapping") orelse 0.0,
             .sliding_window = count(h, dense_swa_key ++ ".attention.sliding_window", 2048) catch return null,
             .swa_layers = swa,
             .global_layers = global,
+            .rope_dim = count(h, dense_swa_key ++ ".rope.dimension_count", head_dim) catch return null,
+            .rope_freq_base_swa = h.getF64(dense_swa_key ++ ".rope.freq_base_swa") orelse freq_base,
         };
         if (!validHeads(result.n_head, result.n_head_kv)) return null;
         return result;
@@ -232,7 +247,11 @@ pub const NgramSpec = struct {
 
 /// Tokenizer rules of the architecture named in the header.
 pub fn tokenizerConfig(h: *const gguf.Header) bpe.Config {
-    return if (detectArch(h) == .deltanet_moe) DeltaNetMoeSpec.tokenizer else .{};
+    return switch (detectArch(h)) {
+        .deltanet_moe => DeltaNetMoeSpec.tokenizer,
+        .dense_swa => DenseSwaSpec.tokenizer,
+        else => .{},
+    };
 }
 
 pub const DeltaNetGqaSpec = struct {

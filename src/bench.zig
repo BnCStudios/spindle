@@ -2,6 +2,7 @@
 const std = @import("std");
 const spindle = @import("spindle");
 const engine = spindle.models.deltanet_moe;
+const dense = spindle.models.dense_swa;
 const sampler = spindle.text.sampler;
 const Io = std.Io;
 
@@ -16,6 +17,10 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     var verify = false;
     var parity = false;
     var parallel = false;
+    var ids: [2]usize = undefined;
+    var gpus: ?[]const usize = null;
+    // An option that only the mixture-of-experts engine has.
+    var special: ?[]const u8 = null;
     var sizes: std.ArrayList(usize) = .empty;
     defer sizes.deinit(gpa);
     var i: usize = 0;
@@ -26,6 +31,9 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             path = a;
             continue;
         }
+        for ([_][]const u8{ "--profile", "--verify", "--parallel", "--parity", "--blocks", "--draft", "--lookup", "--matrices" }) |x| if (std.mem.eql(u8, a, x)) {
+            special = x;
+        };
         if (std.mem.eql(u8, a, "--profile")) {
             opts.profile = true;
             continue;
@@ -46,7 +54,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         i += 1;
         const v = args[i];
         if (std.mem.eql(u8, a, "--gpus")) {
-            opts.gpus = try parseGpus(v);
+            gpus = try parseGpus(v, &ids);
         } else if (std.mem.eql(u8, a, "--ctx")) {
             opts.context = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--blocks")) {
@@ -73,24 +81,36 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         } else return error.InvalidArguments;
     }
     if (sizes.items.len == 0 and (!bench or files.items.len == 0)) try sizes.appendSlice(gpa, &.{ 512, 4096 });
+    const file = path orelse return error.InvalidArguments;
+    if (try archOf(gpa, io, file) == .dense_swa) {
+        if (special) |x| {
+            try out.print("{s} does not apply to this model\n", .{x});
+            return error.InvalidArguments;
+        }
+        const m = try dense.Model.load(gpa, io, file, .{ .gpus = gpus orelse &.{0}, .context = opts.context, .sync = opts.sync }, out);
+        defer m.deinit();
+        if (bench) return denseBench(gpa, io, m, sizes.items, files.items, n_gen, reps, out);
+        return denseRun(gpa, io, m, prompt, files.items, n_gen, out);
+    }
+    if (gpus) |x| opts.gpus = if (x.len == 2) x[0..2].* else return error.NeedsTwoAdapters;
     if (parallel) {
         if (!bench or files.items.len == 0 or files.items.len > engine.MAX_STREAMS) return error.InvalidArguments;
         opts.sequences = @intCast(files.items.len);
     }
-    const m = try engine.Model.load(gpa, io, path orelse return error.InvalidArguments, opts, out);
+    const m = try engine.Model.load(gpa, io, file, opts, out);
     defer m.deinit();
 
     if (!bench) {
-        var ids = if (files.items.len > 0) try encodeFile(gpa, io, m, files.items[0]) else blk: {
-            var ids: std.ArrayList(u32) = .empty;
-            errdefer ids.deinit(gpa);
-            try m.tok.encodeWithControls(gpa, prompt orelse return error.InvalidArguments, &ids);
-            break :blk ids;
+        var toks = if (files.items.len > 0) try encodeFile(gpa, io, m, files.items[0]) else blk: {
+            var list: std.ArrayList(u32) = .empty;
+            errdefer list.deinit(gpa);
+            try m.tok.encodeWithControls(gpa, prompt orelse return error.InvalidArguments, &list);
+            break :blk list;
         };
-        defer ids.deinit(gpa);
+        defer toks.deinit(gpa);
         const s = try m.open(&.{});
         defer s.close();
-        try s.eval(ids.items, true);
+        try s.eval(toks.items, true);
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
         for (0..n_gen) |_| {
@@ -138,9 +158,9 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     if (files.items.len > 0 and !parity) try m.timeBatches(out);
     if (parallel) return together(gpa, io, m, files.items, n_gen, out);
     for (files.items) |f| {
-        var ids = try encodeFile(gpa, io, m, f);
-        defer ids.deinit(gpa);
-        if (parity) try prefillParity(gpa, m, ids.items, n_gen, f, out) else try compare(gpa, io, m, ids.items, n_gen, f, out);
+        var text = try encodeFile(gpa, io, m, f);
+        defer text.deinit(gpa);
+        if (parity) try prefillParity(gpa, m, text.items, n_gen, f, out) else try compare(gpa, io, m, text.items, n_gen, f, out);
     }
 }
 
@@ -345,7 +365,114 @@ fn elapsed(io: Io, since: Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(since.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
 }
 
-pub fn parseGpus(v: []const u8) ![2]usize {
-    const comma = std.mem.indexOfScalar(u8, v, ',') orelse return error.InvalidArguments;
-    return .{ try std.fmt.parseInt(usize, v[0..comma], 10), try std.fmt.parseInt(usize, v[comma + 1 ..], 10) };
+/// One adapter index, or two separated by a comma.
+pub fn parseGpus(v: []const u8, out: *[2]usize) ![]const usize {
+    const comma = std.mem.indexOfScalar(u8, v, ',') orelse {
+        out[0] = try std.fmt.parseInt(usize, v, 10);
+        return out[0..1];
+    };
+    out.* = .{ try std.fmt.parseInt(usize, v[0..comma], 10), try std.fmt.parseInt(usize, v[comma + 1 ..], 10) };
+    return out;
+}
+
+/// Architecture of the model whose first shard is at `path`.
+pub fn archOf(gpa: std.mem.Allocator, io: Io, path: []const u8) !spindle.models.spec.Arch {
+    var files = try spindle.format.shards.Shards.open(gpa, io, path);
+    defer files.close();
+    return spindle.models.spec.detectArch(&files.headers[0]);
+}
+
+fn denseRun(gpa: std.mem.Allocator, io: Io, m: *dense.Model, prompt: ?[]const u8, files: []const []const u8, n_gen: usize, out: *Io.Writer) !void {
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    if (files.len > 0) {
+        try denseFile(gpa, io, m, files[0], &ids);
+    } else try m.encode(gpa, prompt orelse return error.InvalidArguments, &ids);
+    if (ids.items.len == 0) return error.InvalidArguments;
+    try m.engine.eval(ids.items, true);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    for (0..n_gen) |i| {
+        const id = (try sampler.best(m.engine.logits())).id;
+        if (m.ends(id)) break;
+        bytes.clearRetainingCapacity();
+        try m.tok.appendBytes(gpa, id, &bytes);
+        try out.writeAll(bytes.items);
+        try out.flush();
+        if (i + 1 < n_gen) try m.engine.eval(&.{id}, true);
+    }
+    try out.writeAll("\n");
+}
+
+fn denseFile(gpa: std.mem.Allocator, io: Io, m: *const dense.Model, path: []const u8, ids: *std.ArrayList(u32)) !void {
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20));
+    defer gpa.free(text);
+    try m.encode(gpa, text, ids);
+}
+
+fn denseBench(gpa: std.mem.Allocator, io: Io, m: *dense.Model, sizes: []const usize, files: []const []const u8, n_gen: usize, reps: usize, out: *Io.Writer) !void {
+    const e = m.engine;
+    var prng = std.Random.DefaultPrng.init(42);
+    const toks = try gpa.alloc(u32, e.opts.context);
+    defer gpa.free(toks);
+    for (toks) |*t| t.* = prng.random().uintLessThan(u32, e.n_vocab);
+    // Records the decode buffer and compiles its shaders.
+    try e.eval(toks[0..1], true);
+    for (sizes) |n| {
+        if (n == 0 or n + reps * n_gen > toks.len) return error.InvalidArguments;
+        e.restart();
+        try e.eval(toks[0..n], true);
+        for (0..reps) |r| {
+            e.restart();
+            const t0 = Io.Timestamp.now(io, .awake);
+            try e.eval(toks[0..n], true);
+            const ms = elapsed(io, t0);
+            try out.print("pp{d} run {d}: {d:.1} ms, {d:.1} tok/s\n", .{ n, r + 1, ms, @as(f64, @floatFromInt(n)) * 1000 / ms });
+            try out.flush();
+        }
+        for (0..reps) |r| {
+            const t0 = Io.Timestamp.now(io, .awake);
+            for (0..n_gen) |_| try e.eval(&.{(try sampler.best(e.logits())).id}, true);
+            const ms = elapsed(io, t0);
+            try out.print("tg{d} at {d} run {d}: {d:.1} ms, {d:.1} tok/s\n", .{ n_gen, e.position() - n_gen, r + 1, ms, @as(f64, @floatFromInt(n_gen)) * 1000 / ms });
+            try out.flush();
+        }
+    }
+    for (files) |f| try denseParity(gpa, io, m, f, n_gen, out);
+}
+
+/// Continues a text greedily after evaluating it in batches, and compares that with evaluation token by token.
+fn denseParity(gpa: std.mem.Allocator, io: Io, m: *dense.Model, path: []const u8, n_gen: usize, out: *Io.Writer) !void {
+    const e = m.engine;
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    try denseFile(gpa, io, m, path, &ids);
+    if (ids.items.len == 0) return error.InvalidArguments;
+    const want = try gpa.alloc(u32, n_gen);
+    defer gpa.free(want);
+    const tops = try gpa.alloc(f32, n_gen);
+    defer gpa.free(tops);
+    var ms: [2]f64 = undefined;
+    var other: usize = 0;
+    var drift: f32 = 0;
+    for (&ms, 0..) |*t, pass| {
+        e.restart();
+        const t0 = Io.Timestamp.now(io, .awake);
+        if (pass == 0) try e.eval(ids.items, true) else for (ids.items) |id| try e.eval(&.{id}, true);
+        t.* = elapsed(io, t0);
+        for (want, tops) |*w, *top| {
+            const best = try sampler.best(e.logits());
+            if (pass == 0) {
+                w.* = best.id;
+                top.* = best.logit;
+            } else {
+                other += @intFromBool(best.id != w.*);
+                drift = @max(drift, @abs(best.logit - top.*));
+            }
+            try e.eval(&.{w.*}, true);
+        }
+    }
+    const n = @as(f64, @floatFromInt(ids.items.len)) * 1000;
+    try out.print("{s}: {d} tokens, {d:.1} tok/s in batches, {d:.1} one by one; {d} of {d} choices differ, logit drift {d:.5}\n", .{ std.fs.path.basename(path), ids.items.len, n / ms[0], n / ms[1], other, n_gen, drift });
+    try out.flush();
 }

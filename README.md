@@ -8,6 +8,7 @@ Most local inference stacks ask you to bring the toolchain. Spindle asks for a V
 
 - **Speech to text.** Transcribe a WAV file of up to 30 seconds with an FP16 encoder-decoder speech model in GGML format.
 - **Dictation cleanup.** Remove filler words and fix grammar with a hybrid DeltaNet and GQA text model in GGUF format (Q4_K and Q6_K weights).
+- **Text generation.** Run dense models with sliding-window attention on one GPU or divided between two, and mixture-of-experts models on two. Supported weights are Q2_K, Q3_K, Q4_K, Q6_K, Q8_0, IQ3_S, IQ4_XS, IQ4_NL, FP16 and BF16, mixed within a file as needed.
 - **Local processing.** Models, audio and text are read from disk and processed on your machine. Includes an optional local OpenAI-compatible HTTP server (`serve`).
 - **No SDK or package dependencies.** You need Zig to build and a Vulkan 1.2 driver to run. You do not need CUDA, Python or the Vulkan SDK.
 - **A GPU check you can run yourself.** `gpu-test` compares all 21 shaders with CPU references on the adapter you choose.
@@ -48,8 +49,8 @@ The compute runtime targets **Vulkan 1.2 with SPIR-V 1.5**. It loads `vulkan-1.d
 - [`src/format/`](src/format/) parses GGUF v3 headers, looks up tensors across shards (`shards.zig`), reads GGML speech model files and provides quantized block layouts and CPU reference kernels.
 - [`src/text/bpe.zig`](src/text/bpe.zig) loads byte-level BPE from GGUF. [`src/text/sampler.zig`](src/text/sampler.zig) picks tokens. [`src/audio/log_mel.zig`](src/audio/log_mel.zig) extracts log-Mel features from 16 kHz mono audio.
 - [`src/vk/`](src/vk/) probes devices, manages compute resources, emits SPIR-V, compiles the shader language in `sl.zig` and exchanges data between two GPUs (`tp.zig`).
-- [`src/kernels/`](src/kernels/) groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation. The packed batch kernels cover matrix products, expert routing, hyper-connections, n-gram gates, indexed attention and the draft block.
-- [`src/models/`](src/models/) contains architecture metadata and TP=2 planning in `spec.zig`, encoder-decoder ASR in `encdec_asr.zig`, hybrid text generation in `deltanet_gqa.zig` and the two-GPU mixture-of-experts runtime in `deltanet_moe.zig`.
+- [`src/kernels/`](src/kernels/) groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation. The packed batch kernels cover matrix products, expert routing, hyper-connections, n-gram gates, indexed and sliding-window attention and the draft block.
+- [`src/models/`](src/models/) contains architecture metadata and TP=2 planning in `spec.zig`, encoder-decoder ASR in `encdec_asr.zig`, hybrid text generation in `deltanet_gqa.zig`, dense sliding-window text generation in `dense_swa.zig` and the two-GPU mixture-of-experts runtime in `deltanet_moe.zig`.
 - [`src/server/`](src/server/) implements the OpenAI-compatible HTTP server. [`src/bench.zig`](src/bench.zig) implements `bench` and `run`.
 - [`src/root.zig`](src/root.zig) exports these namespaces. [`src/main.zig`](src/main.zig) implements the CLI.
 
@@ -63,7 +64,7 @@ zig build test --summary all
 .\zig-out\bin\spindle.exe dump-spv shaders
 ```
 
-For dual-GPU verification, match each run's UUID to the corresponding entry in `devices` and confirm that the two UUIDs differ. Without `--device`, the runtime prefers a discrete adapter with the most device-local memory. Each run uses a fixed seed and checks 21 shaders and the packed batch kernels against CPU references, including 32 recurrent steps.
+For dual-GPU verification, match each run's UUID to the corresponding entry in `devices` and confirm that the two UUIDs differ. Without `--device`, the runtime prefers a discrete adapter with the most device-local memory. Each run uses a fixed seed and checks 21 shaders, the packed batch kernels and two small dense models against CPU references, including 32 recurrent steps.
 
 `dump-spv` writes the 21 single-token modules without opening a Vulkan device. To validate a fresh dump with SPIRV-Tools in PowerShell, run
 
@@ -91,6 +92,16 @@ Get-ChildItem shaders -Filter *.spv | ForEach-Object {
 - The GPUs wait for each other between command buffers, which the CPU submits one by one (`--sync submit`). `--sync event` uses events that the CPU sets while command buffers already wait for them. That decodes about 1.5 times as fast on RDNA3 under Windows, where each submission takes 55 µs, but Vulkan forbids it (`VUID-vkSetEvent-event-09543`), so a driver update may break it. Check it first with `tp-test`.
 - `response_format` other than text, forced `tool_choice` and `n > 1` return status 400.
 - Windows counts GPU memory against the commit limit. Loading fails with `OutOfDeviceMemory` if RAM plus pagefile cannot cover the GPU memory of both cards.
+
+## Run a dense model
+
+```powershell
+.\zig-out\bin\spindle.exe run dense.gguf --prompt "The capital of France is" -n 32 --gpus 0
+.\zig-out\bin\spindle.exe bench dense.gguf --pp 512,4096 -n 64 --gpus 0,1
+.\zig-out\bin\spindle.exe bench dense.gguf --file prompt.txt -n 64 --gpus 0,1
+```
+
+`run` and `bench` choose the engine from the file (`inspect` shows `arch: dense_swa`). `--gpus` takes one adapter, 0 by default, or two that share the model. Blocks with a sliding window keep only that many positions plus one batch, so `--ctx` mostly costs memory in the global blocks. `bench --file` compares batches with token-by-token evaluation. `serve` does not support these models yet, because it relies on the batching of several texts and the saved states of the mixture-of-experts engine.
 
 ## Contributing
 
