@@ -31,7 +31,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             path = a;
             continue;
         }
-        for ([_][]const u8{ "--profile", "--verify", "--parallel", "--parity", "--blocks", "--draft", "--lookup", "--matrices" }) |x| if (std.mem.eql(u8, a, x)) {
+        for ([_][]const u8{ "--profile", "--verify", "--parallel", "--parity", "--blocks", "--draft", "--lookup", "--matrices", "--vram-mb" }) |x| if (std.mem.eql(u8, a, x)) {
             special = x;
         };
         if (std.mem.eql(u8, a, "--profile")) {
@@ -53,8 +53,11 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         if (i + 1 >= args.len) return error.InvalidArguments;
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--gpus")) {
+        if (std.mem.eql(u8, a, "--gpus") or std.mem.eql(u8, a, "--device")) {
             gpus = try parseGpus(v, &ids);
+            if (gpus.?.len != 1 and a[2] == 'd') return error.InvalidArguments;
+        } else if (std.mem.eql(u8, a, "--vram-mb")) {
+            opts.vram_mb = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--ctx")) {
             opts.context = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--blocks")) {
@@ -92,7 +95,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         if (bench) return denseBench(gpa, io, m, sizes.items, files.items, n_gen, reps, out);
         return denseRun(gpa, io, m, prompt, files.items, n_gen, out);
     }
-    if (gpus) |x| opts.gpus = if (x.len == 2) x[0..2].* else return error.NeedsTwoAdapters;
+    if (gpus) |x| opts.gpus = x;
     if (parallel) {
         if (!bench or files.items.len == 0 or files.items.len > engine.MAX_STREAMS) return error.InvalidArguments;
         opts.sequences = @intCast(files.items.len);

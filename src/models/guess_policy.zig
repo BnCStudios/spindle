@@ -164,6 +164,14 @@ pub fn Policy(comptime MAX: usize, comptime TEXTS: usize) type {
     };
 }
 
+/// Fills in the times of batch sizes between two measured ones, `ms[from]` and `ms[to]`.
+pub fn interpolate(ms: []f32, from: usize, to: usize) void {
+    for (from + 1..to) |n| {
+        const part = @as(f32, @floatFromInt(n - from)) / @as(f32, @floatFromInt(to - from));
+        ms[n] = ms[from] + part * (ms[to] - ms[from]);
+    }
+}
+
 const Test = Policy(8, 4);
 const GENTLE = [9]f32{ 0, 10, 11, 12, 13, 17, 18, 19, 20 };
 const DRAFT = [5]f32{ 0, 1, 1.2, 1.4, 1.6 };
@@ -221,4 +229,39 @@ test "chances are learned from results" {
     for (0..100) |_| p.learnRepeat(1, p.cost(1, 2, 0), 1, 1);
     try t.expectEqual(7, p.repeat(1, 1, 8, 7));
     for ([_]f32{ -1, 0, 0.999, 1, 2 }) |x| try t.expect(std.math.isFinite(p.chance(x)));
+}
+
+test "long runs of repeated text fill wide batches only while they pay" {
+    const t = std.testing;
+    const Wide = Policy(32, 4);
+    var batch: [33]f32 = undefined;
+    batch[0] = 0;
+    batch[1] = 10;
+    batch[8] = 13.5;
+    batch[32] = 25.5;
+    interpolate(&batch, 1, 8);
+    interpolate(&batch, 8, 32);
+    try t.expectApproxEqAbs(12, batch[5], 1e-5);
+    try t.expectApproxEqAbs(19.5, batch[20], 1e-5);
+    var p = Wide.init(batch, DRAFT);
+    // Text that has not proven to repeat is not worth the widest batch.
+    const first = p.repeat(1, 1, 32, 31);
+    try t.expect(first > 7 and first < 31);
+    for (0..8) |_| p.learnRepeat(1, p.cost(1, 32, 0), 31, 31);
+    try t.expectEqual(31, p.repeat(1, 1, 32, 31));
+    // Matches and room bound it.
+    try t.expectEqual(12, p.repeat(1, 1, 32, 12));
+    try t.expectEqual(23, p.repeat(1, 1, 24, 31));
+    try t.expectEqual(28, p.repeat(4, 4, 32, 31));
+    // After wrong guesses, bursts get shorter.
+    for (0..4) |_| p.learnRepeat(1, p.cost(1, 32, 0), 31, 0);
+    try t.expect(p.repeat(1, 1, 32, 31) < 31);
+    for (0..100) |_| p.learnRepeat(1, p.cost(1, 32, 0), 31, 0);
+    try t.expectEqual(0, p.repeat(1, 1, 32, 31));
+    // Where tokens beyond the eighth are expensive, for example because their experts come over PCIe, it stays at eight.
+    var steep = batch;
+    for (steep[9..], 1..) |*x, i| x.* = 40 + 10 * @as(f32, @floatFromInt(i));
+    var q = Wide.init(steep, DRAFT);
+    for (0..8) |_| q.learnRepeat(1, q.cost(1, 8, 0), 7, 7);
+    try t.expectEqual(7, q.repeat(1, 1, 32, 31));
 }

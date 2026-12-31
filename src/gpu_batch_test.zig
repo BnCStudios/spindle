@@ -273,6 +273,8 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     try routing(&t, .iq3_s, false);
     try routing(&t, .iq4_xs, false);
     if (t.gpu.ctx.matrices) try routing(&t, .iq3_s, true);
+    try dividedExperts(&t, false);
+    if (t.gpu.ctx.matrices) try dividedExperts(&t, true);
     try mixing(&t);
     try recurrence(&t);
     try ngram(&t);
@@ -563,6 +565,94 @@ fn routing(t: *T, ty: Type, tiled: bool) !void {
         if (tiled) try t.checkHalf(o, wo, so) else try t.checkScaled(o, wo, so, 5e-7);
     }
     try t.done(if (tiled) "expert_routing_tiled" else if (ty == .iq3_s) "expert_routing_iq3_s" else "expert_routing_iq4_xs");
+}
+
+/// Experts divided between device and host memory give the results of the undivided matrices bit for bit.
+fn dividedExperts(t: *T, tiled: bool) !void {
+    const hid = 16;
+    const rows = 24;
+    const cap = 80;
+    const k: u32 = if (tiled) tm.TOKENS else 4;
+    const types = [2]Type{ .iq3_s, .q4_k };
+    const each = [2]usize{ 2 * hid, rows };
+    const cols = [2]usize{ 2048, 256 };
+    const whole = [2]Mat{ try t.matrix(types[0], 256 * each[0], cols[0]), try t.matrix(types[1], 256 * each[1], cols[1]) };
+    const count = try t.zeros(256);
+    for ([_]u32{ if (tiled) 70 else 11, 1 }) |n| {
+        const single = n == 1;
+        if (single and tiled) continue;
+        const logits = try t.put(f32, try t.randn(n * 260));
+        const x = try t.put(f32, try t.randn(n * 2048));
+        const list = try t.zeros(256 * cap);
+        const wt = try t.zeros(n * 8);
+        const grp = try t.zeros(1024);
+        const ptop = try t.pipe("topk", moe.topk, .{ .subgroup = t.gpu.ctx.subgroup_size }, if (single) &.{} else &.{"LISTS"});
+        const pplan = try t.pipe("plan", moe.plan, .{ .subgroup = t.gpu.ctx.subgroup_size, .k = k }, &.{});
+        var want: []const f32 = &.{};
+        // All experts on the device, then some, none, and all but one.
+        for ([_]u32{ 256, 100, 0, 255 }) |pinned| {
+            const partial = pinned > 0 and pinned < 256;
+            // First expert and number, then the data and head of both matrices.
+            const Pool = struct { first: u32, n: u32, m: [2][2]tp.Span };
+            var pools: [2]Pool = undefined;
+            var n_pool: usize = 0;
+            if (pinned > 0) {
+                pools[0] = .{ .first = 0, .n = pinned, .m = .{ .{ whole[0].data, whole[0].head }, .{ whole[1].data, whole[1].head } } };
+                n_pool = 1;
+            }
+            try t.cmd.begin();
+            if (pinned < 256) {
+                const p = &pools[n_pool];
+                p.* = .{ .first = pinned, .n = 256 - pinned, .m = undefined };
+                n_pool += 1;
+                for (types, each, cols, whole, &p.m) |ty, r, c, m, *to| {
+                    const l = pack.layout(ty).?;
+                    for ([_]tp.Span{ m.data, m.head }, [_]usize{ l.dataWords(r, c), l.headWords(r, c) }, to) |from, words, *s| {
+                        const bytes = try t.alloc(u8, (256 - pinned) * words * 4);
+                        try t.gpu.download(from.sub(pinned * words * 4, bytes.len), bytes);
+                        s.* = try t.gpu.reserve(bytes.len, .host);
+                        try t.gpu.upload(s.*, bytes);
+                    }
+                }
+            }
+            const oi = mm.Options{ .ty = types[0], .mode = .expert_in, .k = if (single) 1 else k, .rows_per_wg = 8, .group = if (single) .single else .lists, .partial = partial };
+            const oo = mm.Options{ .ty = types[1], .mode = .expert_out, .cols = 256, .k = oi.k, .rows_per_wg = 16, .group = oi.group, .partial = partial };
+            const pin = if (tiled) try t.tileProduct(.{ .ty = oi.ty, .mode = oi.mode, .group = .lists, .partial = partial }) else try t.matmul(oi);
+            const pout = if (tiled) try t.tileProduct(.{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists, .partial = partial }) else try t.matmul(oo);
+            const h = try t.zeros(n * 8 * 256);
+            const o = try t.zeros(n * 8 * rows);
+            try t.cmd.dispatch(&ptop, &.{ logits, list, wt, count }, bytesOf(&moe.TopKPush{ .cap = cap }), .{ n, 1, 1 });
+            t.cmd.sync();
+            if (!single) {
+                try t.cmd.dispatch(&pplan, &.{ count, grp }, bytesOf(&moe.PlanPush{ .in_groups = if (tiled) 1 else 2, .out_groups = if (tiled) 1 else 2 }), .{ 1, 1, 1 });
+                t.cmd.barrier();
+            }
+            for (pools[0..n_pool]) |p| {
+                const push = mm.Push{ .n_tok = n, .rows = hid, .y_stride = 256, .aux = cap, .row0 = if (partial) p.first else 0, .z_rows = if (partial) p.n else 0 };
+                const b = [_]tp.Span{ p.m[0][0], p.m[0][1], x, h, grp, list };
+                if (single) try t.cmd.dispatch(&pin, &b, bytesOf(&push), .{ 2, 8, 1 }) else try t.cmd.dispatchIndirect(&pin, &b, bytesOf(&push), grp);
+            }
+            t.cmd.sync();
+            for (pools[0..n_pool]) |p| {
+                const push = mm.Push{ .n_tok = n, .rows = rows, .x_stride = 256, .y_stride = rows, .aux = cap, .row0 = if (partial) p.first else 0, .z_rows = if (partial) p.n else 0 };
+                const b = [_]tp.Span{ p.m[1][0], p.m[1][1], h, o, grp, list };
+                if (single) try t.cmd.dispatch(&pout, &b, bytesOf(&push), .{ 2, 8, 1 }) else try t.cmd.dispatchIndirect(&pout, &b, bytesOf(&push), grp.sub(16, 16));
+            }
+            try t.cmd.finishAndRun();
+            const got = try t.get(o, n * 8 * rows);
+            if (pinned == 256) {
+                for (got) |v| if (v == 0) return error.BadTest;
+                want = got;
+                continue;
+            }
+            if (!std.mem.eql(u32, @ptrCast(got), @ptrCast(want))) {
+                std.debug.print("  {d} tokens, {d} experts on the device: results differ\n", .{ n, pinned });
+                return error.Mismatch;
+            }
+            t.checks += 1;
+        }
+    }
+    try t.done(if (tiled) "divided_experts_tiled" else "divided_experts");
 }
 
 fn mixing(t: *T) !void {
@@ -871,14 +961,17 @@ fn attention(t: *T) !void {
         &.{.{ .n = 1, .keep = 1 }},
         &.{.{ .of = 1, .n = 18, .keep = 18 }},
         &.{.{ .n = 7, .keep = 7 }},
+        // The widest batches of guesses, nearly all wrong.
+        &.{.{ .n = 32, .keep = 1 }},
+        &.{.{ .of = 1, .n = 26, .keep = 5 }},
         &.{ .{ .n = 3, .keep = 3 }, .{ .of = 1, .n = 5, .keep = 1 } },
         &.{.{ .n = 12, .keep = 11 }},
         &.{ .{ .of = 1, .n = 4, .keep = 2 }, .{ .n = 8, .keep = 1 } },
         &.{.{ .n = 8, .keep = 2 }},
         &.{ .{ .n = 8, .keep = 1 }, .{ .of = 1, .n = 8, .keep = 7 } },
         &.{ .{ .n = 1, .keep = 1 }, .{ .of = 1, .n = 1, .keep = 1 } },
-        &.{.{ .n = 19, .keep = 19 }},
-        &.{.{ .of = 1, .n = 18, .keep = 18 }},
+        &.{.{ .n = 18, .keep = 18 }},
+        &.{.{ .of = 1, .n = 13, .keep = 13 }},
     }) |runs| {
         const prm = try f.start(t, runs, second, sa.TAIL);
         const n = f.n;

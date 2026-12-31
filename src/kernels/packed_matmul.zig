@@ -26,6 +26,9 @@ pub const Options = struct {
     /// Rows per workgroup, a multiple of 8.
     rows_per_wg: u32 = 32,
     group: Group = .lists,
+    /// `w` holds only some experts: `Push.row0` is the first one and `Push.z_rows` their number. Work for others is
+    /// skipped, so that another dispatch can do it with the matrix that holds them.
+    partial: bool = false,
 };
 
 /// How the expert modes find their (expert, token) pairs.
@@ -142,6 +145,7 @@ pub fn defs(d: *Defs, o: Options, subgroup: u32) void {
     });
     d.add("GROUPED", @intFromBool(o.mode == .expert_in or o.mode == .expert_out));
     d.add("GRP", @backingInt(o.group));
+    d.add("PARTIAL", @intFromBool(o.partial));
     d.add("SWAP", @intFromBool(swapped(o)));
     d.add("TY", typeCode(o.ty));
     d.add("LUT", @intFromBool(o.ty == .iq4_xs or o.ty == .iq4_nl));
@@ -222,7 +226,12 @@ pub const source =
     \\  const uint slot$k = wt * K + min($k, nv - 1);
     \\#end
     \\#endif
+    \\#if PARTIAL
+    \\  if (e - row0 >= z_rows) { return; }
+    \\  base = (e - row0) * (rows * M);
+    \\#else
     \\  base = e * (rows * M);
+    \\#endif
     \\#endif
     \\#if GROUPED == 0
     \\  const uint nv = min(K, n_tok - wt * K);
@@ -512,7 +521,7 @@ fn swapped(o: Options) bool {
 test "every packed product compiles for both subgroup widths" {
     const gpa = std.testing.allocator;
     for (@import("../format/quant_pack.zig").all_types) |ty| for ([_]u32{ 32, 64 }) |sg| {
-        for ([_]Options{ .{ .ty = ty }, .{ .ty = ty, .cols = 256, .k = 4 }, .{ .ty = ty, .mode = .expert_in, .k = 4 }, .{ .ty = ty, .mode = .expert_in, .k = 4, .group = .dense }, .{ .ty = ty, .mode = .expert_out, .cols = 256, .group = .single }, .{ .ty = ty, .mode = .mix_streams, .cols = 256 }, .{ .ty = ty, .mode = .stream_down, .k = 4 } }) |o| {
+        for ([_]Options{ .{ .ty = ty }, .{ .ty = ty, .cols = 256, .k = 4 }, .{ .ty = ty, .mode = .expert_in, .k = 4 }, .{ .ty = ty, .mode = .expert_in, .k = 4, .group = .dense }, .{ .ty = ty, .mode = .expert_out, .cols = 256, .group = .single }, .{ .ty = ty, .mode = .expert_in, .k = 4, .partial = true }, .{ .ty = ty, .mode = .expert_out, .cols = 256, .group = .single, .partial = true }, .{ .ty = ty, .mode = .mix_streams, .cols = 256 }, .{ .ty = ty, .mode = .stream_down, .k = 4 } }) |o| {
             var d = Defs{};
             defs(&d, o, sg);
             var s = try sl.compile(gpa, "packed_matmul", source, d.items());

@@ -1,9 +1,15 @@
-//! Two-GPU runtime for hybrid Gated DeltaNet / indexed-attention mixture-of-experts models with four-stream
-//! hyper-connections and hashed n-gram embeddings.
+//! Runtime for hybrid Gated DeltaNet / indexed-attention mixture-of-experts models with four-stream hyper-connections and
+//! hashed n-gram embeddings, on two GPUs or one.
 //!
-//! Split between the GPUs: attention and DeltaNet heads, the hidden units of every expert, and the output rows. The
-//! residual streams, hyper-connection gates, router, block indexer and n-gram injection are computed on both, bit for bit
-//! equal, so only the 2048-wide output of each mixer and each expert layer is reduced (two reductions per block).
+//! The model is split into two shares: attention and DeltaNet heads, the hidden units of every expert, and the output rows.
+//! With two GPUs, each has one share. The residual streams, hyper-connection gates, router, block indexer and n-gram
+//! injection are computed on both, bit for bit equal, so only the 2048-wide output of each mixer and each expert layer is
+//! reduced (two reductions per block).
+//!
+//! A single GPU computes both shares, with the same kernels, and everything else once. Their outputs are added where the
+//! peer's would be, without any exchange. Experts that do not fit into its memory stay in pinned host memory (see
+//! `expert_placement`), where shaders read what they need over PCIe. The CPU takes no part in it. (Copying a block's experts to
+//! the GPU first was slower for every batch size on an RTX 2080 Ti.)
 //!
 //! The n-gram table stays on the host, mapped from its file and kept resident: a token needs only 16 rows of it. (A
 //! private copy would count against the Windows commit limit, which all GPU allocations share.) Token embeddings stay there
@@ -28,6 +34,7 @@ const quant = @import("../format/quant.zig");
 const shards = @import("../format/shards.zig");
 const bpe = @import("../text/bpe.zig");
 const spec = @import("spec.zig");
+const expert_placement = @import("expert_placement.zig");
 const guess_policy = @import("guess_policy.zig");
 const prefix_cache = @import("prefix_cache.zig");
 const tp = @import("../vk/tp.zig");
@@ -50,12 +57,15 @@ pub const MAX_BATCH = 1024;
 const EMBD = 2048;
 const STREAMS = 4 * EMBD;
 const LOW = 256;
-const HK = 8; // key heads per GPU
+const HK = 8; // key heads per share
 const TOPK = 512; // attention blocks
-const KV_ROWS = 512; // key and value rows per GPU
-const HID = 256; // hidden units per GPU of every expert
-/// Largest batch evaluated token by token as far as state and predictions are concerned.
-pub const MAX_TRACK = 8;
+const KV_ROWS = 512; // key and value rows per share
+const HID = 256; // hidden units per share of every expert
+/// Largest batch evaluated token by token as far as state and predictions are concerned, if there is memory for a version
+/// of the recurrent state per token (see `Model.track`). Only repeated text supplies that many guesses.
+pub const MAX_TRACK = 32;
+/// Such batches always have room for this many tokens. Other batches of up to this size use the same kernels.
+const FEW = 8;
 /// Most texts continued at the same time.
 pub const MAX_STREAMS = 4;
 /// Versions of the recurrent state: a stream keeps one for each token of its last batch that it may still go on from, and
@@ -69,8 +79,12 @@ const PICK_BYTES = dh.PICK * 4;
 const Row = batch_rows.Row;
 
 pub const Options = struct {
-    /// Adapter indices, which must differ: each GPU waits inside its command buffer for the other's results.
-    gpus: [2]usize = .{ 0, 1 },
+    /// One adapter index, or two different ones: each GPU waits inside its command buffer for the other's results. Only
+    /// used while loading.
+    gpus: []const usize = &.{ 0, 1 },
+    /// Most device memory in MiB to allocate on a single GPU. Without a limit it is what the driver says is available, less
+    /// `DEVICE_RESERVE`.
+    vram_mb: ?u32 = null,
     /// Positions of each sequence.
     context: u32 = 16384,
     /// Sequences whose attention caches are kept, fewer if memory is short. Up to `MAX_STREAMS` of them can be continued at
@@ -82,9 +96,10 @@ pub const Options = struct {
     blocks: ?u32 = null,
     profile: bool = false,
     loaders: usize = 6,
-    /// Most tokens guessed at once by the draft block and from repeated text (0 disables either).
-    draft: u32 = MAX_TRACK - 1,
-    lookup: u32 = MAX_TRACK - 1,
+    /// Most tokens guessed at once by the draft block, up to 7, and from repeated text, up to 31 (0 disables either). By
+    /// default, there are more than 7 from repeated text if memory is left over for the additional states.
+    draft: u32 = FEW - 1,
+    lookup: ?u32 = null,
     /// Evaluate prompts with cooperative matrices, which round inputs and weights to FP16.
     matrices: bool = true,
     /// How the GPUs wait for each other. Events are much faster where the driver supports setting them late, but Vulkan does
@@ -99,14 +114,18 @@ const Recurrent = struct { proj: Matrix, rates: Matrix, taps: Span, a_dt: Span, 
 const Attention = struct { query: Matrix, kv: Matrix, index: Matrix, norm: Span, index_norm: Span, out: Matrix, keys: Span, values: Span, pool: Span, tail: Span };
 const Ngram = struct { key: Matrix, value: Matrix, norms: Span, taps: Span, hist: Span };
 
+const Experts = struct { in: Matrix = .{}, out: Matrix = .{} };
+
 const Block = struct {
     ngram: ?Ngram = null,
     mix: Hyper = undefined,
     ffn: Hyper = undefined,
     mixer: union(enum) { recurrent: Recurrent, attention: Attention } = undefined,
     router: Matrix = undefined,
-    experts_in: Matrix = undefined,
-    experts_out: Matrix = undefined,
+    /// Experts below `pinned` in device memory, and the others in host memory.
+    pinned: u32 = moe.EXPERTS,
+    hot: Experts = .{},
+    cold: Experts = .{},
     shared_in: Matrix = undefined,
     shared_out: Matrix = undefined,
 };
@@ -154,7 +173,7 @@ const Fixed = struct {
     plan_tiled: tp.Pipeline,
 };
 
-/// Per-batch scratch, sized for `MAX_BATCH` tokens. Buffers that are never needed at the same time overlap:
+/// Per-batch scratch of a share, sized for `MAX_BATCH` tokens. Buffers that are never needed at the same time overlap:
 /// - those of a mixer (`proj`, `conv`, `heads`, `scores`), the normalised streams (`xn`), those of the experts (`expert`),
 ///   of the n-gram injection (`key`, `npart`) and of the draft input (`draft_*`)
 /// - the input `x` of a stage and its output `out`
@@ -202,6 +221,8 @@ const Work = struct {
 
 const Product = union(enum) { packed_: mm.Options, tiled: tm.Options };
 
+/// One share of the model and what its GPU needs to compute it. On a single GPU, the second share uses the first one's
+/// copies of everything that is not split.
 const Rank = struct {
     blocks: []Block,
     head: Hyper = undefined,
@@ -220,9 +241,13 @@ const Rank = struct {
     picks: Span = undefined,
     checkpoints: Span = .{},
 
-    /// The attention part of block `i`; the draft block comes last.
+    /// The draft block comes last.
+    fn block(r: *Rank, i: usize) ?*Block {
+        return if (i < r.blocks.len) &r.blocks[i] else if (r.draft) |*d| &d.block else null;
+    }
+
     fn attention(r: *Rank, i: usize) ?*Attention {
-        const b = if (i < r.blocks.len) &r.blocks[i] else if (r.draft) |*d| &d.block else return null;
+        const b = r.block(i) orelse return null;
         return if (b.mixer == .attention) &b.mixer.attention else null;
     }
 };
@@ -251,7 +276,7 @@ const Shape = struct {
         return s.logits == .each and s.n > 1;
     }
 };
-const Recording = struct { cmd: [2]tp.Cmd, shape: ?Shape = null, ops: u32 = 0 };
+const Recording = struct { cmd: [2]tp.Cmd = undefined, ready: bool = false, shape: ?Shape = null, ops: u32 = 0 };
 
 pub const Model = struct {
     gpa: Allocator,
@@ -262,8 +287,11 @@ pub const Model = struct {
     tok: bpe.Tokenizer,
     opts: Options,
     n_vocab: u32,
+    /// GPUs in use: the first ones of `gpus` and `Recording.cmd`.
+    n_gpu: usize,
     gpus: [2]tp.Gpu,
-    ar: tp.AllReduce,
+    /// Only with two GPUs.
+    ar: ?tp.AllReduce = null,
     ranks: [2]Rank,
     input: tp.HostMem,
     host_logits: tp.HostMem,
@@ -271,14 +299,18 @@ pub const Model = struct {
     table: Mapped,
     /// Decode, full prefill batch, the most recent other shape, tracked batches of 2 and more, then from `DRAFTS` on two of
     /// the draft block for each number of streams.
-    recordings: [DRAFTS + 2 * MAX_STREAMS]Recording,
+    recordings: [DRAFTS + 2 * MAX_STREAMS]Recording = @splat(.{}),
     /// Which of the two recordings of a draft step comes next: the last one may not be known to have finished yet.
     turn: u1 = 0,
     host_picks: tp.HostMem,
     policy: Policy = .init(@splat(1), @splat(1)),
     /// Bytes of one version of the recurrent state.
     version_bytes: u64 = 0,
-    n_slot: usize,
+    n_slot: usize = 0,
+    /// Largest batch that keeps the state after each token.
+    track: usize = FEW,
+    /// Most tokens guessed from repeated text.
+    lookup: u32 = FEW - 1,
 
     // Threads share what follows and the streams, under `gate`. The device belongs to one thread at a time, in the order
     // of `enter`, and with it everything above. Only a thread that has the device starts or saves sequences or takes slots.
@@ -324,8 +356,12 @@ pub const Model = struct {
             sp.indexer_top_k != TOPK * sa.BLOCK or ngrams.dim * ngrams.heads() != EMBD) return error.UnsupportedShape;
         if (opts.context < MAX_BATCH or opts.context % sa.BLOCK != 0 or opts.context > sp.context_length) return error.InvalidContext;
 
-        if (opts.gpus[0] == opts.gpus[1]) return error.NeedsTwoAdapters;
-        if (opts.draft >= MAX_TRACK or opts.lookup >= MAX_TRACK) return error.InvalidArguments;
+        const n_gpu = opts.gpus.len;
+        if (n_gpu != 1 and n_gpu != 2) return error.InvalidArguments;
+        if (n_gpu == 2 and opts.gpus[0] == opts.gpus[1]) return error.NeedsTwoAdapters;
+        // With two GPUs, all experts are in device memory.
+        if (n_gpu == 2 and opts.vram_mb != null) return error.InvalidArguments;
+        if (opts.draft >= FEW or (opts.lookup orelse 0) >= MAX_TRACK) return error.InvalidArguments;
 
         const wanted = @max(1, if (opts.checkpoints < 2) 1 else opts.sequences);
         const places: usize = @min(wanted, MAX_STREAMS);
@@ -340,16 +376,14 @@ pub const Model = struct {
             .tok = undefined,
             .opts = opts,
             .n_vocab = undefined,
+            .n_gpu = n_gpu,
             .gpus = undefined,
-            .ar = undefined,
             .ranks = undefined,
             .input = undefined,
             .host_logits = undefined,
             .host_picks = undefined,
             .embeddings = undefined,
             .table = undefined,
-            .recordings = undefined,
-            .n_slot = MAX_TRACK + places - 1,
             .places = places,
             .cache = undefined,
         };
@@ -372,19 +406,22 @@ pub const Model = struct {
 
         self.input = try tp.HostMem.alloc(INPUT_BYTES);
         errdefer self.input.free();
-        self.host_logits = try tp.HostMem.alloc(self.n_slot * self.n_vocab * 4);
+        self.host_logits = try tp.HostMem.alloc((MAX_TRACK + places - 1) * self.n_vocab * 4);
         errdefer self.host_logits.free();
         self.host_picks = try tp.HostMem.alloc(2 * MAX_STREAMS * PICK_BYTES);
         errdefer self.host_picks.free();
-        self.gpus[0] = try tp.Gpu.init(gpa, opts.gpus[0]);
-        errdefer self.gpus[0].deinit();
-        self.gpus[1] = try tp.Gpu.init(gpa, opts.gpus[1]);
-        errdefer self.gpus[1].deinit();
-        self.tiles = opts.matrices and self.gpus[0].ctx.matrices and self.gpus[1].ctx.matrices;
+        var opened: usize = 0;
+        errdefer for (self.gpus[0..opened]) |*g| g.deinit();
+        for (self.gpus[0..n_gpu], opts.gpus) |*g, index| {
+            g.* = try tp.Gpu.init(gpa, index);
+            opened += 1;
+        }
+        const gpus = self.gpus[0..n_gpu];
+        self.tiles = opts.matrices and self.hasMatrices();
         const n_blocks = @min(opts.blocks orelse sp.trunkBlocks(), sp.trunkBlocks());
         // Large batches are sent as FP16 (see `Recorder.precision`), the streams of one token as FP32.
-        self.ar = try tp.AllReduce.init(gpa, &self.gpus, @max(MAX_BATCH * EMBD * 2, MAX_TRACK * EMBD * 4, STREAMS * 4), 4 * n_blocks + 5);
-        errdefer self.ar.deinit();
+        if (n_gpu == 2) self.ar = try tp.AllReduce.init(gpa, &self.gpus, @max(MAX_BATCH * EMBD * 2, MAX_TRACK * EMBD * 4, STREAMS * 4), 4 * n_blocks + 5);
+        errdefer if (self.ar) |*ar| ar.deinit();
         self.embeddings = try .open(io, &files, emb_t);
         errdefer self.embeddings.map.destroy(io);
         self.table = try .open(io, &files, table_t);
@@ -402,45 +439,39 @@ pub const Model = struct {
         try loader.resident(emb_t, self.embeddings.bytes);
         try loader.resident(table_t, self.table.bytes);
         for (0..2) |g| try self.prepare(g);
-        for (&self.gpus) |*g| g.freeStage();
+        for (gpus) |*g| g.freeStage();
+        self.version_bytes = stateBytes(&self.ranks[0]);
         self.saved_logits = try gpa.alloc(f32, opts.checkpoints * self.n_vocab);
         errdefer gpa.free(self.saved_logits);
-        const spare = tp.commitAvailable();
-        const n_seq: u32 = if (spare) |s| @intCast(@min(wanted, 1 + (s -| (COMMIT_RESERVE + self.sequenceBytes())) / self.sequenceBytes())) else wanted;
+        const layers = try loader.expertLayers();
+        const later = self.stateMemory(FEW + places - 1) * 2 + expertBytes(layers);
+        const n_seq: u32 = if (tp.commitAvailable()) |s| @intCast(@min(wanted, 1 + (s -| (later + COMMIT_RESERVE + self.sequenceBytes())) / self.sequenceBytes())) else wanted;
         for (0..2) |g| try self.prepareCaches(g, n_seq);
         self.places = @min(places, n_seq);
+        self.chooseTrack(places, expertBytes(layers));
+        for (0..2) |g| try self.prepareState(g);
+        const placed = if (layers.len > 0) try self.placeExperts(&loader, layers) else null;
         self.cache = try .init(gpa, n_seq, opts.checkpoints);
         errdefer self.cache.deinit(gpa);
         try loader.run(opts.loaders);
-        for (&self.gpus) |*g| g.freeStage();
-        var rec_cmds: usize = 0;
-        errdefer {
-            var k: usize = 0;
-            for (&self.recordings) |*r| for (&r.cmd) |*c| {
-                if (k >= rec_cmds) break;
-                c.deinit();
-                k += 1;
-            };
-        }
-        for (&self.recordings, 0..) |*r, i| {
-            r.* = .{ .cmd = undefined };
-            for (&r.cmd, &self.gpus) |*c, *g| {
-                c.* = try tp.Cmd.init(g, .{ .max_sets = if (i < DRAFTS) 4096 else 256, .profile = opts.profile });
-                c.how = opts.sync;
-                rec_cmds += 1;
-            }
-        }
+        for (gpus) |*g| g.freeStage();
         try self.reset();
         if (log) |w| {
-            try w.print("loaded {d} blocks in {d:.1} s, {d} + {d} MiB of GPU memory, {d} MiB of host memory, {d} sequences of {d} tokens, {d} MiB left to commit\n", .{
+            try w.print("loaded {d} blocks in {d:.1} s, {d}", .{
                 n_blocks,
                 @as(f64, @floatFromInt(t0.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds())) / 1000,
                 self.gpus[0].vram_used >> 20,
-                self.gpus[1].vram_used >> 20,
+            });
+            if (n_gpu == 2) try w.print(" + {d}", .{self.gpus[1].vram_used >> 20});
+            try w.print(" MiB of GPU memory, {d} MiB of host memory, {d} sequences of {d} tokens, up to {d} guesses, {d} MiB left to commit\n", .{
                 (self.table.bytes.len + self.embeddings.bytes.len) >> 20,
                 n_seq,
                 opts.context,
+                @max(self.opts.draft, self.lookup),
                 (tp.commitAvailable() orelse 0) >> 20,
+            });
+            if (placed) |p| try w.print("experts: {d} MiB GPU budget, {d} pinned ({d} MiB), {d} read from host memory ({d} MiB)\n", .{
+                self.deviceLimit() >> 20, p.pinned, p.device_bytes >> 20, p.streamed, p.host_bytes >> 20,
             });
             try w.flush();
         }
@@ -449,15 +480,15 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         const gpa = self.gpa;
-        for (&self.recordings) |*r| for (&r.cmd) |*c| c.deinit();
-        for (&self.ranks) |*r| r.products.deinit(gpa);
-        for (&self.gpus, &self.ranks) |*g, *r| {
+        for (&self.recordings) |*r| if (r.ready) for (r.cmd[0..self.n_gpu]) |*c| c.deinit();
+        for (self.gpus[0..self.n_gpu], self.ranks[0..self.n_gpu]) |*g, *r| {
+            r.products.deinit(gpa);
             g.release(r.input);
             g.release(r.logits);
             g.release(r.picks);
         }
-        self.ar.deinit();
-        for (&self.gpus) |*g| g.deinit();
+        if (self.ar) |*ar| ar.deinit();
+        for (self.gpus[0..self.n_gpu]) |*g| g.deinit();
         self.input.free();
         self.host_logits.free();
         self.host_picks.free();
@@ -475,14 +506,62 @@ pub const Model = struct {
     const NGRAM_AT = EMB_AT + MAX_BATCH * EMBD * 4;
     const INPUT_BYTES = NGRAM_AT + MAX_BATCH * EMBD * 4;
 
-    /// Scratch, caches and fixed pipelines of one GPU.
+    /// The GPU of share `g`.
+    fn gpuOf(self: *Model, g: usize) *tp.Gpu {
+        return &self.gpus[if (self.n_gpu == 1) 0 else g];
+    }
+
+    fn hasMatrices(self: *const Model) bool {
+        return for (self.gpus[0..self.n_gpu]) |*g| {
+            if (!g.ctx.matrices) break false;
+        } else true;
+    }
+
+    /// Device memory that stays free for the driver, pipelines and command buffers.
+    const DEVICE_RESERVE = 512 << 20;
+
+    /// Device memory that may be allocated on the first GPU.
+    fn deviceLimit(self: *Model) u64 {
+        const ctx = &self.gpus[0].ctx;
+        if (self.opts.vram_mb) |mb| return @min(@as(u64, mb) << 20, ctx.deviceMemory());
+        return ctx.deviceMemory() -| DEVICE_RESERVE;
+    }
+
+    /// Scratch of the second share on the same GPU. The buffers of what is not split are those of the first share.
+    fn prepareSecond(self: *Model) !void {
+        const gpu = &self.gpus[0];
+        const a = &self.ranks[0];
+        const r = &self.ranks[1];
+        r.input = a.input;
+        r.picks = a.picks;
+        r.rope = a.rope;
+        r.pipes = a.pipes;
+        r.work = a.work;
+        const row = MAX_BATCH * 4;
+        const shared = try gpu.alloc(row * @max(moe.USED * EMBD, HK * (768 + 512) + EMBD));
+        const inner = try gpu.alloc(row * moe.USED * HID);
+        const side = try gpu.alloc(row * EMBD);
+        r.work.proj = shared.sub(0, row * HK * 768);
+        r.work.conv = shared.sub(row * HK * 768, row * HK * 512);
+        r.work.heads = shared.sub(row * HK * (768 + 512), row * EMBD);
+        r.work.expert = shared.sub(0, row * moe.USED * EMBD);
+        r.work.rates = inner.sub(0, row * HK * 4);
+        r.work.expert_hidden = inner;
+        r.work.query = side;
+        r.work.shared = side;
+        r.work.out = try gpu.alloc(row * EMBD);
+        r.work.shared_hidden = try gpu.alloc(row * HID);
+        r.work.part = try gpu.alloc(MAX_TRACK * HK * ATTEND_PARTS * 65 * 16);
+    }
+
+    /// Scratch and fixed pipelines of one share.
     fn prepare(self: *Model, g: usize) !void {
+        if (g == 1 and self.n_gpu == 1) return self.prepareSecond();
         const gpu = &self.gpus[g];
         const r = &self.ranks[g];
         const sg = gpu.ctx.subgroup_size;
         const cap = self.opts.context;
         r.input = try gpu.import(self.input);
-        r.logits = try gpu.import(self.host_logits);
         r.picks = try gpu.import(self.host_picks);
         const scratch = struct {
             gpu: *tp.Gpu,
@@ -533,7 +612,7 @@ pub const Model = struct {
             .value = side,
             .ngate = try scratch.per(4),
             .npart = part(shared, STREAMS, STREAMS),
-            .vocab = try gpu.alloc(MAX_TRACK * self.n_vocab / 2 * 4),
+            .vocab = undefined,
             .hidden = try gpu.alloc((DRAFT_ROW + MAX_STREAMS) * STREAMS * 4),
             .draft_embed = part(shared, STREAMS, 2 * EMBD),
             .draft_hidden = part(shared, 0, STREAMS),
@@ -553,40 +632,6 @@ pub const Model = struct {
         }
         r.rope = try gpu.alloc(cs.len * 4);
         try gpu.upload(r.rope, std.mem.sliceAsBytes(cs));
-
-        // One version of the recurrent state after the other, each contiguous so that saving one is a single copy.
-        var total: u64 = 0;
-        for (0..2) |pass| {
-            var at: u64 = 0;
-            const take = struct {
-                fn f(all: Span, pos: *u64, floats: u64, real: bool) Span {
-                    const n = std.mem.alignForward(u64, floats * 4, 256);
-                    defer pos.* += n;
-                    return if (real) all.sub(pos.*, n) else .{};
-                }
-            }.f;
-            for (r.blocks) |*b| {
-                if (b.mixer == .recurrent) {
-                    const d = &b.mixer.recurrent;
-                    d.state = take(r.recurrent, &at, HK * 2 * 128 * 128, pass == 1);
-                    d.hist = take(r.recurrent, &at, 3 * HK * 512, pass == 1);
-                }
-                if (b.ngram) |*n| n.hist = take(r.recurrent, &at, ng.HISTORY * STREAMS, pass == 1);
-            }
-            total = at;
-            if (pass == 0) r.recurrent = try gpu.alloc(self.n_slot * total);
-        }
-        self.version_bytes = total;
-        // Kernels address the other versions relative to the first.
-        const reach = (self.n_slot - 1) * total;
-        for (r.blocks) |*b| {
-            if (b.mixer == .recurrent) {
-                b.mixer.recurrent.state.len += reach;
-                b.mixer.recurrent.hist.len += reach;
-            }
-            if (b.ngram) |*n| n.hist.len += reach;
-        }
-        if (self.opts.checkpoints > 0) r.checkpoints = try gpu.alloc(self.savedBytes(r) * self.opts.checkpoints);
 
         const s = mm.Shape{ .subgroup = sg, .topk = TOPK, .key_heads = HK };
         const one = struct {
@@ -646,6 +691,86 @@ pub const Model = struct {
         };
     }
 
+    /// Places the recurrent state of all blocks in `all`, contiguous so that saving it is a single copy, and returns its size.
+    fn layState(r: *Rank, all: ?Span) u64 {
+        var at: u64 = 0;
+        const take = struct {
+            fn f(from: ?Span, pos: *u64, floats: u64) Span {
+                const n = std.mem.alignForward(u64, floats * 4, 256);
+                defer pos.* += n;
+                return if (from) |x| x.sub(pos.*, x.len - pos.*) else .{};
+            }
+        }.f;
+        for (r.blocks) |*b| {
+            if (b.mixer == .recurrent) {
+                const d = &b.mixer.recurrent;
+                d.state = take(all, &at, HK * 2 * 128 * 128);
+                d.hist = take(all, &at, 3 * HK * 512);
+            }
+            if (b.ngram) |*n| n.hist = take(all, &at, ng.HISTORY * STREAMS);
+        }
+        return at;
+    }
+
+    fn stateBytes(r: *Rank) u64 {
+        return layState(r, null);
+    }
+
+    /// Memory of one share for `slots` versions of the state, and what goes with them.
+    fn stateMemory(self: *const Model, slots: usize) u64 {
+        return slots * (self.version_bytes + self.n_vocab / 2 * 4) + self.opts.checkpoints * self.savedBytes(&self.ranks[0]);
+    }
+
+    /// Decides how many tokens a tracked batch can have. The states of large ones take memory that experts would make better
+    /// use of, so by default they only get what is left when `experts` bytes of them have their place.
+    fn chooseTrack(self: *Model, places: usize, experts: u64) void {
+        const shares = 2 / self.n_gpu;
+        var most: u64 = MAX_TRACK - FEW;
+        for (self.gpus[0..self.n_gpu]) |*x| {
+            const limit = if (self.opts.vram_mb != null) self.deviceLimit() else x.ctx.deviceMemory() -| DEVICE_RESERVE;
+            const spare = limit -| (x.vram_used + experts + shares * self.stateMemory(FEW + places - 1));
+            most = @min(most, spare / (shares * (self.version_bytes + self.n_vocab / 2 * 4)));
+        }
+        if (tp.commitAvailable()) |c| {
+            const spare = c -| (COMMIT_RESERVE + experts + 2 * self.stateMemory(FEW + places - 1));
+            most = @min(most, spare / (2 * (self.version_bytes + self.n_vocab * 4)));
+        }
+        self.lookup = self.opts.lookup orelse @intCast(FEW - 1 + most);
+        self.track = @max(FEW, self.lookup + 1);
+        self.n_slot = self.track + places - 1;
+    }
+
+    /// Recurrent states, live and saved ones, and predictions of one share.
+    fn prepareState(self: *Model, g: usize) !void {
+        const gpu = self.gpuOf(g);
+        const r = &self.ranks[g];
+        r.logits = if (g < self.n_gpu) try gpu.import(self.host_logits) else self.ranks[0].logits;
+        r.work.vocab = try gpu.alloc(self.track * self.n_vocab / 2 * 4);
+        // One version after the other. Kernels address the others relative to the first.
+        r.recurrent = try gpu.alloc(self.n_slot * self.version_bytes);
+        _ = layState(r, r.recurrent);
+        if (self.opts.checkpoints > 0) r.checkpoints = try gpu.alloc(self.savedBytes(r) * self.opts.checkpoints);
+    }
+
+    fn expertBytes(layers: []const expert_placement.Layer) u64 {
+        var n: u64 = 0;
+        for (layers) |l| n += l.expert_bytes * moe.EXPERTS;
+        return n;
+    }
+
+    /// Divides the experts between the memory that is left on the only GPU and host memory. Everything else has its place.
+    fn placeExperts(self: *Model, loader: *Loader, layers: []expert_placement.Layer) !expert_placement.Totals {
+        const gpu = &self.gpus[0];
+        const budget = expert_placement.Budget{ .limit = self.deviceLimit(), .fixed = gpu.vram_used + layers.len * Loader.EXPERT_PADDING };
+        const room = budget.room() catch |e| {
+            std.debug.print("{s}: {d} MiB of GPU memory are too few: {d} MiB are needed besides the experts. Try a smaller context, fewer sequences or fewer checkpoints\n", .{ gpu.ctx.deviceName(), budget.limit >> 20, (budget.fixed >> 20) + 1 });
+            return e;
+        };
+        const totals = expert_placement.place(layers, moe.EXPERTS, room);
+        for (layers, 0..) |l, i| try loader.experts(i, l.pinned);
+        return totals;
+    }
+
     /// Bytes of the raw index keys of one block and sequence.
     const TAIL_BYTES = sa.TAIL * 128 * 4;
     /// Attention cache bytes per position and block.
@@ -653,7 +778,7 @@ pub const Model = struct {
     /// Memory that stays available to the rest of the system.
     const COMMIT_RESERVE = 2 << 30;
 
-    /// Attention cache memory of one sequence on both GPUs.
+    /// Attention cache memory of one sequence for both shares.
     fn sequenceBytes(self: *Model) u64 {
         var layers: u64 = 0;
         for (0..self.ranks[0].blocks.len + 1) |i| layers += @intFromBool(self.ranks[0].attention(i) != null);
@@ -662,11 +787,13 @@ pub const Model = struct {
 
     fn prepareCaches(self: *Model, g: usize, sequences: u32) !void {
         const r = &self.ranks[g];
+        const gpu = self.gpuOf(g);
         const rows = @as(u64, self.opts.context) * sequences;
         for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| inline for (.{ "keys", "values", "pool" }) |name| {
-            @field(a, name) = try self.gpus[g].alloc(rows * @field(CACHE_ROW, name));
+            // The pooled index keys are not split.
+            @field(a, name) = if (g >= self.n_gpu and comptime std.mem.eql(u8, name, "pool")) self.ranks[0].attention(i).?.pool else try gpu.alloc(rows * @field(CACHE_ROW, name));
         };
-        r.tails = try self.gpus[g].alloc(sequences * tailBytes(r));
+        r.tails = if (g < self.n_gpu) try gpu.alloc(sequences * tailBytes(r)) else self.ranks[0].tails;
         for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| {
             a.tail = r.tails.sub(i * TAIL_BYTES, r.tails.len - i * TAIL_BYTES);
         };
@@ -682,7 +809,10 @@ pub const Model = struct {
     const Recorder = struct {
         m: *Model,
         g: usize,
+        /// The first share that this GPU computes. Work that is not split uses only its buffers.
         r: *Rank,
+        /// All of them.
+        shares: []Rank,
         c: *tp.Cmd,
         w: *const Work,
         n: u32,
@@ -704,6 +834,16 @@ pub const Model = struct {
             }
             const o = mm.Options{ .ty = w.ty, .cols = cols, .k = BATCH_K, .rows_per_wg = if (cols == 256) 8 else 12 };
             try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ w.data, w.head, x, y }, bytesOf(&p), mm.groups(o, p.rows, p.n_tok, z));
+        }
+
+        /// There is no peer.
+        fn alone(s: *const Recorder) bool {
+            return s.m.ar == null;
+        }
+
+        /// Few tokens, or tokens whose results have to equal those of single ones bit for bit.
+        fn few(s: *const Recorder) bool {
+            return s.track or s.n <= FEW;
         }
 
         fn pipeline(s: *Recorder, o: Product) !*tp.Pipeline {
@@ -751,7 +891,7 @@ pub const Model = struct {
 
         /// Gives both GPUs the residual streams of the last token, and the second those before its first token.
         fn boundary(s: *Recorder) !void {
-            const ar = &s.m.ar;
+            const ar = &s.m.ar.?;
             const row = struct {
                 fn f(r: *const Recorder, t: u32) Span {
                     return r.w.res.sub(@as(u64, t) * STREAMS * 4, STREAMS * 4);
@@ -806,7 +946,7 @@ pub const Model = struct {
 
         /// Batches are bound by the PCIe transfer, single tokens by its latency.
         fn precision(s: *const Recorder) tp.AllReduce.Precision {
-            return if (s.n > MAX_TRACK) .half else .full;
+            return if (s.few() or s.alone()) .full else .half;
         }
 
         /// Tokens `at..at + n` of a buffer with `floats` values per token.
@@ -819,100 +959,111 @@ pub const Model = struct {
             return if (s.g == 0) s.own else 0;
         }
 
-        /// Products with the mixed inputs `x` that begin a stage, for `n` tokens from `at` on.
-        const Inputs = union(enum) { recurrent: *const Recurrent, attention: *const Attention, experts: *const Block, draft_keys: *const Attention };
+        const Stage = enum { recurrent, attention, experts, draft_keys };
 
-        fn inputs(s: *Recorder, in: Inputs, at: u32, n: u32) !void {
-            const w = s.w;
-            const x = range(w.x, EMBD, at, n);
-            switch (in) {
-                .recurrent => |d| {
-                    const all = HK * 768;
-                    try s.product(2048, d.proj, x, range(w.proj, all, at, n), .{ .n_tok = n, .rows = all, .y_stride = all }, 1);
-                    try s.product(2048, d.rates, x, range(w.rates, HK * 4, at, n), .{ .n_tok = n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
-                },
-                .attention => |a| {
-                    const y = range(w.proj, sa.PROJ, at, n);
-                    try s.product(2048, a.query, x, y, .{ .n_tok = n, .rows = sa.PROJ - KV_ROWS, .y_stride = sa.PROJ }, 1);
-                    try s.product(2048, a.kv, x, y, .{ .n_tok = n, .rows = KV_ROWS, .y_off = sa.PROJ - KV_ROWS, .y_stride = sa.PROJ }, 1);
-                    try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1);
-                },
-                .draft_keys => |a| {
-                    try s.product(2048, a.kv, x, range(w.proj, sa.PROJ, at, n), .{ .n_tok = n, .rows = KV_ROWS, .y_off = sa.PROJ - KV_ROWS, .y_stride = sa.PROJ }, 1);
-                    try s.product(2048, a.index, x, range(w.index, sa.INDEX, at, n), .{ .n_tok = n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1);
-                },
-                .experts => |b| {
-                    try s.product(2048, b.router, x, range(w.logit, moe.LOGITS, at, n), .{ .n_tok = n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1);
-                    const push = mm.Push{ .n_tok = n, .rows = HID, .y_stride = HID };
-                    const y = range(w.shared_hidden, HID, at, n);
-                    if (s.tiled) {
-                        const pipe = try s.pipeline(.{ .tiled = .{ .ty = b.shared_in.ty, .mode = .expert_in } });
-                        try s.c.dispatch(pipe, &.{ b.shared_in.data, b.shared_in.head, x, y }, bytesOf(&push), tm.groups(.expert_in, HID, n, 1));
-                    } else {
-                        const o = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense, .rows_per_wg = 8 };
-                        try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ b.shared_in.data, b.shared_in.head, x, y, w.groups, w.list }, bytesOf(&push), mm.groups(o, HID, n, 1));
-                    }
-                },
+        /// Products with the mixed inputs `x` that begin a stage of block `i`, for `n` tokens from `at` on.
+        fn inputs(s: *Recorder, stage: Stage, i: usize, at: u32, n: u32) !void {
+            const x = range(s.w.x, EMBD, at, n);
+            for (s.shares) |*r| {
+                const w = &r.work;
+                const b = r.block(i).?;
+                switch (stage) {
+                    .recurrent => {
+                        const d = &b.mixer.recurrent;
+                        const all = HK * 768;
+                        try s.product(2048, d.proj, x, range(w.proj, all, at, n), .{ .n_tok = n, .rows = all, .y_stride = all }, 1);
+                        try s.product(2048, d.rates, x, range(w.rates, HK * 4, at, n), .{ .n_tok = n, .rows = HK * 4, .y_stride = HK * 4 }, 1);
+                    },
+                    .attention, .draft_keys => {
+                        const a = &b.mixer.attention;
+                        const y = range(w.proj, sa.PROJ, at, n);
+                        if (stage == .attention) try s.product(2048, a.query, x, y, .{ .n_tok = n, .rows = sa.PROJ - KV_ROWS, .y_stride = sa.PROJ }, 1);
+                        try s.product(2048, a.kv, x, y, .{ .n_tok = n, .rows = KV_ROWS, .y_off = sa.PROJ - KV_ROWS, .y_stride = sa.PROJ }, 1);
+                    },
+                    .experts => {
+                        const push = mm.Push{ .n_tok = n, .rows = HID, .y_stride = HID };
+                        const y = range(w.shared_hidden, HID, at, n);
+                        if (s.tiled) {
+                            const pipe = try s.pipeline(.{ .tiled = .{ .ty = b.shared_in.ty, .mode = .expert_in } });
+                            try s.c.dispatch(pipe, &.{ b.shared_in.data, b.shared_in.head, x, y }, bytesOf(&push), tm.groups(.expert_in, HID, n, 1));
+                        } else {
+                            const o = mm.Options{ .ty = b.shared_in.ty, .mode = .expert_in, .k = BATCH_K, .group = .dense, .rows_per_wg = 8 };
+                            try s.c.dispatch(try s.pipeline(.{ .packed_ = o }), &.{ b.shared_in.data, b.shared_in.head, x, y, w.groups, w.list }, bytesOf(&push), mm.groups(o, HID, n, 1));
+                        }
+                    },
+                }
+            }
+            const b = s.r.block(i).?;
+            const y = range(s.w.index, sa.INDEX, at, n);
+            switch (stage) {
+                .recurrent => {},
+                .attention => try s.product(2048, b.mixer.attention.index, x, y, .{ .n_tok = n, .rows = sa.INDEX, .y_stride = sa.INDEX }, 1),
+                .draft_keys => try s.product(2048, b.mixer.attention.index, x, y, .{ .n_tok = n, .rows = 128, .row0 = sa.INDEX - 128, .y_off = sa.INDEX - 128, .y_stride = sa.INDEX }, 1),
+                .experts => try s.product(2048, b.router, x, range(s.w.logit, moe.LOGITS, at, n), .{ .n_tok = n, .rows = moe.EXPERTS + 1, .y_stride = moe.LOGITS }, 1),
             }
         }
 
         /// Begins a stage. If each GPU has mixed the inputs of its own tokens, both get all of them: they are FP16 values
         /// already. The products of the own tokens run during the transfers.
-        fn begin(s: *Recorder, in: Inputs, label: []const u8) !void {
+        fn begin(s: *Recorder, stage: Stage, i: usize, label: []const u8) !void {
             if (s.split) {
-                const ar = &s.m.ar;
+                const ar = &s.m.ar.?;
                 const at = s.other();
                 const n = s.n - s.own;
                 try ar.put(s.c, s.g, s.op, s.part(s.w.x, EMBD), s.own * EMBD, .half);
                 ar.publish(s.c, s.g, s.op);
-                try s.inputs(in, s.at, s.own);
+                try s.inputs(stage, i, s.at, s.own);
                 try ar.receive(s.c, s.g, s.op);
                 try ar.get(s.c, s.g, s.op, range(s.w.x, EMBD, at, n), n * EMBD, .half);
                 s.op += 1;
                 try s.sync("gather");
-                try s.inputs(in, at, n);
-            } else try s.inputs(in, 0, s.n);
+                try s.inputs(stage, i, at, n);
+            } else try s.inputs(stage, i, 0, s.n);
             try s.sync(label);
         }
 
-        /// The operation that computes this GPU's partial result `out` of a stage.
-        const Output = union(enum) { product: struct { w: Matrix, x: Span }, experts };
-
-        fn output(s: *Recorder, o: Output, at: u32, n: u32) !void {
-            const w = s.w;
-            const y = range(w.out, EMBD, at, n);
-            const few = s.n <= MAX_TRACK;
-            switch (o) {
-                .product => |p| try s.product(2048, p.w, range(p.x, EMBD, at, n), y, .{ .n_tok = n, .rows = EMBD }, 1),
-                .experts => try s.c.dispatch(if (few) &s.r.pipes.mix_parts else &s.r.pipes.mix, &.{ range(w.logit, moe.LOGITS, at, n), range(w.weight, moe.USED, at, n), range(w.expert, moe.USED * EMBD, at, n), range(w.shared, EMBD, at, n), y }, &.{}, .{ n, if (few) MIX_PARTS else 1, 1 }),
+        /// The operation that computes the partial results `out` of a stage.
+        fn output(s: *Recorder, stage: Stage, i: usize, at: u32, n: u32) !void {
+            for (s.shares) |*r| {
+                const w = &r.work;
+                const b = r.block(i).?;
+                const y = range(w.out, EMBD, at, n);
+                const push = mm.Push{ .n_tok = n, .rows = EMBD };
+                switch (stage) {
+                    // `query` is the gated output here.
+                    .recurrent => try s.product(2048, b.mixer.recurrent.out, range(w.query, EMBD, at, n), y, push, 1),
+                    .attention => try s.product(2048, b.mixer.attention.out, range(w.heads, EMBD, at, n), y, push, 1),
+                    .experts => try s.c.dispatch(if (s.few()) &s.r.pipes.mix_parts else &s.r.pipes.mix, &.{ range(w.logit, moe.LOGITS, at, n), range(w.weight, moe.USED, at, n), range(w.expert, moe.USED * EMBD, at, n), range(w.shared, EMBD, at, n), y }, &.{}, .{ n, if (s.few()) MIX_PARTS else 1, 1 }),
+                    .draft_keys => unreachable,
+                }
             }
         }
 
         /// Ends a stage: exchanges the partial results. What the peer needs is computed first and sent during the rest.
-        fn finish(s: *Recorder, o: Output, label: []const u8) !void {
-            const ar = &s.m.ar;
+        fn finish(s: *Recorder, stage: Stage, i: usize, label: []const u8) !void {
             if (s.split) {
+                const ar = &s.m.ar.?;
                 const n = s.n - s.own;
-                try s.output(o, s.other(), n);
+                try s.output(stage, i, s.other(), n);
                 try s.sync(label);
                 try ar.put(s.c, s.g, s.op, range(s.w.out, EMBD, s.other(), n), n * EMBD, .half);
                 ar.publish(s.c, s.g, s.op);
-                try s.output(o, s.at, s.own);
+                try s.output(stage, i, s.at, s.own);
                 s.c.sync();
                 try ar.receive(s.c, s.g, s.op);
                 s.peer = ar.theirs(s.g, s.op, s.own * EMBD, .half);
             } else {
-                try s.output(o, 0, s.n);
+                try s.output(stage, i, 0, s.n);
                 try s.sync(label);
-                s.peer = try ar.exchange(s.c, s.g, s.op, s.w.out, s.n * EMBD, s.precision());
+                s.peer = if (s.m.ar) |*ar| try ar.exchange(s.c, s.g, s.op, s.w.out, s.n * EMBD, s.precision()) else range(s.shares[1].work.out, EMBD, 0, s.n);
             }
             s.op += 1;
-            try s.c.mark("reduce");
+            if (!s.alone()) try s.c.mark("reduce");
         }
 
         /// Lets the CPU go on. There must be no exchanges after this.
         fn signal(s: *Recorder) void {
-            s.m.ar.signal(s.c, s.g, s.op);
+            if (s.m.ar) |*ar| ar.signal(s.c, s.g, s.op) else s.c.barrier();
             s.op += 1;
         }
 
@@ -922,81 +1073,126 @@ pub const Model = struct {
             return s.op;
         }
 
-        fn recurrent(s: *Recorder, d: *const Recurrent) !void {
-            const w = s.w;
+        fn recurrent(s: *Recorder, i: usize) !void {
             const eps = s.m.spec.rms_eps;
             const sg = s.m.gpus[s.g].ctx.subgroup_size;
-            try s.begin(.{ .recurrent = d }, "dn in");
-            try s.c.dispatch(if (s.track) &s.r.pipes.conv_track else &s.r.pipes.conv, &.{ w.proj, d.taps, d.hist, w.conv, w.prm }, bytesOf(&dn.ConvPush{ .n_tok = s.n, .stride = s.stride() }), .{ HK * 128 / sg, 1, 1 });
+            const p = &s.r.pipes;
+            try s.begin(.recurrent, i, "dn in");
+            for (s.shares) |*r| {
+                const w = &r.work;
+                const d = &r.block(i).?.mixer.recurrent;
+                try s.c.dispatch(if (s.track) &p.conv_track else &p.conv, &.{ w.proj, d.taps, d.hist, w.conv, w.prm }, bytesOf(&dn.ConvPush{ .n_tok = s.n, .stride = s.stride() }), .{ HK * 128 / sg, 1, 1 });
+            }
             try s.sync("dn conv");
-            try s.c.dispatch(if (s.track) &s.r.pipes.state_track else &s.r.pipes.state, &.{ d.state, w.conv, w.conv, w.rates, d.a_dt, w.heads, w.prm }, bytesOf(&dn.StatePush{ .n_tok = s.n, .eps = eps, .stride = s.stride() }), .{ HK * 512 / sg, 1, 1 });
+            for (s.shares) |*r| {
+                const w = &r.work;
+                const d = &r.block(i).?.mixer.recurrent;
+                try s.c.dispatch(if (s.track) &p.state_track else &p.state, &.{ d.state, w.conv, w.conv, w.rates, d.a_dt, w.heads, w.prm }, bytesOf(&dn.StatePush{ .n_tok = s.n, .eps = eps, .stride = s.stride() }), .{ HK * 512 / sg, 1, 1 });
+            }
             try s.sync("dn state");
-            // `query` doubles as the gated output here.
-            try s.c.dispatch(&s.r.pipes.gate, &.{ w.heads, d.norm, w.proj, w.query }, bytesOf(&dn.GatePush{ .eps = eps }), .{ HK * 2, s.n, 1 });
+            for (s.shares) |*r| {
+                const w = &r.work;
+                try s.c.dispatch(&p.gate, &.{ w.heads, r.block(i).?.mixer.recurrent.norm, w.proj, w.query }, bytesOf(&dn.GatePush{ .eps = eps }), .{ HK * 2, s.n, 1 });
+            }
             try s.sync("dn gate");
-            try s.finish(.{ .product = .{ .w = d.out, .x = w.query } }, "project");
+            try s.finish(.recurrent, i, "project");
         }
 
-        fn attention(s: *Recorder, a: *const Attention) !void {
-            const w = s.w;
+        fn attention(s: *Recorder, i: usize) !void {
             const p = &s.r.pipes;
             const eps = bytesOf(&sa.EpsPush{ .eps = s.m.spec.rms_eps });
-            try s.begin(.{ .attention = a }, "attn in");
-            try s.c.dispatch(&p.prep, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, eps, .{ 9, s.n, 1 });
-            try s.c.dispatch(&p.index_query, &.{ w.index, a.index_norm, s.r.rope, w.prm, w.index_query }, eps, .{ 4, s.n, 1 });
-            try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, eps, .{ s.n, 1, 1 });
-            try s.sync("attn prep");
-            const cap = s.m.opts.context / sa.BLOCK;
-            try s.c.dispatch(&p.score, &.{ w.index_query, a.pool, w.prm, w.scores }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ std.math.divCeil(u32, cap, sa.PART) catch unreachable, s.n, 1 });
-            s.c.barrier();
-            try s.c.dispatch(&p.select, &.{ w.prm, w.scores, w.selected }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ s.n, 1, 1 });
-            try s.c.dispatch(&p.index_tail, &.{ w.index, w.prm, a.tail }, bytesOf(&sa.TokPush{ .n_tok = s.n }), .{ 1, 1, 1 });
-            try s.sync("attn select");
-            const many = s.n >= ATTEND_BATCH;
-            if (s.n <= MAX_TRACK) {
-                try s.c.dispatch(&p.attend_parts, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.part }, &.{}, .{ HK * ATTEND_PARTS, s.n, 1 });
+            try s.begin(.attention, i, "attn in");
+            for (s.shares) |*r| {
+                const w = &r.work;
+                const a = r.attention(i).?;
+                try s.c.dispatch(&p.prep, &.{ w.proj, a.norm, r.rope, w.prm, w.query, a.keys, a.values }, eps, .{ 9, s.n, 1 });
+            }
+            {
+                const w = s.w;
+                const a = s.r.attention(i).?;
+                try s.c.dispatch(&p.index_query, &.{ w.index, a.index_norm, s.r.rope, w.prm, w.index_query }, eps, .{ 4, s.n, 1 });
+                try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, eps, .{ s.n, 1, 1 });
+                try s.sync("attn prep");
+                const cap = s.m.opts.context / sa.BLOCK;
+                try s.c.dispatch(&p.score, &.{ w.index_query, a.pool, w.prm, w.scores }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ std.math.divCeil(u32, cap, sa.PART) catch unreachable, s.n, 1 });
                 s.c.barrier();
-                try s.c.dispatch(&p.attend_join, &.{ w.part, w.proj, w.heads }, &.{}, .{ HK, s.n, 1 });
-            } else try s.c.dispatch(if (many) &p.attend_batch else &p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, if (many) .{ s.n, 1, 1 } else .{ HK, s.n, 1 });
+                try s.c.dispatch(&p.select, &.{ w.prm, w.scores, w.selected }, bytesOf(&sa.SelectPush{ .cap = cap }), .{ s.n, 1, 1 });
+                try s.c.dispatch(&p.index_tail, &.{ w.index, w.prm, a.tail }, bytesOf(&sa.TokPush{ .n_tok = s.n }), .{ 1, 1, 1 });
+                try s.sync("attn select");
+            }
+            const many = s.n >= ATTEND_BATCH;
+            if (s.few()) {
+                for (s.shares) |*r| {
+                    const w = &r.work;
+                    const a = r.attention(i).?;
+                    try s.c.dispatch(&p.attend_parts, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.part }, &.{}, .{ HK * ATTEND_PARTS, s.n, 1 });
+                }
+                s.c.barrier();
+                for (s.shares) |*r| try s.c.dispatch(&p.attend_join, &.{ r.work.part, r.work.proj, r.work.heads }, &.{}, .{ HK, s.n, 1 });
+            } else for (s.shares) |*r| {
+                const w = &r.work;
+                const a = r.attention(i).?;
+                try s.c.dispatch(if (many) &p.attend_batch else &p.attend, &.{ w.query, a.keys, a.values, w.selected, w.prm, w.proj, w.heads }, &.{}, if (many) .{ s.n, 1, 1 } else .{ HK, s.n, 1 });
+            }
             try s.sync("attn");
-            try s.finish(.{ .product = .{ .w = a.out, .x = w.heads } }, "project");
+            try s.finish(.attention, i, "project");
         }
 
-        fn experts(s: *Recorder, b: *const Block) !void {
+        /// Some of a block's experts, for a share, in the same memory.
+        const Pool = struct { r: *Rank, x: Experts, first: u32, n: u32 };
+
+        fn experts(s: *Recorder, i: usize) !void {
             const w = s.w;
             const p = &s.r.pipes;
+            const b = s.r.block(i).?;
             // Few tokens rarely share experts, so grouping them would not pay.
-            const single = s.n <= MAX_TRACK;
+            const single = s.few();
             const kx: u32 = if (single) 1 else BATCH_K_EXPERT;
             const tiled = s.tiled and s.n >= TILED_EXPERTS;
-            try s.begin(.{ .experts = b }, "router");
+            try s.begin(.experts, i, "router");
             try s.c.dispatch(if (single) &p.topk else &p.topk_lists, &.{ w.logit, w.list, w.weight, w.count }, bytesOf(&moe.TopKPush{ .cap = s.n }), .{ s.n, 1, 1 });
-            try s.product(256, b.shared_out, w.shared_hidden, w.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
+            for (s.shares) |*r| try s.product(256, r.block(i).?.shared_out, r.work.shared_hidden, r.work.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
             try s.sync("topk");
-            const oi = mm.Options{ .ty = b.experts_in.ty, .mode = .expert_in, .k = kx, .rows_per_wg = if (single) 8 else 32, .group = if (single) .single else .lists };
-            const oo = mm.Options{ .ty = b.experts_out.ty, .mode = .expert_out, .cols = 256, .k = kx, .rows_per_wg = 64, .group = oi.group };
-            const pin = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oi.ty, .mode = oi.mode, .group = .lists } } else .{ .packed_ = oi });
-            const pout = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists } } else .{ .packed_ = oo });
+            var list: [4]Pool = undefined;
+            var n: usize = 0;
+            for (s.shares) |*r| {
+                const x = r.block(i).?;
+                if (x.pinned > 0) {
+                    list[n] = .{ .r = r, .x = x.hot, .first = 0, .n = x.pinned };
+                    n += 1;
+                }
+                if (x.pinned < moe.EXPERTS) {
+                    list[n] = .{ .r = r, .x = x.cold, .first = x.pinned, .n = moe.EXPERTS - x.pinned };
+                    n += 1;
+                }
+            }
+            const pools = list[0..n];
+            const partial = b.pinned > 0 and b.pinned < moe.EXPERTS;
+            const any = pools[0].x;
+            const oi = mm.Options{ .ty = any.in.ty, .mode = .expert_in, .k = kx, .rows_per_wg = if (single) 8 else 32, .group = if (single) .single else .lists, .partial = partial };
+            const oo = mm.Options{ .ty = any.out.ty, .mode = .expert_out, .cols = 256, .k = kx, .rows_per_wg = 64, .group = oi.group, .partial = partial };
+            const pin = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oi.ty, .mode = oi.mode, .group = .lists, .partial = partial } } else .{ .packed_ = oi });
+            const pout = try s.pipeline(if (tiled) .{ .tiled = .{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists, .partial = partial } } else .{ .packed_ = oo });
             const gi = if (tiled) tm.rowGroups(.expert_in, HID) else mm.groups(oi, HID, 1, 1)[0];
             const go = if (tiled) tm.rowGroups(.expert_out, EMBD) else mm.groups(oo, EMBD, 1, 1)[0];
-            const bi = [_]Span{ b.experts_in.data, b.experts_in.head, w.x, w.expert_hidden, w.groups, w.list };
-            const bo = [_]Span{ b.experts_out.data, b.experts_out.head, w.expert_hidden, w.expert, w.groups, w.list };
-            const push_in = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID, .aux = s.n };
-            const push_out = mm.Push{ .n_tok = s.n, .rows = EMBD, .x_stride = HID, .aux = s.n };
-            if (single) {
-                try s.c.dispatch(pin, &bi, bytesOf(&push_in), .{ gi, moe.USED * s.n, 1 });
-                try s.sync("experts in");
-                try s.c.dispatch(pout, &bo, bytesOf(&push_out), .{ go, moe.USED * s.n, 1 });
-            } else {
+            if (!single) {
                 try s.c.dispatch(if (tiled) &p.plan_tiled else &p.plan, &.{ w.count, w.groups }, bytesOf(&moe.PlanPush{ .in_groups = gi, .out_groups = go }), .{ 1, 1, 1 });
                 s.c.barrier();
                 try s.c.mark("topk");
-                try s.c.dispatchIndirect(pin, &bi, bytesOf(&push_in), w.groups);
-                try s.sync("experts in");
-                try s.c.dispatchIndirect(pout, &bo, bytesOf(&push_out), w.groups.sub(16, 16));
+            }
+            for (pools) |x| {
+                const push = mm.Push{ .n_tok = s.n, .rows = HID, .y_stride = HID, .aux = s.n, .row0 = if (partial) x.first else 0, .z_rows = if (partial) x.n else 0 };
+                const spans = [_]Span{ x.x.in.data, x.x.in.head, w.x, x.r.work.expert_hidden, w.groups, w.list };
+                if (single) try s.c.dispatch(pin, &spans, bytesOf(&push), .{ gi, moe.USED * s.n, 1 }) else try s.c.dispatchIndirect(pin, &spans, bytesOf(&push), w.groups);
+            }
+            try s.sync("experts in");
+            for (pools) |x| {
+                const push = mm.Push{ .n_tok = s.n, .rows = EMBD, .x_stride = HID, .aux = s.n, .row0 = if (partial) x.first else 0, .z_rows = if (partial) x.n else 0 };
+                const spans = [_]Span{ x.x.out.data, x.x.out.head, x.r.work.expert_hidden, x.r.work.expert, w.groups, w.list };
+                if (single) try s.c.dispatch(pout, &spans, bytesOf(&push), .{ go, moe.USED * s.n, 1 }) else try s.c.dispatchIndirect(pout, &spans, bytesOf(&push), w.groups.sub(16, 16));
             }
             try s.sync("experts out");
-            try s.finish(.experts, "mix");
+            try s.finish(.experts, i, "mix");
         }
 
         fn inject(s: *Recorder, x: *const Ngram) !void {
@@ -1042,8 +1238,11 @@ pub const Model = struct {
             const a = &d.block.mixer.attention;
             const eps = s.m.spec.rms_eps;
             try s.draftInput(d, true);
-            try s.begin(.{ .draft_keys = a }, "draft");
-            try s.c.dispatch(&p.draft_keys, &.{ w.proj, a.norm, s.r.rope, w.prm, w.query, a.keys, a.values }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 1, s.n, 1 });
+            try s.begin(.draft_keys, s.r.blocks.len, "draft");
+            for (s.shares) |*r| {
+                const own = r.attention(r.blocks.len).?;
+                try s.c.dispatch(&p.draft_keys, &.{ r.work.proj, own.norm, r.rope, w.prm, r.work.query, own.keys, own.values }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ 1, s.n, 1 });
+            }
             try s.c.dispatch(&p.index_pool, &.{ w.index, a.index_norm, s.r.rope, w.prm, a.tail, a.pool }, bytesOf(&sa.EpsPush{ .eps = eps }), .{ s.n, 1, 1 });
             try s.sync("draft");
             try s.c.dispatch(&p.index_tail, &.{ w.index, w.prm, a.tail }, bytesOf(&sa.TokPush{ .n_tok = s.n }), .{ 1, 1, 1 });
@@ -1069,7 +1268,8 @@ pub const Model = struct {
         const r = &self.ranks[g];
         const w = &r.work;
         const n = shape.n;
-        var s = Recorder{ .m = self, .g = g, .r = r, .c = c, .w = w, .n = n, .own = n, .track = shape.tracked(), .tiled = n >= TILED and self.tiles };
+        const shares = if (self.n_gpu == 1) &self.ranks else self.ranks[g..][0..1];
+        var s = Recorder{ .m = self, .g = g, .r = r, .shares = shares, .c = c, .w = w, .n = n, .own = n, .track = shape.tracked(), .tiled = n >= TILED and self.tiles };
         try c.begin();
         if (shape.kind == .draft) return self.recordDraft(&s);
         c.copy(r.input.sub(0, n * @sizeOf(Row)), w.prm);
@@ -1080,26 +1280,28 @@ pub const Model = struct {
         const combine_norm = if (s.precision() == .half) &r.pipes.combine_norm_half else &r.pipes.combine_norm;
         const combine = if (s.precision() == .half) &r.pipes.combine_half else &r.pipes.combine;
         for (r.blocks, 0..) |*b, i| {
+            // Operating systems reset a GPU that works on one submission for too long.
+            if (s.alone() and n > FEW and i > 0) try c.pause();
             if (i == 0) {
                 if (b.ngram != null) return error.UnsupportedShape;
                 try s.streams(&r.pipes.init_norm, w.emb, b.mix.gamma, 0, n);
             } else if (b.ngram) |*x| {
                 try s.streams(combine, w.out, b.mix.gamma, 0, n);
                 try s.inject(x); // convolves the streams of successive tokens
-                if (s.tiled) s.divide();
+                if (s.tiled and !s.alone()) s.divide();
                 try s.streams(&r.pipes.norm, w.out, b.mix.gamma, 0, s.own);
             } else try s.streams(combine_norm, w.out, b.mix.gamma, 0, s.own);
             try s.mixStreams(&b.mix, hyper.LOW, s.own);
             switch (b.mixer) {
-                .recurrent => |*d| try s.recurrent(d),
-                .attention => |*a| try s.attention(a),
+                .recurrent => try s.recurrent(i),
+                .attention => try s.attention(i),
             }
             if (self.trace_ops == s.op) return s.stop();
             // Without predictions, the last expert layer has no effect on any state.
             if (i + 1 == r.blocks.len and shape.logits == .none and r.draft == null) break;
             try s.streams(combine_norm, w.out, b.ffn.gamma, 0, s.own);
             try s.mixStreams(&b.ffn, hyper.LOW, s.own);
-            try s.experts(b);
+            try s.experts(i);
             if (self.trace_ops == s.op) return s.stop();
         }
         const rows: u32 = switch (shape.logits) {
@@ -1122,10 +1324,12 @@ pub const Model = struct {
         if (rows > 0) {
             try s.mixStreams(&r.head, LOW, rows);
             const half = self.n_vocab / 2;
-            try s.product(2048, r.output, w.x, w.vocab, .{ .n_tok = rows, .rows = half, .y_stride = half }, 1);
+            for (shares) |*x| try s.product(2048, x.output, w.x, x.work.vocab, .{ .n_tok = rows, .rows = half, .y_stride = half }, 1);
             c.sync();
-            const push = batch_rows.EmitPush{ .t0 = n - rows, .half = half, .lead = self.leadRows(), .me = @intCast(g) };
-            try c.dispatch(&r.pipes.emit, &.{ w.vocab, r.logits, w.prm }, bytesOf(&push), .{ std.math.divCeil(u32, half, 4 * 64) catch unreachable, rows, 1 });
+            for (shares, g..) |*x, me| {
+                const push = batch_rows.EmitPush{ .t0 = n - rows, .half = half, .lead = self.leadRows(), .me = @intCast(me) };
+                try c.dispatch(&r.pipes.emit, &.{ x.work.vocab, r.logits, w.prm }, bytesOf(&push), .{ std.math.divCeil(u32, half, 4 * 64) catch unreachable, rows, 1 });
+            }
             // What follows is only for the next batch, which will wait for it on the GPU.
             if (!split) s.signal() else c.barrier();
             try c.mark("output");
@@ -1138,7 +1342,7 @@ pub const Model = struct {
         return s.op;
     }
 
-    /// Output rows are split between the GPUs in two runs: tokens below `2 leadRows()`, which the draft block can
+    /// Output rows are split between the shares in two runs: tokens below `2 leadRows()`, which the draft block can
     /// propose, then the others.
     fn leadRows(self: *const Model) u32 {
         return @min(DRAFT_VOCAB, self.n_vocab / 512 * 512) / 2;
@@ -1155,17 +1359,17 @@ pub const Model = struct {
         c.copy(r.input.sub(EMB_AT, n * EMBD * 4), w.emb);
         c.barrier();
         try s.draftInput(d, false);
-        try s.attention(&d.block.mixer.attention);
+        try s.attention(r.blocks.len);
         try s.streams(&r.pipes.combine_norm, w.out, d.block.ffn.gamma, 0, n);
         try s.mixStreams(&d.block.ffn, hyper.LOW, n);
-        try s.experts(&d.block);
+        try s.experts(r.blocks.len);
         try s.streams(&r.pipes.combine_norm, w.out, d.head.gamma, 0, n);
         try s.keepStreams(n);
         try s.mixStreams(&d.head, LOW, n);
         const lead = self.leadRows();
-        try s.product(2048, r.output, w.x, w.vocab, .{ .n_tok = n, .rows = lead, .y_stride = lead }, 1);
+        for (s.shares) |*x| try s.product(2048, x.output, w.x, x.work.vocab, .{ .n_tok = n, .rows = lead, .y_stride = lead }, 1);
         try s.sync("output");
-        try c.dispatch(&r.pipes.draft_pick, &.{ w.vocab, r.picks.sub(s.g * MAX_STREAMS * PICK_BYTES, n * PICK_BYTES) }, bytesOf(&dh.PickPush{ .rows = lead }), .{ n, 1, 1 });
+        for (s.shares, s.g..) |*x, me| try c.dispatch(&r.pipes.draft_pick, &.{ x.work.vocab, r.picks.sub(me * MAX_STREAMS * PICK_BYTES, n * PICK_BYTES) }, bytesOf(&dh.PickPush{ .rows = lead }), .{ n, 1, 1 });
         try c.mark("output");
         return s.stop();
     }
@@ -1182,7 +1386,7 @@ pub const Model = struct {
 
     /// Turns cooperative matrices on or off, if the GPUs have them.
     pub fn useTiles(self: *Model, on: bool) void {
-        self.tiles = on and self.gpus[0].ctx.matrices and self.gpus[1].ctx.matrices;
+        self.tiles = on and self.hasMatrices();
         for (&self.recordings) |*r| r.shape = null;
     }
 
@@ -1269,13 +1473,25 @@ pub const Model = struct {
     fn prepareRecording(self: *Model, rec: *Recording, shape: Shape) !void {
         if (std.meta.eql(rec.shape, @as(?Shape, shape))) return;
         rec.shape = null;
-        for (0..2) |g| rec.ops = try self.record(g, &rec.cmd[g], shape);
+        if (!rec.ready) {
+            var made: usize = 0;
+            errdefer for (rec.cmd[0..made]) |*c| c.deinit();
+            for (rec.cmd[0..self.n_gpu], self.gpus[0..self.n_gpu]) |*c, *g| {
+                c.* = try tp.Cmd.init(g, .{ .max_sets = if (shape.kind == .trunk) 4096 else 256, .profile = self.opts.profile });
+                c.how = self.opts.sync;
+                // A large batch may move all host experts and has no reductions after which a stall would show.
+                if (self.n_gpu == 1) c.timeout_s = 120;
+                made += 1;
+            }
+            rec.ready = true;
+        }
+        for (0..self.n_gpu) |g| rec.ops = try self.record(g, &rec.cmd[g], shape);
         rec.shape = shape;
     }
 
     /// After a failure, the states of all streams are unknown.
     fn submit(self: *Model, rec: *Recording) !void {
-        self.ar.run(self.io, .{ &rec.cmd[0], &rec.cmd[1] }, rec.ops) catch |e| {
+        (if (self.ar) |*ar| ar.run(self.io, .{ &rec.cmd[0], &rec.cmd[1] }, rec.ops) else rec.cmd[0].run()) catch |e| {
             self.fail();
             return e;
         };
@@ -1534,7 +1750,7 @@ pub const Model = struct {
         var unopened: usize = 0;
         for (self.streams[0..self.places]) |*s| unopened += @intFromBool(s.phase == .closed);
         const free = std.mem.count(bool, self.slots[0..self.n_slot], &.{false});
-        return @min(MAX_TRACK, texts + (free -| unopened));
+        return @min(self.track, texts + (free -| unopened));
     }
 
     /// Evaluates a batch for all waiting streams. The caller holds `gate`.
@@ -1640,7 +1856,7 @@ pub const Model = struct {
         for (set, most[0..set.len], found[0..set.len]) |s, *m, *f| {
             const room = @min(limit - total, self.opts.context - s.position() - 1);
             const seen = self.tokens(s.seq).items;
-            f.* = policy.repeat(set.len, total, limit, lookup(seen, s.prior, s.toks[0], s.toks[1..][0..@min(room, self.opts.lookup)]));
+            f.* = policy.repeat(set.len, total, limit, lookup(seen, s.prior, s.toks[0], s.toks[1..][0..@min(room, self.lookup)]));
             m.* = if (f.* > 0) f.* else @min(room, self.opts.draft);
         }
         // Places go to the guesses that are usually the most likely.
@@ -1673,9 +1889,11 @@ pub const Model = struct {
                 n += 1;
             }
         }
+        // The draft block's guesses are not certain enough for more.
+        const drafts = @min(limit, total + FEW - set.len);
         var ms: f32 = 0;
         while (true) {
-            n = policy.draftFor(set.len, total, limit, sure[0..n]).n;
+            n = policy.draftFor(set.len, total, drafts, sure[0..n]).n;
             if (n == 0) break;
             var in: [MAX_STREAMS]DraftInput = undefined;
             for (in[0..n], going[0..n]) |*x, i| {
@@ -1697,7 +1915,7 @@ pub const Model = struct {
                 going[j] = next[1];
                 picks[j] = next[2];
             }
-            const kept = policy.keep(set.len, total, limit, sure[0..n]);
+            const kept = policy.keep(set.len, total, drafts, sure[0..n]);
             n = 0;
             for (0..kept) |k| {
                 const s = set[going[k]];
@@ -1747,13 +1965,14 @@ pub const Model = struct {
 
     /// Forgets all sequences. No stream may be open.
     fn reset(self: *Model) !void {
-        for (&self.gpus, &self.ranks) |*g, *r| try g.clear(r.work.count);
+        for (self.gpus[0..self.n_gpu], self.ranks[0..self.n_gpu]) |*g, *r| try g.clear(r.work.count);
         self.cache.clear();
         self.dirty = false;
     }
 
     fn clearState(self: *Model, slot: usize) !void {
-        for (&self.gpus, &self.ranks) |*g, *r| {
+        for (&self.ranks, 0..) |*r, share| {
+            const g = self.gpuOf(share);
             try g.clear(r.recurrent.sub(slot * self.version_bytes, self.version_bytes));
             try g.clear(r.work.hidden.sub(slot * STREAMS * 4, STREAMS * 4));
         }
@@ -1766,7 +1985,8 @@ pub const Model = struct {
     /// Copies the last state of a stream to saved state `i`, or back.
     fn copyState(self: *Model, i: usize, s: *const Stream, restore: bool) !void {
         const slot = s.slots[s.row];
-        for (&self.gpus, &self.ranks) |*g, *r| {
+        for (&self.ranks, 0..) |*r, share| {
+            const g = self.gpuOf(share);
             const there = r.checkpoints.sub(i * self.savedBytes(r), self.savedBytes(r));
             const live = [_]Span{ r.recurrent.sub(slot * self.version_bytes, self.version_bytes), r.tails.sub(s.seq * tailBytes(r), tailBytes(r)), r.work.hidden.sub(@as(u64, slot) * STREAMS * 4, STREAMS * 4) };
             var pairs: [live.len][2]Span = undefined;
@@ -1787,13 +2007,17 @@ pub const Model = struct {
     /// Copies the attention caches of the first `len` positions of a sequence.
     fn copyCaches(self: *Model, from: usize, to: usize, len: usize) !void {
         const cap = self.opts.context;
-        for (&self.gpus, &self.ranks) |*g, *r| {
+        for (&self.ranks, 0..) |*r, share| {
+            const g = self.gpuOf(share);
             var pairs: std.ArrayList([2]Span) = .empty;
             defer pairs.deinit(self.gpa);
             for (0..r.blocks.len + 1) |i| if (r.attention(i)) |a| inline for (.{ "keys", "values", "pool" }) |name| {
-                const row = @field(CACHE_ROW, name);
-                const all = @field(a, name);
-                try pairs.append(self.gpa, .{ all.sub(from * cap * row, len * row), all.sub(to * cap * row, len * row) });
+                const split = comptime !std.mem.eql(u8, name, "pool");
+                if (split or share < self.n_gpu) {
+                    const row = @field(CACHE_ROW, name);
+                    const all = @field(a, name);
+                    try pairs.append(self.gpa, .{ all.sub(from * cap * row, len * row), all.sub(to * cap * row, len * row) });
+                }
             };
             try g.copyNow(pairs.items);
         }
@@ -1824,7 +2048,8 @@ pub const Model = struct {
                 try s.restart();
                 if (pass == 0) try s.eval(toks, false) else for (toks) |t| try s.eval(&.{t}, false);
                 const last = if (pass == 0) toks.len - 1 else 0;
-                for (&self.gpus, &self.ranks, &seen[pass]) |*g, *r, *to| {
+                for (&self.ranks, &seen[pass], 0..) |*r, *to, share| {
+                    const g = self.gpuOf(share);
                     var at: usize = 0;
                     inline for (probes, sizes, strides) |name, n, stride| {
                         try g.download(@field(r.work, name).sub(last * stride * 4, n * 4), std.mem.sliceAsBytes(to[at..][0..n]));
@@ -1870,9 +2095,16 @@ pub const Model = struct {
         }
         try s.restart(); // batches take a little longer further on
         var policy = Policy.init(@splat(1), @splat(1));
-        const largest = @max(self.opts.draft, self.opts.lookup) + 1;
-        const sizes = @min(MAX_TRACK, if (self.places > 1) @max(largest, self.places) else largest);
-        for (policy.batch[1..], 1..) |*ms, n| ms.* = if (n <= sizes) try self.typical(s, toks[0..n], true) else policy.batch[n - 1];
+        const largest = @max(self.opts.draft, self.lookup) + 1;
+        const sizes = if (self.places > 1) @max(largest, self.places) else largest;
+        var known: usize = 0;
+        for (policy.batch[1..], 1..) |*ms, n| {
+            if (n > sizes) ms.* = policy.batch[n - 1] else if (n <= FEW or n % 4 == 0 or n == sizes) {
+                ms.* = try self.typical(s, toks[0..n], true);
+                guess_policy.interpolate(&policy.batch, known, n);
+                known = n;
+            }
+        }
         for (policy.draft[1..], 1..) |*ms, n| ms.* = if (self.opts.draft == 0) 0 else if (n <= self.places) try self.typical(s, toks[0..n], false) else policy.draft[n - 1];
         self.policy = .init(policy.batch, policy.draft);
         try s.restart();
@@ -1912,7 +2144,7 @@ pub const Model = struct {
 
     /// Prints how long draft steps and batches of each tracked size take.
     pub fn timeBatches(self: *Model, w: *Io.Writer) !void {
-        try w.print("measured by warmUp: draft steps {any:.2} ms, batches {any:.2}\n", .{ self.policy.draft[1..][0..self.places], self.policy.batch[1..] });
+        try w.print("measured by warmUp: draft steps {any:.2} ms, batches {any:.2}\n", .{ self.policy.draft[1..][0..self.places], self.policy.batch[1..][0..self.track] });
         const s = try self.open(&.{});
         defer s.close();
         const reps = 12;
@@ -1920,7 +2152,8 @@ pub const Model = struct {
         for ([_]bool{ false, true }) |trunk| {
             if (!trunk and self.opts.draft == 0) continue;
             try w.writeAll(if (trunk) ", batches" else "draft steps");
-            for (1..(if (trunk) MAX_TRACK else self.places) + 1) |n| {
+            for (1..(if (trunk) self.track else self.places) + 1) |n| {
+                if (n > FEW and n % 8 != 0) continue;
                 var t0 = Io.Timestamp.now(self.io, .awake);
                 for (0..reps + 1) |r| {
                     if (r == 1) t0 = Io.Timestamp.now(self.io, .awake); // the first one records
@@ -1940,7 +2173,7 @@ pub const Model = struct {
         if (rec.shape == null) return;
         const ts = try self.gpa.alloc(u64, 8192);
         defer self.gpa.free(ts);
-        for (0..2) |g| {
+        for (0..self.n_gpu) |g| {
             const c = &rec.cmd[g];
             const t = try c.timestamps(ts);
             const ns = self.gpus[g].ctx.timestamp_period;
@@ -2035,7 +2268,7 @@ test "repeated text is continued" {
 
 // --- weights ---------------------------------------------------------------------------------------------------------
 
-/// `rows` consecutive destination rows. Per GPU: the first source row and the first column of each half row.
+/// `rows` consecutive destination rows. Per share: the first source row and the first column of each half row.
 const Piece = struct { src: usize = 0, rows: usize, row: [2]usize, col: [2][2]usize = .{ .{ 0, 0 }, .{ 0, 0 } } };
 
 const Job = union(enum) {
@@ -2049,6 +2282,8 @@ const Job = union(enum) {
         first: usize,
         rows: usize,
         dst: [2]Matrix,
+        /// The second share uses the first one's matrix.
+        same: bool,
     },
     /// Part of a mapped file to bring into memory.
     pages: struct { src: shards.Located, off: u64, mem: []const u8 },
@@ -2079,12 +2314,29 @@ const Loader = struct {
         for (srcs) |s| if (s.info.ggml_type != ty) return error.MixedTypes;
         var rows: usize = 0;
         for (pieces) |p| rows += p.rows;
+        const same = l.m.n_gpu == 1 and shared(pieces);
         var dst: [2]Matrix = undefined;
-        for (&dst, &l.m.gpus) |*d, *g| d.* = .{
+        for (&dst, 0..) |*d, g| d.* = if (same and g == 1) dst[0] else .{
             .ty = ty,
-            .data = try g.alloc(lay.dataWords(rows, cols) * 4),
-            .head = try g.alloc(lay.headWords(rows, cols) * 4),
+            .data = try l.m.gpuOf(g).alloc(lay.dataWords(rows, cols) * 4),
+            .head = try l.m.gpuOf(g).alloc(lay.headWords(rows, cols) * 4),
         };
+        try l.fill(dst, same, srcs, cols, cuts, pieces);
+        return dst;
+    }
+
+    /// Both shares need the same values, so one copy is enough on a single GPU.
+    fn shared(pieces: []const Piece) bool {
+        return for (pieces) |p| {
+            if (p.row[0] != p.row[1] or !std.meta.eql(p.col[0], p.col[1])) break false;
+        } else true;
+    }
+
+    /// Plans to load a matrix into memory that it already has.
+    fn fill(l: *Loader, dst: [2]Matrix, same: bool, srcs: []const shards.Located, cols: usize, cuts: usize, pieces: []const Piece) !void {
+        const lay = pack.layout(dst[0].ty).?;
+        var rows: usize = 0;
+        for (pieces) |p| rows += p.rows;
         // Slices of about 16 MiB keep the loader's own memory small.
         const own = try l.arena.dupe(shards.Located, srcs);
         const most = @max(64, (16 << 20) / (4 * (lay.dataWords(1, cols) + lay.headWords(1, cols))));
@@ -2107,10 +2359,9 @@ const Loader = struct {
                     used = 0;
                 }
             }
-            try l.jobs.append(l.m.gpa, .{ .matrix = .{ .srcs = own, .pieces = part.items, .cols = cols, .cuts = cuts, .first = first, .rows = n, .dst = dst } });
+            try l.jobs.append(l.m.gpa, .{ .matrix = .{ .srcs = own, .pieces = part.items, .cols = cols, .cuts = cuts, .first = first, .rows = n, .dst = dst, .same = same } });
             first += n;
         }
-        return dst;
     }
 
     /// File position of a job's first read; jobs run in this order to keep the disk sequential.
@@ -2154,8 +2405,8 @@ const Loader = struct {
     }
 
     fn put(l: *Loader, g: usize, x: []const f32) !Span {
-        const s = try l.m.gpus[g].alloc(x.len * 4);
-        try l.m.gpus[g].upload(s, std.mem.sliceAsBytes(x));
+        const s = try l.m.gpuOf(g).alloc(x.len * 4);
+        try l.m.gpuOf(g).upload(s, std.mem.sliceAsBytes(x));
         return s;
     }
 
@@ -2242,19 +2493,112 @@ const Loader = struct {
             .{ .rows = moe.EXPERTS, .row = .{ 0, 0 } },
             .{ .src = 1, .rows = 1, .row = .{ 0, 0 } },
         });
-        const pieces = try l.arena.alloc(Piece, 2 * moe.EXPERTS);
-        for (pieces, 0..) |*p, j| p.* = .{ .src = j % 2, .rows = HID, .row = .{ j / 2 * 2 * HID, j / 2 * 2 * HID + HID } };
-        const ein = try l.matrix(&.{ try l.tensor("ffn_gate_exps.weight", &.{ EMBD, 2 * HID, moe.EXPERTS }), try l.tensor("ffn_up_exps.weight", &.{ EMBD, 2 * HID, moe.EXPERTS }) }, EMBD, 1, pieces);
-        const eout = try l.matrix(&.{try l.tensor("ffn_down_exps.weight", &.{ 2 * HID, EMBD, moe.EXPERTS })}, HID, 1, &.{.{ .rows = EMBD * moe.EXPERTS, .row = .{ 0, 0 }, .col = .{ .{ 0, 0 }, .{ HID, 0 } } }});
-        const sin = try l.matrix(&.{ try l.tensor("ffn_gate_shexp.weight", &.{ EMBD, 2 * HID }), try l.tensor("ffn_up_shexp.weight", &.{ EMBD, 2 * HID }) }, EMBD, 1, pieces[0..2]);
+        if (m.n_gpu == 2) {
+            const t = try l.expertTensors();
+            const in = try l.matrix(&t.in, EMBD, 1, try l.hiddenRows(0, moe.EXPERTS));
+            const out = try l.matrix(&t.out, HID, 1, &projection(0, moe.EXPERTS));
+            for (b, in, out) |x, i, o| x.hot = .{ .in = i, .out = o };
+        } // else `experts` follows when all other memory is known
+        const pieces = try l.hiddenRows(0, 1);
+        const sin = try l.matrix(&.{ try l.tensor("ffn_gate_shexp.weight", &.{ EMBD, 2 * HID }), try l.tensor("ffn_up_shexp.weight", &.{ EMBD, 2 * HID }) }, EMBD, 1, pieces);
         const sout = try l.matrix(&.{try l.tensor("ffn_down_shexp.weight", &.{ 2 * HID, EMBD })}, HID, 1, &.{.{ .rows = EMBD, .row = .{ 0, 0 }, .col = .{ .{ 0, 0 }, .{ HID, 0 } } }});
         for (b, 0..) |x, g| {
             x.router = router[g];
-            x.experts_in = ein[g];
-            x.experts_out = eout[g];
             x.shared_in = sin[g];
             x.shared_out = sout[g];
         }
+    }
+
+    const ExpertTensors = struct { in: [2]shards.Located, out: [1]shards.Located };
+
+    /// Those of the present block: gate and up projection, and down projection.
+    fn expertTensors(l: *Loader) !ExpertTensors {
+        const t = ExpertTensors{
+            .in = .{ try l.tensor("ffn_gate_exps.weight", &.{ EMBD, 2 * HID, moe.EXPERTS }), try l.tensor("ffn_up_exps.weight", &.{ EMBD, 2 * HID, moe.EXPERTS }) },
+            .out = .{try l.tensor("ffn_down_exps.weight", &.{ 2 * HID, EMBD, moe.EXPERTS })},
+        };
+        for ([_]shards.Located{ t.in[0], t.in[1], t.out[0] }) |x| if (pack.layout(x.info.ggml_type) == null) return error.UnsupportedQuant;
+        if (t.in[0].info.ggml_type != t.in[1].info.ggml_type) return error.MixedTypes;
+        return t;
+    }
+
+    /// Rows of the gate and the up projection of `n` experts in turn, each share its hidden units.
+    fn hiddenRows(l: *Loader, first: usize, n: usize) ![]Piece {
+        const pieces = try l.arena.alloc(Piece, 2 * n);
+        for (pieces, 0..) |*p, j| {
+            const row = (first + j / 2) * 2 * HID;
+            p.* = .{ .src = j % 2, .rows = HID, .row = .{ row, row + HID } };
+        }
+        return pieces;
+    }
+
+    /// Rows of the down projection of `n` experts, each share the columns of its hidden units.
+    fn projection(first: usize, n: usize) [1]Piece {
+        return .{.{ .rows = EMBD * n, .row = @splat(EMBD * first), .col = .{ .{ 0, 0 }, .{ HID, 0 } } }};
+    }
+
+    /// Bytes of data and head of the two matrices with `n` experts, for one share.
+    fn expertSizes(t: *const ExpertTensors, n: usize) [4]u64 {
+        const in = pack.layout(t.in[0].info.ggml_type).?;
+        const out = pack.layout(t.out[0].info.ggml_type).?;
+        return .{ in.dataWords(n * 2 * HID, EMBD) * 4, in.headWords(n * 2 * HID, EMBD) * 4, out.dataWords(n * EMBD, HID) * 4, out.headWords(n * EMBD, HID) * 4 };
+    }
+
+    /// Most bytes that aligning the matrices of a block can take, in both kinds of memory.
+    const EXPERT_PADDING = 2 * 2 * 4 * 256;
+
+    /// The experts of every block, the draft block last, if they are to be divided between device and host memory.
+    fn expertLayers(l: *Loader) ![]expert_placement.Layer {
+        const m = l.m;
+        if (m.n_gpu == 2) return &.{};
+        const n = m.ranks[0].blocks.len + @intFromBool(m.ranks[0].draft != null);
+        const layers = try l.arena.alloc(expert_placement.Layer, n);
+        for (layers, 0..) |*x, i| {
+            l.block = i;
+            const t = try l.expertTensors();
+            var bytes: u64 = 0;
+            for (expertSizes(&t, 1)) |s| bytes += 2 * s;
+            x.* = .{ .expert_bytes = bytes };
+        }
+        l.block = null;
+        return layers;
+    }
+
+    /// Allocates the experts of block `i`, the first `pinned` ones on the device, and plans to load them.
+    fn experts(l: *Loader, i: usize, pinned: u32) !void {
+        const m = l.m;
+        l.block = i;
+        defer l.block = null;
+        const t = try l.expertTensors();
+        const b = [2]*Block{ m.ranks[0].block(i).?, m.ranks[1].block(i).? };
+        for ([_]tp.Gpu.Home{ .device, .host }, [_]usize{ 0, pinned }, [_]usize{ pinned, moe.EXPERTS - pinned }) |home, first, n| {
+            if (n == 0) continue;
+            var sizes = expertSizes(&t, n);
+            var total: u64 = 0;
+            for (&sizes) |*s| {
+                s.* = std.mem.alignForward(u64, @max(16, s.*), 256);
+                total += 2 * s.*;
+            }
+            const all = try m.gpus[0].reserve(total, home);
+            var in: [2]Matrix = undefined;
+            var out: [2]Matrix = undefined;
+            var at: u64 = 0;
+            for (&in, &out) |*x, *y| {
+                x.ty = t.in[0].info.ggml_type;
+                y.ty = t.out[0].info.ggml_type;
+                for ([_]*Span{ &x.data, &x.head, &y.data, &y.head }, sizes) |s, len| {
+                    s.* = all.sub(at, len);
+                    at += len;
+                }
+            }
+            for (b, in, out) |x, xi, xo| {
+                const e = Experts{ .in = xi, .out = xo };
+                if (home == .device) x.hot = e else x.cold = e;
+            }
+            try l.fill(in, false, &t.in, EMBD, 1, try l.hiddenRows(first, n));
+            try l.fill(out, false, &t.out, HID, 1, &projection(first, n));
+        }
+        for (b) |x| x.pinned = pinned;
     }
 
     /// Key heads `8g..8g+8`; value heads `h` and `16 + h` for each of them.
@@ -2379,7 +2723,7 @@ const Loader = struct {
             .matrix => |x| {
                 const gpa = std.heap.page_allocator;
                 const ty = x.dst[0].ty;
-                // Source rows needed per GPU; overlapping ranges are read once.
+                // Source rows needed per share; overlapping ranges are read once.
                 var lo: [2][3]usize = @splat(@splat(std.math.maxInt(usize)));
                 var hi: [2][3]usize = @splat(@splat(0));
                 for (x.pieces) |p| for (0..2) |g| {
@@ -2414,7 +2758,7 @@ const Loader = struct {
                 defer gpa.free(data);
                 const head = try gpa.alloc(u32, @max(1, lay.headWords(x.rows, x.cols)));
                 defer gpa.free(head);
-                for (0..2) |g| {
+                for (0..if (x.same) 1 else 2) |g| {
                     var at: usize = 0;
                     for (x.pieces) |p| {
                         const stride = pack.nativeBytes(ty, @intCast(x.srcs[p.src].info.dims[0]));
@@ -2424,16 +2768,60 @@ const Loader = struct {
                             at += 1;
                         };
                     }
-                    l.lock[g].lockUncancelable(l.m.io);
-                    defer l.lock[g].unlock(l.m.io);
+                    const gpu = l.m.gpuOf(g);
+                    const lock = &l.lock[if (l.m.n_gpu == 1) 0 else g];
+                    lock.lockUncancelable(l.m.io);
+                    defer lock.unlock(l.m.io);
                     const skip = x.first * x.cuts * 4;
-                    try l.m.gpus[g].upload(x.dst[g].data.sub(skip * dw, data.len * 4), std.mem.sliceAsBytes(data));
-                    if (hw > 0) try l.m.gpus[g].upload(x.dst[g].head.sub(skip * hw, head.len * 4), std.mem.sliceAsBytes(head));
+                    try gpu.upload(x.dst[g].data.sub(skip * dw, data.len * 4), std.mem.sliceAsBytes(data));
+                    if (hw > 0) try gpu.upload(x.dst[g].head.sub(skip * hw, head.len * 4), std.mem.sliceAsBytes(head));
                 }
             },
         }
     }
 };
+
+test "two shares, and experts on the device and in host memory, divide the weights without gaps or overlaps" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var l = Loader{ .m = undefined, .files = undefined, .arena = arena.allocator() };
+    const whole = try l.hiddenRows(0, moe.EXPERTS);
+    // Both shares together hold every row of the gate and of the up projection once.
+    const seen = try arena.allocator().alloc([2]u8, 2 * HID * moe.EXPERTS);
+    @memset(seen, @splat(0));
+    for (whole) |p| for (p.row) |first| for (seen[first..][0..p.rows]) |*x| {
+        x[p.src] += 1;
+    };
+    for (seen) |x| try t.expectEqual([2]u8{ 1, 1 }, x);
+    // The down projection has the same rows for both, and the columns of their hidden units.
+    const down = Loader.projection(0, moe.EXPERTS)[0];
+    try t.expectEqual(EMBD * moe.EXPERTS, down.rows);
+    try t.expectEqual([2]usize{ 0, 0 }, down.row);
+    try t.expectEqual([2][2]usize{ .{ 0, 0 }, .{ HID, 0 } }, down.col);
+    // Neither can be stored once. The router can.
+    try t.expect(!Loader.shared(whole) and !Loader.shared(&.{down}));
+    try t.expect(Loader.shared(&.{.{ .rows = moe.EXPERTS, .row = .{ 0, 0 } }}));
+
+    var info = [3]gguf.TensorInfo{ .{}, .{}, .{} };
+    for (&info, [_]Type{ .iq3_s, .iq3_s, .q2_k }) |*x, ty| x.ggml_type = ty;
+    const at = struct {
+        fn f(x: *const gguf.TensorInfo) shards.Located {
+            return .{ .shard = 0, .info = x, .offset = 0, .bytes = 0 };
+        }
+    }.f;
+    const tensors = Loader.ExpertTensors{ .in = .{ at(&info[0]), at(&info[1]) }, .out = .{at(&info[2])} };
+    const all = Loader.expertSizes(&tensors, moe.EXPERTS);
+    for ([_]usize{ 0, 1, 100, moe.EXPERTS }) |pinned| {
+        const parts = try std.mem.concat(arena.allocator(), Piece, &.{ try l.hiddenRows(0, pinned), try l.hiddenRows(pinned, moe.EXPERTS - pinned) });
+        try t.expectEqualDeep(whole, parts);
+        const hot = Loader.projection(0, pinned)[0];
+        const cold = Loader.projection(pinned, moe.EXPERTS - pinned)[0];
+        try t.expectEqual(cold.row[0], hot.row[0] + hot.rows);
+        try t.expectEqual(down.rows, hot.rows + cold.rows);
+        for (all, Loader.expertSizes(&tensors, pinned), Loader.expertSizes(&tensors, moe.EXPERTS - pinned)) |a, x, y| try t.expectEqual(a, x + y);
+    }
+}
 
 /// Reserves physical memory for `bytes` of mapped pages: Windows never trims a process below a hard minimum working set.
 /// (`VirtualLock` would charge the pages to the commit limit as well.)
