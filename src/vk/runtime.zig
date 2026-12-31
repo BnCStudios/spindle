@@ -58,6 +58,9 @@ pub const VkShaderModule = u64;
 pub const VkFence = u64;
 pub const VkPipelineCache = u64;
 
+const MemoryBudget = extern struct { sType: u32 = 1000237000, pNext: ?*anyopaque = null, budget: [16]u64 = @splat(0), usage: [16]u64 = @splat(0) };
+const MemoryProperties2 = extern struct { sType: u32 = 1000059006, pNext: ?*anyopaque, properties: loader.VkPhysicalDeviceMemoryProperties = undefined };
+
 const VkQueueFamilyProperties = extern struct {
     queueFlags: u32,
     queueCount: u32,
@@ -377,6 +380,40 @@ fn check(result: i32) Error!void {
         2 => error.FenceTimeout,
         else => error.VulkanFailed,
     };
+}
+
+/// `budget` holds zeros where it is unknown.
+fn usableHeap(props: *const loader.VkPhysicalDeviceMemoryProperties, budget: *const [16]u64) u64 {
+    var size: u64 = 0;
+    var usable: u64 = 0;
+    for (props.memoryHeaps[0..@min(props.memoryHeapCount, 16)], budget[0..@min(props.memoryHeapCount, 16)]) |h, b| {
+        if (h.flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT == 0 or h.size <= size) continue;
+        size = h.size;
+        usable = if (b > 0) @min(b, h.size) else h.size;
+    }
+    return usable;
+}
+
+test "device memory is the largest local heap, less what others use" {
+    const t = std.testing;
+    var props: loader.VkPhysicalDeviceMemoryProperties = undefined;
+    props.memoryHeapCount = 3;
+    props.memoryHeaps[0..3].* = .{ .{ .size = 1100, .flags = 1 }, .{ .size = 3200, .flags = 0 }, .{ .size = 25, .flags = 1 } };
+    var budget: [16]u64 = @splat(0);
+    try t.expectEqual(1100, usableHeap(&props, &budget));
+    budget[0..3].* = .{ 1000, 2000, 24 };
+    try t.expectEqual(1000, usableHeap(&props, &budget));
+}
+
+test "host buffers avoid device memory if they can" {
+    const t = std.testing;
+    var ctx: Context = undefined;
+    ctx.mem_props.memoryTypeCount = 4;
+    ctx.mem_props.memoryTypes[0..4].* = .{ .{ .propertyFlags = 1, .heapIndex = 0 }, .{ .propertyFlags = 7, .heapIndex = 0 }, .{ .propertyFlags = 6, .heapIndex = 1 }, .{ .propertyFlags = 14, .heapIndex = 1 } };
+    try t.expectEqual(2, try ctx.findHostMemoryType(0xf));
+    try t.expectEqual(3, try ctx.findHostMemoryType(0xb));
+    try t.expectEqual(1, try ctx.findHostMemoryType(0x3));
+    try t.expectError(error.NoMemoryType, ctx.findHostMemoryType(0x1));
 }
 
 pub const Buffer = struct {
@@ -796,6 +833,27 @@ pub const Context = struct {
             }
         }
         return error.NoMemoryType;
+    }
+
+    /// Memory for buffers that stay in host memory while shaders read them: visible to the CPU and coherent, but not on the
+    /// device unless there is no other. The first such type is not cached by the CPU, which only writes them once.
+    pub fn findHostMemoryType(self: *const Context, type_bits: u32) Error!u32 {
+        const want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (self.mem_props.memoryTypes[0..@min(self.mem_props.memoryTypeCount, 32)], 0..) |t, i| {
+            if ((type_bits >> @intCast(i)) & 1 != 0 and t.propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == want) return @intCast(i);
+        }
+        return self.findMemoryType(type_bits, want);
+    }
+
+    /// Bytes this process can use of the largest device-local heap: its size, or less if the driver reports with
+    /// `VK_EXT_memory_budget` that other programs need some of it.
+    pub fn deviceMemory(self: *Context) u64 {
+        var budget = MemoryBudget{};
+        if (self.lib.lookup(*const fn (loader.VkPhysicalDevice, *MemoryProperties2) callconv(.c) void, "vkGetPhysicalDeviceMemoryProperties2")) |get| {
+            var props = MemoryProperties2{ .pNext = &budget };
+            get(self.phys, &props);
+        }
+        return usableHeap(&self.mem_props, &budget.budget);
     }
 
     pub fn createBuffer(self: *Context, size_bytes: u64, host_visible: bool) Error!Buffer {

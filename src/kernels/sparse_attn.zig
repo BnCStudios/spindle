@@ -11,7 +11,7 @@ pub const BLOCK = 4;
 pub const PROJ = 4608; // 8 x (query 256 | gate 256), key 256, value 256
 pub const INDEX = 640; // 4 x query 128, key 128
 /// Positions whose raw index keys are kept. Taking back up to `TAIL - 3` tokens leaves an unfinished block intact.
-pub const TAIL = 16;
+pub const TAIL = 64;
 
 pub const EpsPush = extern struct { eps: f32 };
 pub const TokPush = extern struct { n_tok: u32 };
@@ -102,7 +102,7 @@ pub const index_pool = "local 32;\n" ++ rope ++
     \\buffer(5) vec4 pool[];
     // The key `back` positions before that of token `t`.
     \\vec4 raw(uint t, uint back, uint j) {
-    \\  if (t - prm[t * 8 + 4] < back) { return tail[(prm[t * 8 + 5] + ((prm[t * 8] - back) & 15)) * 32 + j]; }
+    \\  if (t - prm[t * 8 + 4] < back) { return tail[(prm[t * 8 + 5] + ((prm[t * 8] - back) & 63)) * 32 + j]; }
     \\  return r[(t - back) * 160 + 128 + j];
     \\}
     \\vec4 mean(uint t, uint j) { return 0.25 * (raw(t, 3, j) + raw(t, 2, j) + raw(t, 1, j) + raw(t, 0, j)); }
@@ -127,8 +127,8 @@ pub const index_tail =
     \\buffer(1) readonly uint prm[];
     \\buffer(2) vec4 tail[];
     \\void main() {
-    \\  for (uint i = n_tok > 16 ? n_tok - 16 : 0; i < n_tok; i++) {
-    \\    tail[(prm[i * 8 + 5] + (prm[i * 8] & 15)) * 32 + lidx] = r[i * 160 + 128 + lidx];
+    \\  for (uint i = n_tok > 64 ? n_tok - 64 : 0; i < n_tok; i++) {
+    \\    tail[(prm[i * 8 + 5] + (prm[i * 8] & 63)) * 32 + lidx] = r[i * 160 + 128 + lidx];
     \\  }
     \\}
 ;

@@ -21,6 +21,8 @@ pub const Options = struct {
     mode: mm.Mode = .plain,
     cols: u32 = 2048,
     group: mm.Group = .dense,
+    /// See `packed_matmul.Options.partial`.
+    partial: bool = false,
 };
 
 pub fn defs(d: *mm.Defs, o: Options) void {
@@ -32,6 +34,7 @@ pub fn defs(d: *mm.Defs, o: Options) void {
     d.add("TILES", tokens / 16);
     d.add("MODE", @backingInt(o.mode));
     d.add("LISTS", @intFromBool(o.group == .lists));
+    d.add("PARTIAL", @intFromBool(o.partial));
     d.add("DIRECT", @intFromBool(o.mode == .plain or o.mode == .expert_out));
     // Output values per workgroup and token, each made of `ROWS / SPAN` rows.
     d.add("SPAN", span(o.mode));
@@ -140,7 +143,12 @@ pub const source =
     \\  const uint g = grp[8 + wid.y];
     \\  const uint count = g >> 24;
     \\  const uint t0 = (g & 255) * aux + ((g >> 8) & 0xffff) * TOKENS;
+    \\#if PARTIAL
+    \\  if ((g & 255) - row0 >= z_rows) { return; }
+    \\  const uint first = ((g & 255) - row0) * (rows * (64 / SPAN));
+    \\#else
     \\  const uint first = (g & 255) * (rows * (64 / SPAN));
+    \\#endif
     \\#rep u EACH
     \\#if MODE == 1
     \\  const uint from$u = list[t0 + min(r + $u * 64, count - 1)] >> 3;
@@ -372,7 +380,7 @@ pub const source =
 
 test "every tiled product compiles" {
     const gpa = std.testing.allocator;
-    for (@import("../format/quant_pack.zig").all_types) |ty| for ([_]Options{ .{ .ty = ty }, .{ .ty = ty, .cols = 256 }, .{ .ty = ty, .mode = .expert_in }, .{ .ty = ty, .mode = .expert_in, .group = .lists }, .{ .ty = ty, .mode = .expert_out, .cols = 256, .group = .lists }, .{ .ty = ty, .mode = .mix_streams, .cols = 256 } }) |o| {
+    for (@import("../format/quant_pack.zig").all_types) |ty| for ([_]Options{ .{ .ty = ty }, .{ .ty = ty, .cols = 256 }, .{ .ty = ty, .mode = .expert_in }, .{ .ty = ty, .mode = .expert_in, .group = .lists }, .{ .ty = ty, .mode = .expert_out, .cols = 256, .group = .lists }, .{ .ty = ty, .mode = .expert_in, .group = .lists, .partial = true }, .{ .ty = ty, .mode = .mix_streams, .cols = 256 } }) |o| {
         var d = mm.Defs{};
         defs(&d, o);
         var s = try sl.compile(gpa, "tile_matmul", source, d.items());

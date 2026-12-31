@@ -1,4 +1,4 @@
-//! Multi-GPU (`TP=2`) Vulkan runtime.
+//! Vulkan runtime of the batch engines, for one GPU or two (`TP=2`).
 //!
 //! `Gpu` adds pooled VRAM spans, host memory shared between devices, and `sl` pipelines to a `Context`.
 //! `Cmd` is a command buffer recorded once and resubmitted for every token.
@@ -84,10 +84,12 @@ pub const HostMem = struct {
 pub const Gpu = struct {
     gpa: Allocator,
     ctx: rt.Context,
-    blocks: std.ArrayList(struct { buf: rt.VkBuffer, mem: rt.VkDeviceMemory, size: u64, used: u64 }) = .empty,
+    blocks: std.ArrayList(struct { buf: rt.VkBuffer, mem: rt.VkDeviceMemory, size: u64, used: u64, host: ?[*]u8 = null }) = .empty,
     imports: std.ArrayList(struct { buf: rt.VkBuffer, mem: rt.VkDeviceMemory }) = .empty,
     pipes: std.ArrayList(rt.Pipeline) = .empty,
     vram_used: u64 = 0,
+    /// Bytes of `reserve`d host memory.
+    host_used: u64 = 0,
     /// Runs blocking copies.
     mover: ?Cmd = null,
     /// Host memory for `upload` and `download`.
@@ -159,28 +161,51 @@ pub const Gpu = struct {
     /// Sub-allocates device-local memory (256-byte aligned, never freed individually).
     pub fn alloc(self: *Gpu, bytes: u64) !Span {
         const need = std.mem.alignForward(u64, @max(bytes, 16), 256);
-        for (self.blocks.items) |*b| if (b.size - b.used >= need) {
+        for (self.blocks.items) |*b| if (b.host == null and b.size - b.used >= need) {
             defer b.used += need;
             return .{ .buf = b.buf, .off = b.used, .len = need };
         };
+        var s = try self.reserve(@max(BLOCK_BYTES, need), .device);
+        self.blocks.items[self.blocks.items.len - 1].used = need;
+        s.len = need;
+        return s;
+    }
+
+    pub const Home = enum { device, host };
+
+    /// Allocates memory of its own for a span. `host` memory is pinned: shaders and copy commands read it over PCIe, and
+    /// `upload` writes it without the GPU.
+    pub fn reserve(self: *Gpu, bytes: u64, home: Home) !Span {
         const c = &self.ctx;
-        const size = @max(BLOCK_BYTES, need);
+        const size = std.mem.alignForward(u64, @max(bytes, 16), 256);
         var buf: rt.VkBuffer = 0;
         if (c.vkCreateBuffer(c.device, &.{ .size = size, .usage = USAGE }, null, &buf) != rt.VK_SUCCESS) return error.VulkanFailed;
         errdefer c.vkDestroyBuffer(c.device, buf, null);
         var req: rt.VkMemoryRequirements = undefined;
         c.vkGetBufferMemoryRequirements(c.device, buf, &req);
         var mem: rt.VkDeviceMemory = 0;
-        const mt = try c.findMemoryType(req.memoryTypeBits, rt.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const mt = switch (home) {
+            .device => try c.findMemoryType(req.memoryTypeBits, rt.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            .host => try c.findHostMemoryType(req.memoryTypeBits),
+        };
         if (c.vkAllocateMemory(c.device, &.{ .allocationSize = req.size, .memoryTypeIndex = mt }, null, &mem) != rt.VK_SUCCESS) {
-            std.debug.print("{s}: {d} MiB in use, cannot allocate {d} MiB more\n", .{ c.deviceName(), self.vram_used >> 20, size >> 20 });
-            return error.OutOfDeviceMemory;
+            std.debug.print("{s}: {d} MiB of {t} memory in use, cannot allocate {d} MiB more\n", .{ c.deviceName(), (if (home == .device) self.vram_used else self.host_used) >> 20, home, size >> 20 });
+            return if (home == .device) error.OutOfDeviceMemory else error.OutOfHostMemory;
         }
         errdefer c.vkFreeMemory(c.device, mem, null);
         if (c.vkBindBufferMemory(c.device, buf, mem, 0) != rt.VK_SUCCESS) return error.VulkanFailed;
-        try self.blocks.append(self.gpa, .{ .buf = buf, .mem = mem, .size = size, .used = need });
-        self.vram_used += size;
-        return .{ .buf = buf, .off = 0, .len = need };
+        // Stays mapped until the memory is freed.
+        var host: ?*anyopaque = null;
+        if (home == .host and c.vkMapMemory(c.device, mem, 0, size, 0, &host) != rt.VK_SUCCESS) return error.VulkanFailed;
+        try self.blocks.append(self.gpa, .{ .buf = buf, .mem = mem, .size = size, .used = size, .host = @ptrCast(host) });
+        if (home == .device) self.vram_used += size else self.host_used += size;
+        return .{ .buf = buf, .off = 0, .len = size };
+    }
+
+    /// The bytes of a span in `reserve`d host memory.
+    fn mapped(self: *const Gpu, s: Span) ?[]u8 {
+        for (self.blocks.items) |b| if (b.buf == s.buf) return if (b.host) |p| p[@intCast(s.off)..@intCast(s.off + s.len)] else null;
+        return null;
     }
 
     /// Forgets all sub-allocations; the memory stays reserved for new ones.
@@ -249,8 +274,9 @@ pub const Gpu = struct {
         return c;
     }
 
-    /// Blocking copy into device memory. `bytes.len` must be a multiple of 4.
+    /// Blocking copy into a span. `bytes.len` must be a multiple of 4. No submission may be using the span.
     pub fn upload(self: *Gpu, dst: Span, bytes: []const u8) !void {
+        if (self.mapped(dst)) |to| return @memcpy(to[0..bytes.len], bytes);
         const s = try self.staging();
         var off: usize = 0;
         while (off < bytes.len) {
@@ -332,6 +358,8 @@ pub const Cmd = struct {
     n_dispatch: u32 = 0,
     /// Submitted, and not known to have finished.
     pending: bool = false,
+    /// Longest time to wait for a submission.
+    timeout_s: u64 = 20,
 
     pub const Options = struct { max_sets: u32 = 2048, profile: bool = false };
 
@@ -507,7 +535,7 @@ pub const Cmd = struct {
     pub fn wait(self: *Cmd) !void {
         if (!self.pending) return;
         const c = &self.gpu.ctx;
-        const rc = c.vkWaitForFences(c.device, 1, &self.fence, 1, 20 * std.time.ns_per_s);
+        const rc = c.vkWaitForFences(c.device, 1, &self.fence, 1, self.timeout_s * std.time.ns_per_s);
         if (rc == rt.VK_SUCCESS or rc == -4) self.pending = false; // nothing runs on a lost device
         return switch (rc) {
             rt.VK_SUCCESS => {},
@@ -524,8 +552,15 @@ pub const Cmd = struct {
         try self.run();
     }
 
+    /// Submits all recorded work and waits for it. Without a peer there is nothing to wait for at a `pause`, which then
+    /// only divides long work into several submissions.
     pub fn run(self: *Cmd) !void {
         try self.submit();
+        while (self.sent < self.n_part) self.submitNext() catch |e| {
+            self.abandon() catch {};
+            self.wait() catch {};
+            return e;
+        };
         try self.wait();
     }
 };

@@ -55,6 +55,7 @@ pub const models = struct {
     pub const dense_swa = @import("models/dense_swa.zig");
     pub const deltanet_gqa = @import("models/deltanet_gqa.zig");
     pub const deltanet_moe = @import("models/deltanet_moe.zig");
+    pub const expert_placement = @import("models/expert_placement.zig");
     pub const guess_policy = @import("models/guess_policy.zig");
     pub const prefix_cache = @import("models/prefix_cache.zig");
 };
@@ -103,6 +104,7 @@ test {
     _ = models.dense_swa;
     _ = models.deltanet_gqa;
     _ = models.deltanet_moe;
+    _ = models.expert_placement;
     _ = models.guess_policy;
     _ = models.prefix_cache;
 }
