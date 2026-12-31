@@ -30,8 +30,8 @@ const bytesOf = std.mem.asBytes;
 
 pub const MAX_BATCH = 128;
 const DIM = wa.HEAD_DIM;
-const WIDE = 2048;
-const NARROW = 256;
+pub const WIDE = 2048;
+pub const NARROW = 256;
 /// Of the norms after attention and the feed-forward part.
 const POST_EPS: f32 = 1e-8;
 const MAX_PARTS = 32;
@@ -165,19 +165,24 @@ pub const Engine = struct {
     const TURN_AT = 4 * MAX_BATCH;
     const EMB_AT = TURN_AT + MAX_BATCH * DIM * 4;
 
-    /// `windowed` tells which blocks have a sliding window. `source` must outlive the engine.
-    pub fn init(gpa: Allocator, io: Io, source: Source, sp: spec.DenseSwaSpec, windowed: []const bool, n_vocab: u32, opts: Options) !*Engine {
-        const n_gpu = opts.gpus.len;
-        if (n_gpu != 1 and n_gpu != 2) return error.InvalidArguments;
-        // Events cannot pass between submissions to the same adapter.
-        if (n_gpu == 2 and opts.gpus[0] == opts.gpus[1] and opts.sync == .event) return error.NeedsTwoAdapters;
+    /// What the kernels can handle on `n_gpu` GPUs.
+    pub fn checkShape(sp: *const spec.DenseSwaSpec, n_windowed: usize, n_vocab: u32, n_gpu: usize) error{UnsupportedShape}!void {
         const g: u32 = @intCast(n_gpu);
         const per_key = sp.n_head / sp.n_head_kv;
         // The upper limits keep a full batch within 65535 workgroups.
         if (sp.head_dim_k != DIM or sp.head_dim_v != DIM or sp.rope_dim % 2 != 0 or sp.rope_dim > DIM or sp.n_head_kv % g != 0 or
             wa.grouped(per_key) == null or sp.n_head / g * DIM % NARROW != 0 or sp.n_head > 256 or
             sp.n_embd == 0 or sp.n_embd % NARROW != 0 or sp.n_embd >= 1 << 15 or sp.n_ff % NARROW != 0 or sp.n_ff < g * NARROW or sp.n_ff >= 1 << 15 or
-            sp.block_count == 0 or windowed.len != sp.block_count or sp.sliding_window == 0 or n_vocab < 2) return error.UnsupportedShape;
+            sp.block_count == 0 or n_windowed != sp.block_count or sp.sliding_window == 0 or n_vocab < 2) return error.UnsupportedShape;
+    }
+
+    /// `windowed` tells which blocks have a sliding window. `source` must outlive the engine.
+    pub fn init(gpa: Allocator, io: Io, source: Source, sp: spec.DenseSwaSpec, windowed: []const bool, n_vocab: u32, opts: Options) !*Engine {
+        const n_gpu = opts.gpus.len;
+        if (n_gpu != 1 and n_gpu != 2) return error.InvalidArguments;
+        // Events cannot pass between submissions to the same adapter.
+        if (n_gpu == 2 and opts.gpus[0] == opts.gpus[1] and opts.sync == .event) return error.NeedsTwoAdapters;
+        try checkShape(&sp, windowed.len, n_vocab, n_gpu);
         if (opts.context == 0 or opts.context > sp.context_length) return error.InvalidContext;
         if (opts.group == 0 or opts.group > 4) return error.InvalidArguments;
 
@@ -466,13 +471,13 @@ pub const Engine = struct {
 };
 
 /// Part `[first, last)` of `n` for GPU `g`, in units of `step`.
-fn share(n: u32, step: u32, n_gpu: usize, g: usize) [2]u32 {
+pub fn share(n: u32, step: u32, n_gpu: usize, g: usize) [2]u32 {
     if (n_gpu == 1) return .{ 0, n };
     const half = n / step / 2 * step;
     return if (g == 0) .{ 0, half } else .{ half, n };
 }
 
-fn panelsOf(cols: u32) u32 {
+pub fn panelsOf(cols: u32) u32 {
     return cols / WIDE + cols % WIDE / NARROW;
 }
 

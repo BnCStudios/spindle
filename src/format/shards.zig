@@ -97,7 +97,7 @@ pub const Shards = struct {
 };
 
 /// Replaces the shard number in `…-00001-of-0000N.gguf`.
-fn siblingPath(gpa: Allocator, path: []const u8, i: usize, n: usize) ![]u8 {
+pub fn siblingPath(gpa: Allocator, path: []const u8, i: usize, n: usize) ![]u8 {
     var buf: [32]u8 = undefined;
     const tail = try std.fmt.bufPrint(&buf, "-{d:0>5}-of-{d:0>5}.gguf", .{ 1, n });
     if (!std.mem.endsWith(u8, path, tail)) return error.InvalidShardName;

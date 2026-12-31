@@ -54,13 +54,13 @@ const Io = std.Io;
 const bytesOf = std.mem.asBytes;
 
 pub const MAX_BATCH = 1024;
-const EMBD = 2048;
-const STREAMS = 4 * EMBD;
-const LOW = 256;
-const HK = 8; // key heads per share
-const TOPK = 512; // attention blocks
-const KV_ROWS = 512; // key and value rows per share
-const HID = 256; // hidden units per share of every expert
+pub const EMBD = 2048;
+pub const STREAMS = 4 * EMBD;
+pub const LOW = 256;
+pub const HK = 8; // key heads per share
+pub const TOPK = 512; // attention blocks
+pub const KV_ROWS = 512; // key and value rows per share
+pub const HID = 256; // hidden units per share of every expert
 /// Largest batch evaluated token by token as far as state and predictions are concerned, if there is memory for a version
 /// of the recurrent state per token (see `Model.track`). Only repeated text supplies that many guesses.
 pub const MAX_TRACK = 32;
@@ -72,7 +72,7 @@ pub const MAX_STREAMS = 4;
 /// each other stream needs one.
 const MAX_SLOTS = MAX_TRACK + MAX_STREAMS - 1;
 /// First row of `Work.hidden` for the draft block's own output, one for each stream.
-const DRAFT_ROW = MAX_SLOTS;
+pub const DRAFT_ROW = MAX_SLOTS;
 /// The draft block only proposes tokens below this ID: rarer ones are not worth the bandwidth of their output rows.
 const DRAFT_VOCAB = 65536;
 const PICK_BYTES = dh.PICK * 4;
@@ -344,6 +344,13 @@ pub const Model = struct {
     pub const Source = struct { guessed: u64 = 0, right: u64 = 0 };
     pub const Stats = struct { batches: u64 = 0, draft: Source = .{}, lookup: Source = .{} };
 
+    /// The kernels are written for one shape.
+    pub fn checkShape(sp: *const spec.DeltaNetMoeSpec, ngrams: *const spec.NgramSpec) error{UnsupportedShape}!void {
+        if (sp.n_embd != EMBD or sp.n_head != 16 or sp.n_head_kv != 2 or sp.expert_count != moe.EXPERTS or sp.expert_used_count != moe.USED or
+            sp.expert_ff != 2 * HID or sp.shared_ff != 2 * HID or sp.hc_count != 4 or sp.hc_low_rank != LOW or sp.rope_dim != 64 or
+            sp.indexer_top_k != TOPK * sa.BLOCK or ngrams.dim * ngrams.heads() != EMBD) return error.UnsupportedShape;
+    }
+
     pub fn load(gpa: Allocator, io: Io, path: []const u8, opts: Options, log: ?*Io.Writer) !*Model {
         const t0 = Io.Timestamp.now(io, .awake);
         var files = try shards.Shards.open(gpa, io, path);
@@ -351,9 +358,7 @@ pub const Model = struct {
         const header = &files.headers[0];
         const sp = spec.DeltaNetMoeSpec.fromHeader(header) orelse return error.UnsupportedArchitecture;
         const ngrams = try spec.NgramSpec.fromHeader(header, files.meta);
-        if (sp.n_embd != EMBD or sp.n_head != 16 or sp.n_head_kv != 2 or sp.expert_count != moe.EXPERTS or sp.expert_used_count != moe.USED or
-            sp.expert_ff != 2 * HID or sp.shared_ff != 2 * HID or sp.hc_count != 4 or sp.hc_low_rank != LOW or sp.rope_dim != 64 or
-            sp.indexer_top_k != TOPK * sa.BLOCK or ngrams.dim * ngrams.heads() != EMBD) return error.UnsupportedShape;
+        try checkShape(&sp, &ngrams);
         if (opts.context < MAX_BATCH or opts.context % sa.BLOCK != 0 or opts.context > sp.context_length) return error.InvalidContext;
 
         const n_gpu = opts.gpus.len;
@@ -518,7 +523,7 @@ pub const Model = struct {
     }
 
     /// Device memory that stays free for the driver, pipelines and command buffers.
-    const DEVICE_RESERVE = 512 << 20;
+    pub const DEVICE_RESERVE = 512 << 20;
 
     /// Device memory that may be allocated on the first GPU.
     fn deviceLimit(self: *Model) u64 {
@@ -772,11 +777,11 @@ pub const Model = struct {
     }
 
     /// Bytes of the raw index keys of one block and sequence.
-    const TAIL_BYTES = sa.TAIL * 128 * 4;
+    pub const TAIL_BYTES = sa.TAIL * 128 * 4;
     /// Attention cache bytes per position and block.
-    const CACHE_ROW = .{ .keys = 512, .values = 512, .pool = 512 / sa.BLOCK };
+    pub const CACHE_ROW = .{ .keys = 512, .values = 512, .pool = 512 / sa.BLOCK };
     /// Memory that stays available to the rest of the system.
-    const COMMIT_RESERVE = 2 << 30;
+    pub const COMMIT_RESERVE = 2 << 30;
 
     /// Attention cache memory of one sequence for both shares.
     fn sequenceBytes(self: *Model) u64 {
@@ -1255,7 +1260,7 @@ pub const Model = struct {
     /// Few rows per workgroup (`rows_per_wg`, here and below) keep the whole GPU busy even with one token.
     const BATCH_K = 4;
     const MIX_PARTS = 4;
-    const ATTEND_PARTS = 8;
+    pub const ATTEND_PARTS = 8;
     /// Smallest batches for which decoding whole weight tiles pays off, in general and for the experts, each of which
     /// sees only a few of the tokens.
     const TILED = 96;
@@ -2289,7 +2294,7 @@ const Job = union(enum) {
     pages: struct { src: shards.Located, off: u64, mem: []const u8 },
 };
 
-const Loader = struct {
+pub const Loader = struct {
     m: *Model,
     files: *const shards.Shards,
     arena: Allocator,
@@ -2539,13 +2544,18 @@ const Loader = struct {
 
     /// Bytes of data and head of the two matrices with `n` experts, for one share.
     fn expertSizes(t: *const ExpertTensors, n: usize) [4]u64 {
-        const in = pack.layout(t.in[0].info.ggml_type).?;
-        const out = pack.layout(t.out[0].info.ggml_type).?;
+        return packedExperts(t.in[0].info.ggml_type, t.out[0].info.ggml_type, n).?;
+    }
+
+    /// The same by weight format of the up and down projections. Null if one is not supported.
+    pub fn packedExperts(in_ty: Type, out_ty: Type, n: usize) ?[4]u64 {
+        const in = pack.layout(in_ty) orelse return null;
+        const out = pack.layout(out_ty) orelse return null;
         return .{ in.dataWords(n * 2 * HID, EMBD) * 4, in.headWords(n * 2 * HID, EMBD) * 4, out.dataWords(n * EMBD, HID) * 4, out.headWords(n * EMBD, HID) * 4 };
     }
 
     /// Most bytes that aligning the matrices of a block can take, in both kinds of memory.
-    const EXPERT_PADDING = 2 * 2 * 4 * 256;
+    pub const EXPERT_PADDING = 2 * 2 * 4 * 256;
 
     /// The experts of every block, the draft block last, if they are to be divided between device and host memory.
     fn expertLayers(l: *Loader) ![]expert_placement.Layer {

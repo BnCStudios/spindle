@@ -18,7 +18,7 @@ pub const Pipeline = rt.Pipeline;
 pub const HOST_ALIGN = 65536;
 const HOST_POINTER_BIT: u32 = 0x80; // VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
 /// Windows also charges device memory to the system commit limit, so little of a block may go unused.
-const BLOCK_BYTES: u64 = 32 << 20;
+pub const BLOCK_BYTES: u64 = 32 << 20;
 const USAGE: u32 = rt.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | rt.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | rt.VK_BUFFER_USAGE_TRANSFER_DST_BIT | 0x100; // + INDIRECT
 
 const ExternalBufferInfo = extern struct { sType: u32 = 1000072000, pNext: ?*const anyopaque = null, handleTypes: u32 = HOST_POINTER_BIT };

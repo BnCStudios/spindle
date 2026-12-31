@@ -9,9 +9,10 @@ Most local inference stacks ask you to bring the toolchain. Spindle asks for a V
 - **Speech to text.** Transcribe a WAV file of up to 30 seconds with an FP16 encoder-decoder speech model in GGML format.
 - **Dictation cleanup.** Remove filler words and fix grammar with a hybrid DeltaNet and GQA text model in GGUF format (Q4_K and Q6_K weights).
 - **Text generation.** Run dense models with sliding-window attention on one GPU or divided between two, and mixture-of-experts models on two, or on one that reads the experts it has no room for from RAM. Supported weights are Q2_K, Q3_K, Q4_K, Q6_K, Q8_0, IQ3_S, IQ4_XS, IQ4_NL, FP16 and BF16, mixed within a file as needed.
-- **Local processing.** Models, audio and text are read from disk and processed on your machine. Includes an optional local OpenAI-compatible HTTP server (`serve`).
+- **Local processing.** Models, audio and text are read from disk and processed on your machine. Only `fit` without `--local` uses the internet. Includes an optional local OpenAI-compatible HTTP server (`serve`).
 - **No SDK or package dependencies.** You need Zig to build and a Vulkan 1.2 driver to run. You do not need CUDA, Python or the Vulkan SDK.
 - **A GPU check you can run yourself.** `gpu-test` compares all 21 shaders with CPU references on the adapter you choose.
+- **Model search for your hardware.** `fit` searches a model hub or a directory, reads only the GGUF headers and tells what fits, how much memory it takes and which command starts it. `tune` measures your GPU and recommends options.
 - **Model planning before loading.** `inspect` reads a GGUF header and shows quantization, a two-GPU weight split and, for supported dense models, the memory needed for a 64K context.
 
 Spindle is at version 0.1.0 and supports specific model architectures, not every GGUF or GGML file. It supports single-GPU Vulkan compute and two-GPU tensor-parallel inference (`serve`, `bench`, `run`).
@@ -40,6 +41,24 @@ Then try your own files:
 
 `transcribe` expects mono 16-bit PCM WAV at 16 kHz. Split recordings longer than 30 seconds first.
 
+## Find a model that fits
+
+```powershell
+.\zig-out\bin\spindle.exe tune
+.\zig-out\bin\spindle.exe fit "some model" --context 32768
+.\zig-out\bin\spindle.exe fit "some model" --vendor modelscope --profile 2x16gb/64gb --json
+.\zig-out\bin\spindle.exe fit --local D:\models
+```
+
+`fit` searches Hugging Face (`--vendor hf`, the default) or ModelScope and reads the headers of up to four files in each of the ten most downloaded repositories (`--files`, `--limit`) with range requests. It starts with the first MiB and reads on in steps of 4 MiB if the tokenizer makes a header longer. No weights are downloaded.
+
+- `FULL_VRAM` runs on one GPU, `DUAL_GPU_TP2` on two and `PARTIAL_VRAM_OFFLOAD` on one with some of the experts in RAM. `WONT_FIT` comes with the reason. Files whose architecture, shape or weight formats have no kernels are `unsupported`.
+- The memory is the sum of what the engine would allocate, with 512 MiB of each GPU and 2 GiB of RAM left free. `gpu-test` compares it with the allocations of two small dense models.
+- Tokens per second are an estimate: an upper bound from the bytes that a token reads and the bandwidth of GPU memory and PCIe. The bandwidth is measured on this computer, or assumed if you plan for another one. Set it with `--mem-gbs` and `--pcie-gbs`.
+- `--profile`, `--vram-mb` and `--ram-mb` plan for other hardware. A profile without RAM uses the RAM of this computer.
+- `tune` copies data between RAM and GPU memory and submits empty command buffers, which takes a few seconds. With two GPUs of similar size it also times both kinds of `--sync` and recommends `event` only if that worked and was at least 1.25 times as fast.
+- `--json` prints the results of both for other programs.
+
 ## How it works
 
 The compute runtime targets **Vulkan 1.2 with SPIR-V 1.5**. It loads `vulkan-1.dll` or `libvulkan.so.1` dynamically. Linux uses the system libc for dynamic loading.
@@ -50,8 +69,9 @@ The compute runtime targets **Vulkan 1.2 with SPIR-V 1.5**. It loads `vulkan-1.d
 - [`src/text/bpe.zig`](src/text/bpe.zig) loads byte-level BPE from GGUF. [`src/text/sampler.zig`](src/text/sampler.zig) picks tokens. [`src/audio/log_mel.zig`](src/audio/log_mel.zig) extracts log-Mel features from 16 kHz mono audio.
 - [`src/vk/`](src/vk/) probes devices, manages compute resources, emits SPIR-V, compiles the shader language in `sl.zig` and exchanges data between two GPUs (`tp.zig`).
 - [`src/kernels/`](src/kernels/) groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation. The packed batch kernels cover matrix products, expert routing, hyper-connections, n-gram gates, indexed and sliding-window attention and the draft block.
-- [`src/models/`](src/models/) contains architecture metadata and TP=2 planning in `spec.zig`, the division of experts between GPU memory and RAM in `expert_placement.zig`, encoder-decoder ASR in `encdec_asr.zig`, hybrid text generation in `deltanet_gqa.zig`, dense sliding-window text generation in `dense_swa.zig` and the mixture-of-experts runtime for one or two GPUs in `deltanet_moe.zig`.
+- [`src/models/`](src/models/) contains architecture metadata and TP=2 planning in `spec.zig`, the division of experts between GPU memory and RAM in `expert_placement.zig`, encoder-decoder ASR in `encdec_asr.zig`, hybrid text generation in `deltanet_gqa.zig`, dense sliding-window text generation in `dense_swa.zig` and the mixture-of-experts runtime for one or two GPUs in `deltanet_moe.zig`. `footprint.zig` computes the memory that each engine allocates.
 - [`src/server/`](src/server/) implements the HTTP server with the OpenAI, Anthropic and Ollama request formats. [`src/bench.zig`](src/bench.zig) implements `bench` and `run`.
+- [`src/fit.zig`](src/fit.zig) and [`src/tune.zig`](src/tune.zig) implement `fit` and `tune`, with hub access in [`src/hub.zig`](src/hub.zig) and the hardware probe in [`src/hardware.zig`](src/hardware.zig).
 - [`src/root.zig`](src/root.zig) exports these namespaces. [`src/main.zig`](src/main.zig) implements the CLI.
 
 ## Verify

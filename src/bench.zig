@@ -58,7 +58,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             if (gpus.?.len != 1 and a[2] == 'd') return error.InvalidArguments;
         } else if (std.mem.eql(u8, a, "--vram-mb")) {
             opts.vram_mb = try std.fmt.parseInt(u32, v, 10);
-        } else if (std.mem.eql(u8, a, "--ctx")) {
+        } else if (std.mem.eql(u8, a, "--ctx") or std.mem.eql(u8, a, "--context")) {
             opts.context = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--blocks")) {
             opts.blocks = try std.fmt.parseInt(u32, v, 10);

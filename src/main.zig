@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
+        try out.print("usage: spindle <devices | tune [--device N | --gpus A,B] [--json] |\n  fit <search words> [--vendor hf|modelscope] [--context N] [--profile 2x16gb/64gb] [--vram-mb N] [--ram-mb N] [--json] | fit --local <dir> [...] |\n  gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
         return;
     }
 
@@ -168,6 +168,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "bench") or std.mem.eql(u8, cmd, "run")) return bench.main(gpa, io, out, cmd[0] == 'b', args[2..]);
 
+    if (std.mem.eql(u8, cmd, "fit")) return spindle.fit.main(gpa, io, out, args[2..]);
+
+    if (std.mem.eql(u8, cmd, "tune")) return spindle.tune.main(gpa, io, out, args[2..]);
+
     if (std.mem.eql(u8, cmd, "serve")) return serve(gpa, io, out, args[2..]);
 
     if (std.mem.eql(u8, cmd, "transcribe")) {
@@ -278,7 +282,7 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
             o.reasoning_budget = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--max-seconds")) {
             o.max_seconds = try std.fmt.parseInt(u32, v, 10);
-        } else if (std.mem.eql(u8, a, "--ctx")) {
+        } else if (std.mem.eql(u8, a, "--ctx") or std.mem.eql(u8, a, "--context")) {
             model.context = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--sequences")) {
             model.sequences = try std.fmt.parseInt(u32, v, 10);

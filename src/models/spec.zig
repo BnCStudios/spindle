@@ -30,6 +30,16 @@ pub const Arch = enum {
     pub fn name(self: Arch) []const u8 {
         return @tagName(self);
     }
+
+    /// Its name in GGUF metadata, which is also the prefix of its keys.
+    pub fn wireName(self: Arch) ?[]const u8 {
+        return switch (self) {
+            .dense_swa => dense_swa_key,
+            .deltanet_gqa => deltanet_gqa_key,
+            .deltanet_moe => deltanet_moe_key,
+            .unknown => null,
+        };
+    }
 };
 
 pub const DenseSwaSpec = struct {

@@ -125,6 +125,43 @@ pub fn physicalUuid(get: GetProperties2, phys: VkPhysicalDevice) [16]u8 {
     return id.deviceUUID;
 }
 
+const MemoryBudget = extern struct { sType: u32 = 1000237000, pNext: ?*anyopaque = null, budget: [16]u64 = @splat(0), usage: [16]u64 = @splat(0) };
+const MemoryProperties2 = extern struct { sType: u32 = 1000059006, pNext: ?*anyopaque, properties: VkPhysicalDeviceMemoryProperties = undefined };
+
+/// `budget` holds zeros where it is unknown.
+fn usableHeap(props: *const VkPhysicalDeviceMemoryProperties, budget: *const [16]u64) u64 {
+    var size: u64 = 0;
+    var usable: u64 = 0;
+    for (props.memoryHeaps[0..@min(props.memoryHeapCount, 16)], budget[0..@min(props.memoryHeapCount, 16)]) |h, b| {
+        if (h.flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT == 0 or h.size <= size) continue;
+        size = h.size;
+        usable = if (b > 0) @min(b, h.size) else h.size;
+    }
+    return usable;
+}
+
+test "device memory is the largest local heap, less what others use" {
+    const t = std.testing;
+    var props: VkPhysicalDeviceMemoryProperties = undefined;
+    props.memoryHeapCount = 3;
+    props.memoryHeaps[0..3].* = .{ .{ .size = 1100, .flags = 1 }, .{ .size = 3200, .flags = 0 }, .{ .size = 25, .flags = 1 } };
+    var budget: [16]u64 = @splat(0);
+    try t.expectEqual(1100, usableHeap(&props, &budget));
+    budget[0..3].* = .{ 1000, 2000, 24 };
+    try t.expectEqual(1000, usableHeap(&props, &budget));
+}
+
+/// Bytes this process can use of the largest device-local heap: its size, or less if the driver reports with
+/// `VK_EXT_memory_budget` that other programs need some of it.
+pub fn deviceMemory(lib: anytype, phys: VkPhysicalDevice, heaps: *const VkPhysicalDeviceMemoryProperties) u64 {
+    var budget = MemoryBudget{};
+    if (lib.lookup(*const fn (VkPhysicalDevice, *MemoryProperties2) callconv(.c) void, "vkGetPhysicalDeviceMemoryProperties2")) |get| {
+        var props = MemoryProperties2{ .pNext = &budget };
+        get(phys, &props);
+    }
+    return usableHeap(heaps, &budget.budget);
+}
+
 const MatrixProperties = extern struct {
     sType: u32 = 1000506001,
     pNext: ?*anyopaque = null,
@@ -181,6 +218,12 @@ pub const DeviceInfo = struct {
     api_version: u32 = 0,
     driver_version: u32 = 0,
     vram_mib: u64 = 0,
+    /// Size of the largest device-local heap, and how much of it this process can use (see `deviceMemory`).
+    heap_bytes: u64 = 0,
+    free_bytes: u64 = 0,
+    subgroup_size: u32 = 0,
+    /// The engines can multiply with cooperative matrices (see `hasMatrices`).
+    has_matrices: bool = false,
     has_coopmat: bool = false,
     has_fp16_int8: bool = false,
     has_int_dot: bool = false,
@@ -290,6 +333,10 @@ pub fn probeDevices(out: []DeviceInfo) ProbeError!usize {
             .api_version = props.apiVersion,
             .driver_version = props.driverVersion,
             .vram_mib = vram / (1024 * 1024),
+            .heap_bytes = usableHeap(&mem, &@splat(0)),
+            .free_bytes = deviceMemory(&lib, devs[i], &mem),
+            .subgroup_size = subgroupSize(get2, devs[i]),
+            .has_matrices = hasMatrices(&lib, instance, get2, devs[i]),
         };
         const z = std.mem.indexOfScalar(u8, &props.deviceName, 0) orelse props.deviceName.len;
         @memcpy(info.name_buf[0..z], props.deviceName[0..z]);
