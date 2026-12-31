@@ -1,5 +1,6 @@
 pub const shaders = @import("shaders.zig");
 pub const compare = @import("numeric.zig").compare;
+pub const expert_placement = models.expert_placement;
 pub const format = struct {
     pub const gguf = @import("format/gguf.zig");
     pub const ggml_asr = @import("format/ggml_asr.zig");
@@ -31,6 +32,10 @@ pub const vk = struct {
     pub const spv = @import("vk/spv.zig");
     pub const tp = @import("vk/tp.zig");
 };
+pub const hip = struct {
+    pub const loader = @import("hip/loader.zig");
+    pub const runtime = @import("hip/runtime.zig");
+};
 pub const kernels = struct {
     pub const dense_f16 = @import("kernels/dense_f16.zig");
     pub const kquant = @import("kernels/kquant.zig");
@@ -51,6 +56,7 @@ pub const kernels = struct {
 };
 pub const models = struct {
     pub const spec = @import("models/spec.zig");
+    pub const expert_placement = @import("models/expert_placement.zig");
     pub const encdec_asr = @import("models/encdec_asr.zig");
     pub const dense_swa = @import("models/dense_swa.zig");
     pub const deltanet_gqa = @import("models/deltanet_gqa.zig");
@@ -82,6 +88,8 @@ test {
     _ = vk.sl;
     _ = vk.spv;
     _ = vk.tp;
+    _ = hip.loader;
+    _ = hip.runtime;
     _ = kernels.dense_f16;
     _ = kernels.kquant;
     _ = kernels.norm;
@@ -99,6 +107,7 @@ test {
     _ = kernels.packed_matmul;
     _ = kernels.tile_matmul;
     _ = models.spec;
+    _ = models.expert_placement;
     _ = models.encdec_asr;
     _ = models.dense_swa;
     _ = models.deltanet_gqa;
