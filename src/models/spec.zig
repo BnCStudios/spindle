@@ -5,7 +5,7 @@ const bpe = @import("../text/bpe.zig");
 // Wire names used only for GGUF metadata matching.
 const dense_swa_key = "muse-glimmer";
 const deltanet_gqa_key = "qwen35";
-const deltanet_moe_key = "qwen4exp";
+pub const deltanet_moe_key = "qwen4exp";
 
 // A default applies only when metadata is absent. A present signed negative
 // or out-of-range count must never silently select a supported kernel shape.
@@ -142,6 +142,11 @@ pub const DeltaNetMoeSpec = struct {
 
     /// Tokenizer rules that go with this architecture.
     pub const tokenizer: bpe.Config = .{ .split = .unicode_words, .whole_chunks = true };
+
+    /// Whether block `i` of the trunk has recurrent state instead of attention.
+    pub fn recurrent(self: DeltaNetMoeSpec, i: usize) bool {
+        return (i + 1) % self.full_attention_interval != 0;
+    }
 
     /// Blocks evaluated per token.
     pub fn trunkBlocks(self: DeltaNetMoeSpec) u32 {

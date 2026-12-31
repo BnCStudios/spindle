@@ -100,7 +100,7 @@ pub fn shapeDefs(d: *Defs, s: Shape) void {
 
 /// Switches of the fixed-shape kernels: each is defined as 1 if listed in `on`, else 0.
 pub fn flagDefs(d: *Defs, on: []const []const u8) void {
-    for ([_][]const u8{ "INIT", "COMBINE", "JOIN", "PEER", "PLAIN", "NORM", "LISTS", "HALF", "TRACK", "KEYS", "PROFILE" }) |f| {
+    for ([_][]const u8{ "INIT", "COMBINE", "JOIN", "PEER", "PLAIN", "NORM", "LISTS", "HALF", "TRACK", "KEYS", "PROFILE", "GAINS" }) |f| {
         d.add(f, for (on) |x| {
             if (std.mem.eql(u8, x, f)) break 1;
         } else 0);

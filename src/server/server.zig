@@ -5,7 +5,7 @@
 //!
 //! Each connection has its own thread. Up to `Model.places` requests are generated at the same time, others wait in arrival
 //! order; `/health` and the model lists answer immediately. Prompt prefixes shared with earlier requests are reused through
-//! state checkpoints.
+//! state checkpoints, and requests that arrive together evaluate a shared prefix once.
 const std = @import("std");
 const engine = @import("../models/deltanet_moe.zig");
 const sampler = @import("../text/sampler.zig");
@@ -32,8 +32,6 @@ pub const Options = struct {
 const MAX_BODY = 32 << 20;
 const MAX_CONNECTIONS = 128;
 const MAX_QUEUE = 64;
-/// A shorter shared prefix is cheaper to evaluate again than to split off.
-const MIN_MARK_GAP = 64;
 
 const Server = struct {
     gpa: Allocator,
@@ -331,6 +329,8 @@ const Job = struct {
     sampling: sampler.Options,
     presence: f32,
     frequency: f32,
+    /// Strength of the state adapter instead of the server's.
+    state_strength: ?f32 = null,
     stop: []const []const u8,
     stream: bool,
     include_usage: bool = false,
@@ -358,6 +358,7 @@ fn prepare(s: *Server, arena: Allocator, r: wire.Request, problem: *chat.Problem
         .sampling = r.sampling,
         .presence = r.presence,
         .frequency = r.frequency,
+        .state_strength = r.state_strength,
         .stop = r.stop,
         .stream = r.stream,
         .tools = r.tools,
@@ -395,6 +396,7 @@ fn parse(s: *Server, arena: Allocator, body: []const u8, is_chat: bool, problem:
         .sampling = try f.sampling(),
         .presence = try f.presence(),
         .frequency = try f.frequency(),
+        .state_strength = try f.stateStrength(),
         .stop = try f.stops(arena, "stop"),
         .stream = try f.boolean("stream", false),
         .n_probs = @trunc(try f.number("n_probs", 0, 0, 64)),
@@ -703,23 +705,9 @@ const Generation = struct {
         const io = g.s.io;
         const job = g.job;
         const t0 = Io.Timestamp.now(io, .awake);
-        const m = try g.model().open(job.ids);
+        const m = try g.model().start(job.ids, &job.marks);
         defer m.close();
-        g.cached = m.position();
-        for (job.marks) |mark| if (mark > m.position() + MIN_MARK_GAP and mark + MIN_MARK_GAP < job.ids.len) {
-            try m.eval(job.ids[m.position()..mark], false);
-            try m.save(false);
-        };
-        if (m.position() < job.ids.len) {
-            // Another prompt may differ near its end only. Evaluation splits here anyway.
-            const whole = (job.ids.len - m.position() - 1) / engine.MAX_BATCH * engine.MAX_BATCH;
-            if (whole > 0) {
-                try m.eval(job.ids[m.position()..][0..whole], false);
-                try m.save(false);
-            }
-            try m.eval(job.ids[m.position()..], true);
-            try m.save(true);
-        }
+        g.cached = m.reused;
         const t1 = Io.Timestamp.now(io, .awake);
         g.prompt_ms = millis(t0, t1);
         defer g.predicted_ms = millis(t1, Io.Timestamp.now(io, .awake));
@@ -748,6 +736,7 @@ const Generation = struct {
             }
             if (g.produced == limit) break;
             if (t0.durationTo(Io.Timestamp.now(io, .awake)).toSeconds() >= g.s.o.max_seconds) break;
+            if (g.produced == 1) try m.steer(g.model().strength(job.state_strength));
             try m.advance(id);
         }
         _ = try g.release(true);
@@ -926,6 +915,31 @@ test "token counts must be whole numbers" {
     try t.expectEqual(768, try f.count("f"));
     for ([_][]const u8{ "e", "missing" }) |name| try t.expectEqual(null, try f.count(name));
     for ([_][]const u8{ "b", "c", "d" }) |name| try t.expectError(error.InvalidRequest, f.count(name));
+}
+
+test "state strengths are checked with and without an adapter" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var problem = chat.Problem{};
+    for ([_]struct { []const u8, ?f32 }{ .{ "", null }, .{ ",\"state_strength\":null", null }, .{ ",\"state_strength\":0", 0 }, .{ ",\"state_strength\":0.5", 0.5 }, .{ ",\"state_strength\":1", 1 } }) |x| {
+        const body = try std.fmt.allocPrint(a, "{{\"input\":\"hi\"{s}}}", .{x[0]});
+        try t.expectEqual(x[1], (try responses.parse(a, body, &problem)).state_strength);
+        try t.expectEqual(x[1], try (try wire.read(a, body, &problem)).stateStrength());
+    }
+    var log: Io.Writer.Discarding = .init(&.{});
+    var s = testServer(&log.writer);
+    s.model = try a.create(engine.Model);
+    s.model.editor = null;
+    s.model.opts.state_strength = 1;
+    try t.expectEqual(0, s.model.strength(0.5));
+    for ([_][]const u8{ "-0.1", "1.01", "\"1\"", "true" }) |v| for ([_][2][]const u8{ .{ "/v1/responses", "\"input\":\"hi\"" }, .{ "/v1/chat/completions", "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]" } }) |x| {
+        const body = try std.fmt.allocPrint(a, "{{{s},\"state_strength\":{s}}}", .{ x[1], v });
+        const got = try exchange(a, &s, try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\ncontent-length: {d}\r\n\r\n{s}", .{ x[0], body.len, body }));
+        try t.expectEqualStrings("400", got["HTTP/1.1 ".len..][0..3]);
+        try t.expect(std.mem.indexOf(u8, got, "invalid value for state_strength") != null);
+    };
 }
 
 test "partial characters are held back" {

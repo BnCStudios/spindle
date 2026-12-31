@@ -45,6 +45,7 @@ pub const kernels = struct {
     pub const draft_head = @import("kernels/draft_head.zig");
     pub const ngram_gate = @import("kernels/ngram_gate.zig");
     pub const sparse_attn = @import("kernels/sparse_attn.zig");
+    pub const state_edit = @import("kernels/state_edit.zig");
     pub const window_attn = @import("kernels/window_attn.zig");
     pub const packed_matmul = @import("kernels/packed_matmul.zig");
     pub const tile_matmul = @import("kernels/tile_matmul.zig");
@@ -58,6 +59,7 @@ pub const models = struct {
     pub const expert_placement = @import("models/expert_placement.zig");
     pub const guess_policy = @import("models/guess_policy.zig");
     pub const prefix_cache = @import("models/prefix_cache.zig");
+    pub const state_adapter = @import("models/state_adapter.zig");
 };
 
 test {
@@ -96,6 +98,7 @@ test {
     _ = kernels.moe;
     _ = kernels.ngram_gate;
     _ = kernels.sparse_attn;
+    _ = kernels.state_edit;
     _ = kernels.window_attn;
     _ = kernels.packed_matmul;
     _ = kernels.tile_matmul;
@@ -107,4 +110,5 @@ test {
     _ = models.expert_placement;
     _ = models.guess_policy;
     _ = models.prefix_cache;
+    _ = models.state_adapter;
 }

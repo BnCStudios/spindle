@@ -76,6 +76,10 @@ pub const Fields = struct {
     pub fn frequency(f: Fields) !f32 {
         return @floatCast(try f.number("frequency_penalty", 0, -2, 2));
     }
+    /// Strength of the state adapter, if the request chooses one. It is checked even if no adapter is loaded.
+    pub fn stateStrength(f: Fields) !?f32 {
+        return if (f.get("state_strength") == null) null else @floatCast(try f.number("state_strength", 0, 0, 1));
+    }
     pub fn stops(f: Fields, arena: Allocator, comptime name: []const u8) ![]const []const u8 {
         const wrong = name ++ " must be a string or a list of strings";
         const out: []const []const u8 = switch (f.get(name) orelse return &.{}) {
@@ -101,13 +105,14 @@ pub const Fields = struct {
     pub fn bad(f: Fields, name: []const u8) error{InvalidRequest} {
         f.problem.text = name;
         inline for (.{
-            "temperature",   "top_p",             "top_k",            "min_p",             "max_tokens",       "max_completion_tokens", "n_probs",
-            "seed",          "presence_penalty",  "stream",           "enable_thinking",   "reasoning_budget", "preserve_thinking",     "n",
-            "include_usage", "frequency_penalty", "reasoning_effort", "max_output_tokens", "instructions",     "reasoning",             "effort",
-            "tools",         "tool_choice",       "text",             "thinking",          "budget_tokens",    "messages",              "options",
-            "num_predict",   "think",             "prompt",           "system",            "raw",              "content",               "type",
-            "call_id",       "name",              "arguments",        "tool_use_id",       "id",               "summary",               "role",
-            "format",        "function",          "suffix",           "images",            "tool_calls",       "background",            "description",
+            "temperature",    "top_p",             "top_k",            "min_p",             "max_tokens",       "max_completion_tokens", "n_probs",
+            "seed",           "presence_penalty",  "stream",           "enable_thinking",   "reasoning_budget", "preserve_thinking",     "n",
+            "include_usage",  "frequency_penalty", "reasoning_effort", "max_output_tokens", "instructions",     "reasoning",             "effort",
+            "tools",          "tool_choice",       "text",             "thinking",          "budget_tokens",    "messages",              "options",
+            "num_predict",    "think",             "prompt",           "system",            "raw",              "content",               "type",
+            "call_id",        "name",              "arguments",        "tool_use_id",       "id",               "summary",               "role",
+            "format",         "function",          "suffix",           "images",            "tool_calls",       "background",            "description",
+            "state_strength",
         }) |known| {
             if (std.mem.eql(u8, name, known)) f.problem.text = "invalid value for " ++ known;
         }
@@ -165,6 +170,7 @@ pub const Request = struct {
     sampling: sampler.Options,
     presence: f32 = 0,
     frequency: f32 = 0,
+    state_strength: ?f32 = null,
     stop: []const []const u8 = &.{},
     stream: bool,
 };
