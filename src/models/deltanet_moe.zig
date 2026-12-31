@@ -11,6 +11,9 @@
 //! `expert_placement`), where shaders read what they need over PCIe. The CPU takes no part in it. (Copying a block's experts to
 //! the GPU first was slower for every batch size on an RTX 2080 Ti.)
 //!
+//! A run can count how often each expert is used and save that as a profile. A later run on a single GPU then pins the
+//! experts that were used most. Only the places of the weights change: experts are selected and added up as before.
+//!
 //! The n-gram table stays on the host, mapped from its file and kept resident: a token needs only 16 rows of it. (A
 //! private copy would count against the Windows commit limit, which all GPU allocations share.) Token embeddings stay there
 //! too and are decoded on the CPU. Weights are repacked losslessly while loading.
@@ -105,6 +108,11 @@ pub const Options = struct {
     /// How the GPUs wait for each other. Events are much faster where the driver supports setting them late, but Vulkan does
     /// not allow it.
     sync: tp.Sync = .submit,
+    /// Profile of an earlier run (see `saveProfile`) that decides which experts a single GPU keeps in its memory. Without
+    /// one, each block keeps its first ones.
+    expert_profile: ?[]const u8 = null,
+    /// Where `saveProfile` writes how often this run used each expert.
+    save_expert_profile: ?[]const u8 = null,
 };
 
 const Matrix = struct { data: Span = .{}, head: Span = .{}, ty: Type = .f32 };
@@ -122,8 +130,11 @@ const Block = struct {
     ffn: Hyper = undefined,
     mixer: union(enum) { recurrent: Recurrent, attention: Attention } = undefined,
     router: Matrix = undefined,
-    /// Experts below `pinned` in device memory, and the others in host memory.
+    /// Weights in the first `pinned` places are in device memory, and the others in host memory.
     pinned: u32 = moe.EXPERTS,
+    /// Place of each expert's weights, and how often each was used, if `Model.profiled`.
+    slots: Span = .{},
+    uses: Span = .{},
     hot: Experts = .{},
     cold: Experts = .{},
     shared_in: Matrix = undefined,
@@ -240,6 +251,9 @@ const Rank = struct {
     logits: Span = undefined,
     picks: Span = undefined,
     checkpoints: Span = .{},
+    /// `Block.slots` and `Block.uses` of all blocks.
+    slots: Span = .{},
+    uses: Span = .{},
 
     /// The draft block comes last.
     fn block(r: *Rank, i: usize) ?*Block {
@@ -338,6 +352,12 @@ pub const Model = struct {
     tiles: bool = false,
     /// Ends command buffers after this many reductions (see `verify`).
     trace_ops: ?u32 = null,
+    /// Expert selection looks up the places of weights and counts uses.
+    profiled: bool = false,
+    /// What `saveProfile` has collected from the GPU so far. Belongs to the thread that has the device.
+    uses: ?expert_placement.Histogram = null,
+    /// Tokens evaluated since then. The GPU's 32-bit counters go up by at most one for each.
+    uncollected: u64 = 0,
 
     const DRAFTS = 2 + MAX_TRACK;
     const Policy = guess_policy.Policy(MAX_TRACK, MAX_STREAMS);
@@ -389,6 +409,13 @@ pub const Model = struct {
         };
         errdefer self.arena.deinit();
         const arena = self.arena.allocator();
+        // Before anything that takes long.
+        const profile: ?expert_placement.Histogram = if (opts.expert_profile) |p| self.readProfile(p) catch |e| {
+            std.debug.print("cannot use expert profile {s}: {s}\n", .{ p, @errorName(e) });
+            return e;
+        } else null;
+        if (opts.save_expert_profile != null) self.uses = try .init(arena, sp.block_count, moe.EXPERTS);
+        self.profiled = self.uses != null or (profile != null and n_gpu == 1);
         // The draft block continues the trunk, so it needs all of it.
         if (sp.extra_blocks != 1 or opts.blocks != null) self.opts.draft = 0;
         self.tok = try .loadFromGgufBytes(gpa, files.meta, spec.DeltaNetMoeSpec.tokenizer);
@@ -439,18 +466,19 @@ pub const Model = struct {
         try loader.resident(emb_t, self.embeddings.bytes);
         try loader.resident(table_t, self.table.bytes);
         for (0..2) |g| try self.prepare(g);
+        if (self.profiled) for (0..2) |g| try self.prepareUses(g);
         for (gpus) |*g| g.freeStage();
         self.version_bytes = stateBytes(&self.ranks[0]);
         self.saved_logits = try gpa.alloc(f32, opts.checkpoints * self.n_vocab);
         errdefer gpa.free(self.saved_logits);
-        const layers = try loader.expertLayers();
-        const later = self.stateMemory(FEW + places - 1) * 2 + expertBytes(layers);
+        const sizes = try loader.expertLayers();
+        const later = self.stateMemory(FEW + places - 1) * 2 + expertBytes(sizes);
         const n_seq: u32 = if (tp.commitAvailable()) |s| @intCast(@min(wanted, 1 + (s -| (later + COMMIT_RESERVE + self.sequenceBytes())) / self.sequenceBytes())) else wanted;
         for (0..2) |g| try self.prepareCaches(g, n_seq);
         self.places = @min(places, n_seq);
-        self.chooseTrack(places, expertBytes(layers));
+        self.chooseTrack(places, expertBytes(sizes));
         for (0..2) |g| try self.prepareState(g);
-        const placed = if (layers.len > 0) try self.placeExperts(&loader, layers) else null;
+        const placed = if (sizes.len > 0) try self.placeExperts(&loader, sizes, if (profile) |*p| p else null) else null;
         self.cache = try .init(gpa, n_seq, opts.checkpoints);
         errdefer self.cache.deinit(gpa);
         try loader.run(opts.loaders);
@@ -470,9 +498,16 @@ pub const Model = struct {
                 @max(self.opts.draft, self.lookup),
                 (tp.commitAvailable() orelse 0) >> 20,
             });
-            if (placed) |p| try w.print("experts: {d} MiB GPU budget, {d} pinned ({d} MiB), {d} read from host memory ({d} MiB)\n", .{
-                self.deviceLimit() >> 20, p.pinned, p.device_bytes >> 20, p.streamed, p.host_bytes >> 20,
-            });
+            if (placed) |p| {
+                const hot = p.get(.gpu0);
+                const cold = p.get(.host);
+                try w.print("experts: {d} MiB GPU budget, {d} pinned ({d} MiB), {d} read from host memory ({d} MiB), ", .{
+                    self.deviceLimit() >> 20, hot.experts, hot.bytes >> 20, cold.experts, cold.bytes >> 20,
+                });
+                if (opts.expert_profile) |from| {
+                    try w.print("hottest first by profile {s} ({d:.1}% of its uses pinned)\n", .{ from, 100 * @as(f64, @floatFromInt(hot.uses)) / @as(f64, @floatFromInt(@max(1, hot.uses +| cold.uses))) });
+                } else try w.writeAll("default order\n");
+            } else if (opts.expert_profile != null) try w.writeAll("experts: all in GPU memory, the profile is not needed\n");
             try w.flush();
         }
         return self;
@@ -666,8 +701,8 @@ pub const Model = struct {
             .combine_norm_half = try one(gpu, "combine_norm_half", hyper.source, s, &.{ "COMBINE", "PEER", "NORM", "HALF" }),
             .combine_half = try one(gpu, "combine_half", hyper.source, s, &.{ "COMBINE", "PEER", "HALF" }),
             .norm = try one(gpu, "norm", hyper.source, s, &.{ "PLAIN", "NORM" }),
-            .topk = try one(gpu, "topk", moe.topk, s, &.{}),
-            .topk_lists = try one(gpu, "topk_lists", moe.topk, s, &.{"LISTS"}),
+            .topk = try one(gpu, "topk", moe.topk, s, if (self.profiled) &.{"PROFILE"} else &.{}),
+            .topk_lists = try one(gpu, "topk_lists", moe.topk, s, if (self.profiled) &.{ "LISTS", "PROFILE" } else &.{"LISTS"}),
             .plan = try one(gpu, "plan", moe.plan, grouped, &.{}),
             .mix = try one(gpu, "mix", moe.mix, s, &.{}),
             .mix_parts = try one(gpu, "mix_parts", moe.mix, parts, &.{}),
@@ -752,23 +787,124 @@ pub const Model = struct {
         if (self.opts.checkpoints > 0) r.checkpoints = try gpu.alloc(self.savedBytes(r) * self.opts.checkpoints);
     }
 
-    fn expertBytes(layers: []const expert_placement.Layer) u64 {
+    fn expertBytes(sizes: []const u64) u64 {
         var n: u64 = 0;
-        for (layers) |l| n += l.expert_bytes * moe.EXPERTS;
+        for (sizes) |s| n += s * moe.EXPERTS;
         return n;
     }
 
     /// Divides the experts between the memory that is left on the only GPU and host memory. Everything else has its place.
-    fn placeExperts(self: *Model, loader: *Loader, layers: []expert_placement.Layer) !expert_placement.Totals {
+    fn placeExperts(self: *Model, loader: *Loader, sizes: []const u64, profile: ?*const expert_placement.Histogram) !expert_placement.Totals {
         const gpu = &self.gpus[0];
-        const budget = expert_placement.Budget{ .limit = self.deviceLimit(), .fixed = gpu.vram_used + layers.len * Loader.EXPERT_PADDING };
+        const budget = expert_placement.Budget{ .limit = self.deviceLimit(), .fixed = gpu.vram_used + sizes.len * Loader.EXPERT_PADDING };
         const room = budget.room() catch |e| {
             std.debug.print("{s}: {d} MiB of GPU memory are too few: {d} MiB are needed besides the experts. Try a smaller context, fewer sequences or fewer checkpoints\n", .{ gpu.ctx.deviceName(), budget.limit >> 20, (budget.fixed >> 20) + 1 });
             return e;
         };
-        const totals = expert_placement.place(layers, moe.EXPERTS, room);
-        for (layers, 0..) |l, i| try loader.experts(i, l.pinned);
+        var placement = try expert_placement.Placement.init(loader.arena, sizes, moe.EXPERTS);
+        const totals = try placement.place(&.{.{ .room = room }}, profile);
+        for (0..sizes.len) |i| try loader.experts(i, placement.layer(i));
+        if (self.profiled) {
+            const slots = try loader.arena.alloc(u32, placement.homes.len);
+            for (0..sizes.len) |i| expert_placement.slotsOf(placement.layer(i), slots[i * moe.EXPERTS ..][0..moe.EXPERTS]);
+            try gpu.upload(self.ranks[0].slots, std.mem.sliceAsBytes(slots));
+        }
         return totals;
+    }
+
+    /// Counters and places of the experts of one share, which are where `Block.pinned` says until `placeExperts`.
+    fn prepareUses(self: *Model, g: usize) !void {
+        const r = &self.ranks[g];
+        const n = r.blocks.len + @intFromBool(r.draft != null);
+        const bytes = moe.EXPERTS * 4;
+        if (g < self.n_gpu) {
+            const gpu = &self.gpus[g];
+            r.slots = try gpu.alloc(n * bytes);
+            r.uses = try gpu.alloc(n * bytes);
+            const slots = try self.gpa.alloc(u32, n * moe.EXPERTS);
+            defer self.gpa.free(slots);
+            for (slots, 0..) |*s, i| s.* = @intCast(i % moe.EXPERTS);
+            try gpu.upload(r.slots, std.mem.sliceAsBytes(slots));
+            try gpu.clear(r.uses);
+        } else {
+            r.slots = self.ranks[0].slots;
+            r.uses = self.ranks[0].uses;
+        }
+        for (0..n) |i| {
+            const b = r.block(i).?;
+            b.slots = r.slots.sub(i * bytes, bytes);
+            b.uses = r.uses.sub(i * bytes, bytes);
+        }
+    }
+
+    fn readProfile(self: *Model, path: []const u8) !expert_placement.Histogram {
+        var h = try expert_placement.Histogram.init(self.arena.allocator(), self.spec.block_count, moe.EXPERTS);
+        const bytes = try Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(expert_placement.Histogram.MAX_SNAPSHOT + 1));
+        defer self.gpa.free(bytes);
+        try h.importSnapshot(bytes);
+        return h;
+    }
+
+    /// Adds the GPU's counters to `uses` and starts them again. The caller has the device. Both GPUs count the same.
+    fn collectUses(self: *Model) !void {
+        const h = if (self.uses) |*h| h else return;
+        const uses = self.ranks[0].uses;
+        const counts = try self.gpa.alloc(u32, @intCast(uses.len / 4));
+        defer self.gpa.free(counts);
+        try self.gpus[0].download(uses, std.mem.sliceAsBytes(counts));
+        try self.gpus[0].clear(uses);
+        h.add(counts);
+        self.uncollected = 0;
+    }
+
+    /// Notes that `n` more tokens will be evaluated, before a counter could overflow. The caller has the device.
+    fn countTokens(self: *Model, n: usize) !void {
+        if (self.uncollected + n > std.math.maxInt(u32)) try self.collectUses();
+        self.uncollected += n;
+    }
+
+    /// Forgets which experts were used so far. No stream may be evaluating anything.
+    pub fn forgetUses(self: *Model) !void {
+        const h = if (self.uses) |*h| h else return;
+        self.gate.lockUncancelable(self.io);
+        defer self.gate.unlock(self.io);
+        self.enter();
+        defer self.leave();
+        try self.gpus[0].clear(self.ranks[0].uses);
+        h.reset();
+        self.uncollected = 0;
+    }
+
+    /// Writes how often each expert was used since loading (or `forgetUses`) to `Options.save_expert_profile`, if there is
+    /// one and any was used since the last time. That includes the evaluation of wrong guesses, which needs weights too.
+    pub fn saveProfile(self: *Model) !void {
+        const path = self.opts.save_expert_profile orelse return;
+        self.writeProfile(path) catch |e| {
+            std.debug.print("cannot save expert profile {s}: {s}\n", .{ path, @errorName(e) });
+            return e;
+        };
+    }
+
+    fn writeProfile(self: *Model, path: []const u8) !void {
+        const h = &self.uses.?;
+        const bytes = try self.gpa.alloc(u8, h.snapshotSize());
+        defer self.gpa.free(bytes);
+        {
+            self.gate.lockUncancelable(self.io);
+            defer self.gate.unlock(self.io);
+            self.enter();
+            defer self.leave();
+            if (self.uncollected == 0) return;
+            self.gate.unlock(self.io);
+            defer self.gate.lockUncancelable(self.io);
+            try self.collectUses();
+            h.exportSnapshot(bytes);
+        }
+        // Another file takes the place of the old one only when it is complete.
+        var file = try Io.Dir.cwd().createFileAtomic(self.io, path, .{ .replace = true });
+        defer file.deinit(self.io);
+        try file.file.writeStreamingAll(self.io, bytes);
+        try file.replace(self.io);
     }
 
     /// Bytes of the raw index keys of one block and sequence.
@@ -1150,7 +1286,8 @@ pub const Model = struct {
             const kx: u32 = if (single) 1 else BATCH_K_EXPERT;
             const tiled = s.tiled and s.n >= TILED_EXPERTS;
             try s.begin(.experts, i, "router");
-            try s.c.dispatch(if (single) &p.topk else &p.topk_lists, &.{ w.logit, w.list, w.weight, w.count }, bytesOf(&moe.TopKPush{ .cap = s.n }), .{ s.n, 1, 1 });
+            const routing = [_]Span{ w.logit, w.list, w.weight, w.count, b.slots, b.uses };
+            try s.c.dispatch(if (single) &p.topk else &p.topk_lists, routing[0..if (s.m.profiled) 6 else 4], bytesOf(&moe.TopKPush{ .cap = s.n }), .{ s.n, 1, 1 });
             for (s.shares) |*r| try s.product(256, r.block(i).?.shared_out, r.work.shared_hidden, r.work.shared, .{ .n_tok = s.n, .rows = EMBD, .x_stride = HID }, 1);
             try s.sync("topk");
             var list: [4]Pool = undefined;
@@ -1429,6 +1566,7 @@ pub const Model = struct {
         const shape = Shape{ .n = @intCast(n), .logits = if (n == 1 and want == .last) .each else want };
         const rec = &self.recordings[if (shape.tracked()) 1 + n else if (shape.logits == .each) 0 else if (want != .none) 2 else if (n == MAX_BATCH) 1 else 2];
         try self.prepareRecording(rec, shape);
+        try self.countTokens(n);
         try self.submit(rec);
     }
 
@@ -1947,6 +2085,7 @@ pub const Model = struct {
             self.input.slice(Row, 0, MAX_STREAMS)[i] = self.rowOf(x.seq, x.pos, .{ .before = @intCast(x.before), .store = @intCast(x.store), .first = @intCast(i) });
             try quant.dequantRow(self.embed_type, self.embeddings.bytes[x.id * row ..][0..row], self.input.slice(f32, EMB_AT + i * EMBD * 4, EMBD));
         }
+        try self.countTokens(in.len);
         try self.submit(rec);
         for (out, 0..) |*o, i| {
             var best: struct { id: u32, logit: f32, sum: f32 } = .{ .id = 0, .logit = -std.math.inf(f32), .sum = 0 };
@@ -2108,6 +2247,7 @@ pub const Model = struct {
         for (policy.draft[1..], 1..) |*ms, n| ms.* = if (self.opts.draft == 0) 0 else if (n <= self.places) try self.typical(s, toks[0..n], false) else policy.draft[n - 1];
         self.policy = .init(policy.batch, policy.draft);
         try s.restart();
+        try self.forgetUses(); // these tokens mean nothing
     }
 
     /// Usual milliseconds of a tracked batch or a draft step with these tokens.
@@ -2321,7 +2461,7 @@ const Loader = struct {
             .data = try l.m.gpuOf(g).alloc(lay.dataWords(rows, cols) * 4),
             .head = try l.m.gpuOf(g).alloc(lay.headWords(rows, cols) * 4),
         };
-        try l.fill(dst, same, srcs, cols, cuts, pieces);
+        try l.fill(dst, 0, same, srcs, cols, cuts, pieces);
         return dst;
     }
 
@@ -2332,8 +2472,8 @@ const Loader = struct {
         } else true;
     }
 
-    /// Plans to load a matrix into memory that it already has.
-    fn fill(l: *Loader, dst: [2]Matrix, same: bool, srcs: []const shards.Located, cols: usize, cuts: usize, pieces: []const Piece) !void {
+    /// Plans to load rows into memory that a matrix already has, from its row `at` on.
+    fn fill(l: *Loader, dst: [2]Matrix, at: usize, same: bool, srcs: []const shards.Located, cols: usize, cuts: usize, pieces: []const Piece) !void {
         const lay = pack.layout(dst[0].ty).?;
         var rows: usize = 0;
         for (pieces) |p| rows += p.rows;
@@ -2359,7 +2499,7 @@ const Loader = struct {
                     used = 0;
                 }
             }
-            try l.jobs.append(l.m.gpa, .{ .matrix = .{ .srcs = own, .pieces = part.items, .cols = cols, .cuts = cuts, .first = first, .rows = n, .dst = dst, .same = same } });
+            try l.jobs.append(l.m.gpa, .{ .matrix = .{ .srcs = own, .pieces = part.items, .cols = cols, .cuts = cuts, .first = at + first, .rows = n, .dst = dst, .same = same } });
             first += n;
         }
     }
@@ -2547,31 +2687,34 @@ const Loader = struct {
     /// Most bytes that aligning the matrices of a block can take, in both kinds of memory.
     const EXPERT_PADDING = 2 * 2 * 4 * 256;
 
-    /// The experts of every block, the draft block last, if they are to be divided between device and host memory.
-    fn expertLayers(l: *Loader) ![]expert_placement.Layer {
+    /// Bytes of one expert of every block, the draft block last, if they are to be divided between device and host memory.
+    fn expertLayers(l: *Loader) ![]u64 {
         const m = l.m;
         if (m.n_gpu == 2) return &.{};
         const n = m.ranks[0].blocks.len + @intFromBool(m.ranks[0].draft != null);
-        const layers = try l.arena.alloc(expert_placement.Layer, n);
-        for (layers, 0..) |*x, i| {
+        const sizes = try l.arena.alloc(u64, n);
+        for (sizes, 0..) |*x, i| {
             l.block = i;
             const t = try l.expertTensors();
-            var bytes: u64 = 0;
-            for (expertSizes(&t, 1)) |s| bytes += 2 * s;
-            x.* = .{ .expert_bytes = bytes };
+            x.* = 0;
+            for (expertSizes(&t, 1)) |s| x.* += 2 * s;
         }
         l.block = null;
-        return layers;
+        return sizes;
     }
 
-    /// Allocates the experts of block `i`, the first `pinned` ones on the device, and plans to load them.
-    fn experts(l: *Loader, i: usize, pinned: u32) !void {
+    /// Allocates the experts of block `i` where they belong, in the places of `slotsOf`, and plans to load them.
+    fn experts(l: *Loader, i: usize, homes: []const expert_placement.Home) !void {
         const m = l.m;
         l.block = i;
         defer l.block = null;
         const t = try l.expertTensors();
         const b = [2]*Block{ m.ranks[0].block(i).?, m.ranks[1].block(i).? };
-        for ([_]tp.Gpu.Home{ .device, .host }, [_]usize{ 0, pinned }, [_]usize{ pinned, moe.EXPERTS - pinned }) |home, first, n| {
+        for ([_]expert_placement.Home{ .gpu0, .host }, [_]tp.Gpu.Home{ .device, .host }) |which, home| {
+            const n = std.mem.countScalar(expert_placement.Home, homes, which);
+            if (home == .device) for (b) |x| {
+                x.pinned = @intCast(n);
+            };
             if (n == 0) continue;
             var sizes = expertSizes(&t, n);
             var total: u64 = 0;
@@ -2595,10 +2738,13 @@ const Loader = struct {
                 const e = Experts{ .in = xi, .out = xo };
                 if (home == .device) x.hot = e else x.cold = e;
             }
-            try l.fill(in, false, &t.in, EMBD, 1, try l.hiddenRows(first, n));
-            try l.fill(out, false, &t.out, HID, 1, &projection(first, n));
+            // Experts that are not next to each other in the file are read separately.
+            var runs = expert_placement.Runs{ .homes = homes, .home = which };
+            while (runs.next()) |r| {
+                try l.fill(in, r.at * 2 * HID, false, &t.in, EMBD, 1, try l.hiddenRows(r.first, r.n));
+                try l.fill(out, r.at * EMBD, false, &t.out, HID, 1, &projection(r.first, r.n));
+            }
         }
-        for (b) |x| x.pinned = pinned;
     }
 
     /// Key heads `8g..8g+8`; value heads `h` and `16 + h` for each of them.

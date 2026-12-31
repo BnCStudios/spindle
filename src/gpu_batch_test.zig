@@ -15,6 +15,7 @@ const sa = spindle.kernels.sparse_attn;
 const ng = spindle.kernels.ngram_gate;
 const dh = spindle.kernels.draft_head;
 const br = spindle.kernels.batch_rows;
+const expert_placement = spindle.models.expert_placement;
 const Allocator = std.mem.Allocator;
 const bytesOf = std.mem.asBytes;
 const eps: f32 = 1e-6;
@@ -275,6 +276,8 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     if (t.gpu.ctx.matrices) try routing(&t, .iq3_s, true);
     try dividedExperts(&t, false);
     if (t.gpu.ctx.matrices) try dividedExperts(&t, true);
+    try rankedExperts(&t, false);
+    if (t.gpu.ctx.matrices) try rankedExperts(&t, true);
     try mixing(&t);
     try recurrence(&t);
     try ngram(&t);
@@ -653,6 +656,120 @@ fn dividedExperts(t: *T, tiled: bool) !void {
         }
     }
     try t.done(if (tiled) "divided_experts_tiled" else "divided_experts");
+}
+
+/// Any experts can be pinned, for example the most used ones: outputs and weights stay the same bit for bit, even if router
+/// logits are equal, and the counters show what was selected.
+fn rankedExperts(t: *T, tiled: bool) !void {
+    const hid = 16;
+    const rows = 24;
+    const cap = 80;
+    const k: u32 = if (tiled) tm.TOKENS else 4;
+    const types = [2]Type{ .iq3_s, .q4_k };
+    const each = [2]usize{ 2 * hid, rows };
+    const cols = [2]usize{ 2048, 256 };
+    var whole: [2][2][]u8 = undefined;
+    var per: [2][2]usize = undefined; // bytes of an expert
+    for (types, each, cols, &whole, &per) |ty, r, c, *to, *size| {
+        const m = try t.matrix(ty, 256 * r, c);
+        const l = pack.layout(ty).?;
+        size.* = .{ l.dataWords(r, c) * 4, l.headWords(r, c) * 4 };
+        for ([_]tp.Span{ m.data, m.head }, to, size) |from, *bytes, n| {
+            bytes.* = try t.alloc(u8, 256 * n);
+            try t.gpu.download(from, bytes.*);
+        }
+    }
+    const count = try t.zeros(256);
+    const sg = t.gpu.ctx.subgroup_size;
+    for ([_]u32{ if (tiled) 70 else 11, 1 }) |n| {
+        const single = n == 1;
+        if (single and tiled) continue;
+        const raw = try t.randn(n * 260);
+        // More equal logits at the top than can be selected.
+        for (0..n) |i| for (0..11) |j| {
+            raw[i * 260 + (i * 13 + j * 23) % 256] = 2;
+        };
+        const logits = try t.put(f32, raw);
+        const x = try t.put(f32, try t.randn(n * 2048));
+        const list = try t.zeros(256 * cap);
+        const grp = try t.zeros(1024);
+        const pplan = try t.pipe("plan", moe.plan, .{ .subgroup = sg, .k = k }, &.{});
+        var want: [2][]const f32 = undefined;
+        // All on the device without a table of places, then random ones: some, all, one and none.
+        for ([_]?u32{ null, 100, 256, 1, 0 }) |pinned| {
+            var homes: [256]expert_placement.Home = @splat(.host);
+            @memset(homes[0 .. pinned orelse 256], .gpu0);
+            if (pinned != null) t.r.shuffle(expert_placement.Home, &homes);
+            var slots: [256]u32 = undefined;
+            expert_placement.slotsOf(&homes, &slots);
+            const Pool = struct { first: u32, n: u32, m: [2][2]tp.Span };
+            var list_of_pools: [2]Pool = undefined;
+            var n_pool: usize = 0;
+            var first: u32 = 0;
+            for ([_]expert_placement.Home{ .gpu0, .host }, [_]tp.Gpu.Home{ .device, .host }) |which, home| {
+                const held: u32 = @intCast(std.mem.countScalar(expert_placement.Home, &homes, which));
+                if (held == 0) continue;
+                const p = &list_of_pools[n_pool];
+                n_pool += 1;
+                p.* = .{ .first = first, .n = held, .m = undefined };
+                first += held;
+                for (&p.m, whole, per) |*to, from, sizes| for (to, from, sizes) |*s, bytes, size| {
+                    s.* = try t.gpu.reserve(held * size, home);
+                    var runs = expert_placement.Runs{ .homes = &homes, .home = which };
+                    while (runs.next()) |r| try t.gpu.upload(s.sub(r.at * size, r.n * size), bytes[r.first * size ..][0 .. r.n * size]);
+                };
+            }
+            const pools = list_of_pools[0..n_pool];
+            const partial = n_pool == 2;
+            const flags: []const []const u8 = if (pinned == null) (if (single) &.{} else &.{"LISTS"}) else if (single) &.{"PROFILE"} else &.{ "LISTS", "PROFILE" };
+            const ptop = try t.pipe("topk", moe.topk, .{ .subgroup = sg }, flags);
+            const oi = mm.Options{ .ty = types[0], .mode = .expert_in, .k = if (single) 1 else k, .rows_per_wg = 8, .group = if (single) .single else .lists, .partial = partial };
+            const oo = mm.Options{ .ty = types[1], .mode = .expert_out, .cols = 256, .k = oi.k, .rows_per_wg = 16, .group = oi.group, .partial = partial };
+            const pin = if (tiled) try t.tileProduct(.{ .ty = oi.ty, .mode = oi.mode, .group = .lists, .partial = partial }) else try t.matmul(oi);
+            const pout = if (tiled) try t.tileProduct(.{ .ty = oo.ty, .mode = oo.mode, .cols = 256, .group = .lists, .partial = partial }) else try t.matmul(oo);
+            const wt = try t.zeros(n * 8);
+            const h = try t.zeros(n * 8 * 256);
+            const o = try t.zeros(n * 8 * rows);
+            const uses = try t.zeros(256);
+            const bound = [_]tp.Span{ logits, list, wt, count, try t.put(u32, &slots), uses };
+            try t.cmd.begin();
+            try t.cmd.dispatch(&ptop, bound[0..if (pinned == null) 4 else 6], bytesOf(&moe.TopKPush{ .cap = cap }), .{ n, 1, 1 });
+            t.cmd.sync();
+            if (!single) {
+                try t.cmd.dispatch(&pplan, &.{ count, grp }, bytesOf(&moe.PlanPush{ .in_groups = if (tiled) 1 else 2, .out_groups = if (tiled) 1 else 2 }), .{ 1, 1, 1 });
+                t.cmd.barrier();
+            }
+            for (pools) |p| {
+                const push = mm.Push{ .n_tok = n, .rows = hid, .y_stride = 256, .aux = cap, .row0 = if (partial) p.first else 0, .z_rows = if (partial) p.n else 0 };
+                const b = [_]tp.Span{ p.m[0][0], p.m[0][1], x, h, grp, list };
+                if (single) try t.cmd.dispatch(&pin, &b, bytesOf(&push), .{ 2, 8, 1 }) else try t.cmd.dispatchIndirect(&pin, &b, bytesOf(&push), grp);
+            }
+            t.cmd.sync();
+            for (pools) |p| {
+                const push = mm.Push{ .n_tok = n, .rows = rows, .x_stride = 256, .y_stride = rows, .aux = cap, .row0 = if (partial) p.first else 0, .z_rows = if (partial) p.n else 0 };
+                const b = [_]tp.Span{ p.m[1][0], p.m[1][1], h, o, grp, list };
+                if (single) try t.cmd.dispatch(&pout, &b, bytesOf(&push), .{ 2, 8, 1 }) else try t.cmd.dispatchIndirect(&pout, &b, bytesOf(&push), grp.sub(16, 16));
+            }
+            try t.cmd.finishAndRun();
+            const got = [2][]const f32{ try t.get(o, n * 8 * rows), try t.get(wt, n * 8) };
+            if (pinned == null) {
+                for (got) |g| for (g) |v| if (v == 0) return error.BadTest;
+                want = got;
+                continue;
+            }
+            for (got, want) |g, w| if (!std.mem.eql(u32, @ptrCast(g), @ptrCast(w))) {
+                std.debug.print("  {d} tokens, {d} experts on the device: results differ\n", .{ n, pinned.? });
+                return error.Mismatch;
+            };
+            var picked: [256]u32 = @splat(0);
+            for (0..n) |i| for (pick(raw[i * 260 ..][0..256]).id) |e| {
+                picked[e] += 1;
+            };
+            if (!std.mem.eql(u32, &picked, @ptrCast(try t.get(uses, 256)))) return error.Mismatch;
+            t.checks += 1;
+        }
+    }
+    try t.done(if (tiled) "ranked_experts_tiled" else "ranked_experts");
 }
 
 fn mixing(t: *T) !void {

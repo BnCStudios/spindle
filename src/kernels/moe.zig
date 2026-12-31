@@ -11,7 +11,8 @@ pub const PlanPush = extern struct { in_groups: u32, out_groups: u32 };
 
 /// One workgroup per token. Weights are the softmax probabilities renormalised over the selection. With `LISTS`, slot
 /// `8t+rank` is appended to its expert's list; the order inside a list does not affect any result. Without, slot
-/// `8t+rank` of `list` names the expert.
+/// `8t+rank` of `list` names the expert. With `PROFILE`, that is the place of the expert's weights (`slot`) instead of the
+/// expert itself, and `uses` counts how often each expert is selected. Selection, ranks and weights do not depend on places.
 pub const topk =
     \\local SG;
     \\push { uint cap; };
@@ -19,6 +20,10 @@ pub const topk =
     \\buffer(1) uint list[];
     \\buffer(2) float wt[];
     \\buffer(3) uint count[];
+    \\#if PROFILE
+    \\buffer(4) readonly uint slot[];
+    \\buffer(5) uint uses[];
+    \\#endif
     \\void main() {
     \\  const uint t = wid.x;
     \\#rep i NE
@@ -45,11 +50,17 @@ pub const topk =
     \\#end
     \\#rep r 8
     \\    wt[t * 8 + $r] = p$r / sum;
-    \\#if LISTS
-    \\    const uint at$r = atomicAdd(count[x$r], 1);
-    \\    list[x$r * cap + at$r] = t * 8 + $r;
+    \\#if PROFILE
+    \\    const uint used$r = atomicAdd(uses[x$r], 1);
+    \\    const uint s$r = slot[x$r];
     \\#else
-    \\    list[t * 8 + $r] = x$r;
+    \\    const uint s$r = x$r;
+    \\#endif
+    \\#if LISTS
+    \\    const uint at$r = atomicAdd(count[s$r], 1);
+    \\    list[s$r * cap + at$r] = t * 8 + $r;
+    \\#else
+    \\    list[t * 8 + $r] = s$r;
     \\#endif
     \\#end
     \\  }

@@ -75,6 +75,7 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
     defer listener.deinit(io);
     try log.print("listening on http://{s}:{d} as {s}\n", .{ o.host, o.port, o.alias });
     try log.flush();
+    if (model.opts.save_expert_profile != null) (try std.Thread.spawn(.{}, keepProfile, .{&s})).detach();
     while (true) {
         const stream = listener.accept(io) catch |e| {
             std.debug.print("accept: {s}\n", .{@errorName(e)});
@@ -92,6 +93,16 @@ pub fn run(gpa: Allocator, io: Io, model: *engine.Model, o: Options, log: *Io.Wr
             continue;
         };
         t.detach();
+    }
+}
+
+const PROFILE_INTERVAL_S = 60;
+
+/// The server runs until its process is ended, so it saves the expert profile regularly, unless it is idle.
+fn keepProfile(s: *Server) void {
+    while (true) {
+        Io.sleep(s.io, .fromSeconds(PROFILE_INTERVAL_S), .awake) catch return;
+        s.model.saveProfile() catch {}; // has been reported; the next one may succeed
     }
 }
 

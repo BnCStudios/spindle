@@ -31,7 +31,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             path = a;
             continue;
         }
-        for ([_][]const u8{ "--profile", "--verify", "--parallel", "--parity", "--blocks", "--draft", "--lookup", "--matrices", "--vram-mb" }) |x| if (std.mem.eql(u8, a, x)) {
+        for ([_][]const u8{ "--profile", "--verify", "--parallel", "--parity", "--blocks", "--draft", "--lookup", "--matrices", "--vram-mb", "--expert-profile", "--save-expert-profile" }) |x| if (std.mem.eql(u8, a, x)) {
             special = x;
         };
         if (std.mem.eql(u8, a, "--profile")) {
@@ -58,6 +58,10 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             if (gpus.?.len != 1 and a[2] == 'd') return error.InvalidArguments;
         } else if (std.mem.eql(u8, a, "--vram-mb")) {
             opts.vram_mb = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--expert-profile")) {
+            opts.expert_profile = v;
+        } else if (std.mem.eql(u8, a, "--save-expert-profile")) {
+            opts.save_expert_profile = v;
         } else if (std.mem.eql(u8, a, "--ctx")) {
             opts.context = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--blocks")) {
@@ -126,7 +130,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             try s.advance(id);
         }
         try out.writeAll("\n");
-        return;
+        return m.saveProfile();
     }
 
     // Varied, reproducible token stream: repeated tokens would route to the same few experts.
@@ -159,12 +163,18 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         if (opts.profile) try m.report(0, out);
     }
     if (files.items.len > 0 and !parity) try m.timeBatches(out);
-    if (parallel) return together(gpa, io, m, files.items, n_gen, out);
+    // If there are texts, a profile is only about them.
+    if (files.items.len > 0) try m.forgetUses();
+    if (parallel) {
+        try together(gpa, io, m, files.items, n_gen, out);
+        return m.saveProfile();
+    }
     for (files.items) |f| {
         var text = try encodeFile(gpa, io, m, f);
         defer text.deinit(gpa);
         if (parity) try prefillParity(gpa, m, text.items, n_gen, f, out) else try compare(gpa, io, m, text.items, n_gen, f, out);
     }
+    try m.saveProfile();
 }
 
 fn encodeFile(gpa: std.mem.Allocator, io: Io, m: *engine.Model, path: []const u8) !std.ArrayList(u32) {
