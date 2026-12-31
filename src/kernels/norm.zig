@@ -1,5 +1,6 @@
 const std = @import("std");
 const spv = @import("../vk/spv.zig");
+const sl = @import("../vk/sl.zig");
 const Allocator = std.mem.Allocator;
 const Builder = spv.Builder;
 const Op = spv.Op;
@@ -70,6 +71,53 @@ pub fn buildLayerNorm(gpa: Allocator) Allocator.Error![]u32 {
     }.run);
     try b.ret();
     return b.finish(gpa, 64, 1, 1);
+}
+
+/// Coalesced subgroup LayerNorm: one subgroup per row, zero shared memory/barriers.
+/// Same bindings/push as `buildLayerNorm`. Grid: `(rows, 1, 1)`.
+pub const layernorm_fast_src =
+    \\local SG;
+    \\push { uint rows, d_dim; float eps; };
+    \\buffer(0) readonly float x[];
+    \\buffer(1) readonly float g[];
+    \\buffer(2) readonly float bt[];
+    \\buffer(3) float y[];
+    \\void main() {
+    \\  const uint row = wid.x;
+    \\  if (row >= rows) { return; }
+    \\  const uint base = row * d_dim;
+    \\  float s = 0.0;
+    \\  for (uint i = sg_lid; i < d_dim; i += SG) {
+    \\    s += x[base + i];
+    \\  }
+    \\  const float inv_d = 1.0 / float(d_dim);
+    \\  const float mean = subgroupAdd(s) * inv_d;
+    \\  float s2 = 0.0;
+    \\  for (uint i = sg_lid; i < d_dim; i += SG) {
+    \\    const float diff = x[base + i] - mean;
+    \\    s2 += diff * diff;
+    \\  }
+    \\  const float inv_std = 1.0 / sqrt(subgroupAdd(s2) * inv_d + eps);
+    \\  for (uint i = sg_lid; i < d_dim; i += SG) {
+    \\    const uint idx = base + i;
+    \\    y[idx] = (x[idx] - mean) * inv_std * g[i] + bt[i];
+    \\  }
+    \\}
+;
+
+pub fn buildLayerNormFast(gpa: Allocator, subgroup_size: u32) !sl.Shader {
+    const sg_val: []const u8 = if (subgroup_size == 64) "64" else "32";
+    const defs = [_]sl.Def{.{ "SG", sg_val }};
+    return sl.compile(gpa, "layernorm_fast", layernorm_fast_src, &defs);
+}
+
+test "subgroup layernorm compiles for 32-lane and 64-lane subgroups" {
+    for ([_]u32{ 32, 64 }) |sg| {
+        var s = try buildLayerNormFast(std.testing.allocator, sg);
+        defer s.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 4), s.bindings);
+        try std.testing.expectEqual(@as(u32, 12), s.push_bytes);
+    }
 }
 
 /// RMSNorm over `[rows, D]`: `Y[r, i] = X[r, i] * rsqrt(mean(X[r]^2) + eps) * W[i]`.

@@ -418,6 +418,108 @@ pub fn buildGemmF16CoopMat(gpa: Allocator, subgroup_size: u32) !sl.Shader {
     return sl.compile(gpa, "gemm_f16_coopmat", gemm_coopmat_src, &defs);
 }
 
+/// 4-warp cooperative-matrix FP16 GEMM (`BM=64, BN=64, BK=32`, `local_size=(128, 1, 1)`).
+/// Vectorized `vec4` X loads and 4-half W loads feed 16x16x16 FP16->FP32 Tensor Cores.
+/// Requires 32-lane subgroups (4 disjoint warps). Grid: `(ceil(N/64), ceil(M/64), 1)`.
+pub const gemm_coopmat_64_src =
+    \\local 128;
+    \\push { uint m_dim, n_dim, k_dim, has_bias; };
+    \\buffer(0) readonly vec4 x4[];
+    \\buffer(1) readonly uint w[];
+    \\buffer(2) readonly float b[];
+    \\buffer(3) float y[];
+    \\shared half xs[2048];
+    \\shared half ws[2048];
+    \\shared float cs[4096];
+    \\void main() {
+    \\  const uint m0 = wid.y * 64;
+    \\  const uint n0 = wid.x * 64;
+    \\  const uint wid_sg = lidx >> 5;
+    \\  const uint bm_w = (wid_sg >> 1) * 32;
+    \\  const uint bn_w = (wid_sg & 1) * 32;
+    \\  const uint k_vec = k_dim >> 2;
+    \\  const uint k_pairs = k_dim >> 1;
+    \\  const bool k_aligned = (k_dim & 3) == 0;
+    \\  mat_c c00 = matZero();
+    \\  mat_c c01 = matZero();
+    \\  mat_c c10 = matZero();
+    \\  mat_c c11 = matZero();
+    \\  for (uint k0 = 0; k0 < k_dim; k0 += 32) {
+    \\    for (uint idx = lidx; idx < 512; idx += 128) {
+    \\      const uint m = idx >> 3;
+    \\      const uint kl = (idx & 7) << 2;
+    \\      const uint gk = k0 + kl;
+    \\      const uint gm = m0 + m;
+    \\      const uint gn = n0 + m;
+    \\      if (gm < m_dim && k_aligned && gk + 3 < k_dim) {
+    \\        const vec4 xv = clamp(x4[gm * k_vec + (gk >> 2)], vec4(-65504.0), vec4(65504.0));
+    \\        xs[kl * 64 + m] = half(xv.x);
+    \\        xs[(kl + 1) * 64 + m] = half(xv.y);
+    \\        xs[(kl + 2) * 64 + m] = half(xv.z);
+    \\        xs[(kl + 3) * 64 + m] = half(xv.w);
+    \\      } else {
+    \\        xs[kl * 64 + m] = half(0.0);
+    \\        xs[(kl + 1) * 64 + m] = half(0.0);
+    \\        xs[(kl + 2) * 64 + m] = half(0.0);
+    \\        xs[(kl + 3) * 64 + m] = half(0.0);
+    \\      }
+    \\      if (gn < n_dim && k_aligned && gk + 3 < k_dim) {
+    \\        const uint wp = gn * k_pairs + (gk >> 1);
+    \\        const vec2 p0 = unpackHalf2x16(w[wp]);
+    \\        const vec2 p1 = unpackHalf2x16(w[wp + 1]);
+    \\        ws[kl * 64 + m] = half(p0.x);
+    \\        ws[(kl + 1) * 64 + m] = half(p0.y);
+    \\        ws[(kl + 2) * 64 + m] = half(p1.x);
+    \\        ws[(kl + 3) * 64 + m] = half(p1.y);
+    \\      } else {
+    \\        ws[kl * 64 + m] = half(0.0);
+    \\        ws[(kl + 1) * 64 + m] = half(0.0);
+    \\        ws[(kl + 2) * 64 + m] = half(0.0);
+    \\        ws[(kl + 3) * 64 + m] = half(0.0);
+    \\      }
+    \\    }
+    \\    barrier();
+    \\    const mat_a a0_0 = loadA(xs[bm_w], 64);
+    \\    const mat_a a1_0 = loadA(xs[bm_w + 16], 64);
+    \\    const mat_b b0_0 = loadB(ws[bn_w], 64);
+    \\    const mat_b b1_0 = loadB(ws[bn_w + 16], 64);
+    \\    c00 = matMulAdd(a0_0, b0_0, c00);
+    \\    c01 = matMulAdd(a0_0, b1_0, c01);
+    \\    c10 = matMulAdd(a1_0, b0_0, c10);
+    \\    c11 = matMulAdd(a1_0, b1_0, c11);
+    \\    const mat_a a0_1 = loadA(xs[1024 + bm_w], 64);
+    \\    const mat_a a1_1 = loadA(xs[1024 + bm_w + 16], 64);
+    \\    const mat_b b0_1 = loadB(ws[1024 + bn_w], 64);
+    \\    const mat_b b1_1 = loadB(ws[1024 + bn_w + 16], 64);
+    \\    c00 = matMulAdd(a0_1, b0_1, c00);
+    \\    c01 = matMulAdd(a0_1, b1_1, c01);
+    \\    c10 = matMulAdd(a1_1, b0_1, c10);
+    \\    c11 = matMulAdd(a1_1, b1_1, c11);
+    \\    barrier();
+    \\  }
+    \\  const uint c_base = bm_w * 64 + bn_w;
+    \\  storeC(cs[c_base], 64, c00);
+    \\  storeC(cs[c_base + 16], 64, c01);
+    \\  storeC(cs[c_base + 1024], 64, c10);
+    \\  storeC(cs[c_base + 1040], 64, c11);
+    \\  barrier();
+    \\  for (uint idx = lidx; idx < 4096; idx += 128) {
+    \\    const uint m = idx >> 6;
+    \\    const uint n = idx & 63;
+    \\    const uint gm = m0 + m;
+    \\    const uint gn = n0 + n;
+    \\    if (gm < m_dim && gn < n_dim) {
+    \\      const float bias = (has_bias != 0) ? b[gn] : 0.0;
+    \\      y[gm * n_dim + gn] = cs[idx] + bias;
+    \\    }
+    \\  }
+    \\}
+;
+
+pub fn buildGemmF16CoopMat64(gpa: Allocator) !sl.Shader {
+    return sl.compile(gpa, "gemm_f16_coopmat64", gemm_coopmat_64_src, &.{});
+}
+
 test "packed linear inputs require whole pairs" {
     try validateK(48);
     try std.testing.expectError(error.InvalidK, validateK(47));
@@ -431,4 +533,8 @@ test "coopmat FP16 GEMM compiles for 32-lane and 64-lane subgroups" {
         try std.testing.expectEqual(@as(u32, 4), s.bindings);
         try std.testing.expectEqual(@as(u32, 16), s.push_bytes);
     }
+    var s64 = try buildGemmF16CoopMat64(std.testing.allocator);
+    defer s64.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 4), s64.bindings);
+    try std.testing.expectEqual(@as(u32, 16), s64.push_bytes);
 }

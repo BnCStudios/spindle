@@ -190,6 +190,129 @@ pub fn buildAttentionFast(gpa: Allocator, subgroup_size: u32) !sl.Shader {
     return sl.compile(gpa, "attention_fast", attention_fast_src, &defs);
 }
 
+/// Tiled Tensor-Core FlashAttention (`BQ=16, BKV=16, hd=64`, `local_size=(32, 1, 1)`).
+/// Each 32-lane warp computes 16 query rows simultaneously against shared-memory K/V tiles,
+/// cutting global K/V DRAM reads by 16x and executing Q.K^T and P.V via `matMulAdd`.
+/// Requires `hd == 64` and `causal == 0`. Grid: `(ceil(q_len/16), n_head, 1)`.
+pub const attention_coopmat_src =
+    \\local 32;
+    \\push { uint q_len, kv_len, n_head, hd, causal; float scale; };
+    \\buffer(0) readonly float q[];
+    \\buffer(1) readonly float k[];
+    \\buffer(2) readonly float v[];
+    \\buffer(3) float o[];
+    \\shared half qs[1024];
+    \\shared half ks[1024];
+    \\shared half vs[1024];
+    \\shared half ps[256];
+    \\shared float ss[256];
+    \\shared float os[1024];
+    \\shared float pv_tmp[1024];
+    \\shared float ms[16];
+    \\shared float ls[16];
+    \\shared float alphas[16];
+    \\void main() {
+    \\  const uint q0 = wid.x * 16;
+    \\  const uint h = wid.y;
+    \\  if (q0 >= q_len || h >= n_head) { return; }
+    \\  const uint d_tot = n_head * 64;
+    \\  const uint h_off = h * 64;
+    \\  for (uint idx = sg_lid; idx < 1024; idx += 32) {
+    \\    const uint r = idx >> 6;
+    \\    const uint d = idx & 63;
+    \\    const uint qi = q0 + r;
+    \\    const float qv = (qi < q_len) ? clamp(q[qi * d_tot + h_off + d], -65504.0, 65504.0) : 0.0;
+    \\    qs[d * 16 + r] = half(qv);
+    \\    os[idx] = 0.0;
+    \\  }
+    \\  if (sg_lid < 16) {
+    \\    ms[sg_lid] = -1.0e30;
+    \\    ls[sg_lid] = 0.0;
+    \\  }
+    \\  subgroupBarrier();
+    \\  const mat_a qa0 = loadA(qs[0], 16);
+    \\  const mat_a qa1 = loadA(qs[256], 16);
+    \\  const mat_a qa2 = loadA(qs[512], 16);
+    \\  const mat_a qa3 = loadA(qs[768], 16);
+    \\  for (uint kv0 = 0; kv0 < kv_len; kv0 += 16) {
+    \\    for (uint idx = sg_lid; idx < 1024; idx += 32) {
+    \\      const uint j = idx >> 6;
+    \\      const uint d = idx & 63;
+    \\      const uint kj = kv0 + j;
+    \\      const bool ok = kj < kv_len;
+    \\      const uint off = kj * d_tot + h_off + d;
+    \\      const float kv_val = ok ? clamp(k[off], -65504.0, 65504.0) : 0.0;
+    \\      const float vv_val = ok ? clamp(v[off], -65504.0, 65504.0) : 0.0;
+    \\      ks[d * 16 + j] = half(kv_val);
+    \\      vs[idx] = half(vv_val);
+    \\    }
+    \\    subgroupBarrier();
+    \\    mat_c sc = matZero();
+    \\    sc = matMulAdd(qa0, loadB(ks[0], 16), sc);
+    \\    sc = matMulAdd(qa1, loadB(ks[256], 16), sc);
+    \\    sc = matMulAdd(qa2, loadB(ks[512], 16), sc);
+    \\    sc = matMulAdd(qa3, loadB(ks[768], 16), sc);
+    \\    storeC(ss[0], 16, sc);
+    \\    subgroupBarrier();
+    \\    if (sg_lid < 16) {
+    \\      const uint r = sg_lid;
+    \\      const float m_old = ms[r];
+    \\      float m_new = m_old;
+    \\      for (uint j = 0; j < 16; j += 1) {
+    \\        if (kv0 + j < kv_len) {
+    \\          const float s_val = ss[r * 16 + j] * scale;
+    \\          m_new = max(m_new, s_val);
+    \\        }
+    \\      }
+    \\      const float alpha = exp(m_old - m_new);
+    \\      float l_sum = ls[r] * alpha;
+    \\      for (uint j = 0; j < 16; j += 1) {
+    \\        float p_val = 0.0;
+    \\        if (kv0 + j < kv_len) {
+    \\          p_val = exp(ss[r * 16 + j] * scale - m_new);
+    \\          l_sum += p_val;
+    \\        }
+    \\        ps[j * 16 + r] = half(p_val);
+    \\      }
+    \\      ms[r] = m_new;
+    \\      ls[r] = l_sum;
+    \\      alphas[r] = alpha;
+    \\    }
+    \\    subgroupBarrier();
+    \\    const mat_a pa = loadA(ps[0], 16);
+    \\    mat_c pv0 = matZero();
+    \\    mat_c pv1 = matZero();
+    \\    mat_c pv2 = matZero();
+    \\    mat_c pv3 = matZero();
+    \\    pv0 = matMulAdd(pa, loadB(vs[0], 64), pv0);
+    \\    pv1 = matMulAdd(pa, loadB(vs[16], 64), pv1);
+    \\    pv2 = matMulAdd(pa, loadB(vs[32], 64), pv2);
+    \\    pv3 = matMulAdd(pa, loadB(vs[48], 64), pv3);
+    \\    storeC(pv_tmp[0], 64, pv0);
+    \\    storeC(pv_tmp[16], 64, pv1);
+    \\    storeC(pv_tmp[32], 64, pv2);
+    \\    storeC(pv_tmp[48], 64, pv3);
+    \\    subgroupBarrier();
+    \\    for (uint idx = sg_lid; idx < 1024; idx += 32) {
+    \\      os[idx] = os[idx] * alphas[idx >> 6] + pv_tmp[idx];
+    \\    }
+    \\    subgroupBarrier();
+    \\  }
+    \\  for (uint idx = sg_lid; idx < 1024; idx += 32) {
+    \\    const uint r = idx >> 6;
+    \\    const uint d = idx & 63;
+    \\    const uint qi = q0 + r;
+    \\    if (qi < q_len) {
+    \\      o[qi * d_tot + h_off + d] = os[idx] / ls[r];
+    \\    }
+    \\  }
+    \\}
+;
+
+pub fn buildAttentionCoopMat(gpa: Allocator) !sl.Shader {
+    return sl.compile(gpa, "attention_coopmat", attention_coopmat_src, &.{});
+}
+
 test "subgroup attention compiles for 32-lane and 64-lane subgroups" {
     for ([_]u32{ 32, 64 }) |sg| {
         var s = try buildAttentionFast(std.testing.allocator, sg);
@@ -197,6 +320,10 @@ test "subgroup attention compiles for 32-lane and 64-lane subgroups" {
         try std.testing.expectEqual(@as(u32, 4), s.bindings);
         try std.testing.expectEqual(@as(u32, 24), s.push_bytes);
     }
+    var scm = try buildAttentionCoopMat(std.testing.allocator);
+    defer scm.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 4), scm.bindings);
+    try std.testing.expectEqual(@as(u32, 24), scm.push_bytes);
 }
 
 /// Splits interleaved `[n_head, 2 * hd]` Q+Gate projection into separate `q_out` and `gate_out`.
