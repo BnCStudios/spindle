@@ -16,6 +16,7 @@ Requires the Zig version set in [build.zig.zon](build.zig.zon). Steps are define
 
 - [src/root.zig](src/root.zig) - public library modules and test root
 - [src/vk/](src/vk/) - Vulkan loader, compute runtime and SPIR-V emitter
+- [src/cuda/](src/cuda/) - CUDA driver loader, runtime and PTX emitter
 - [src/kernels/](src/kernels/) - compute shaders grouped by operation
 - [src/models/](src/models/) - model metadata, speech recognition and text generation
 

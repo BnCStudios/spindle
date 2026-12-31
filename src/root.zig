@@ -1,3 +1,4 @@
+pub const backend = @import("backend.zig");
 pub const shaders = @import("shaders.zig");
 pub const compare = @import("numeric.zig").compare;
 pub const format = struct {
@@ -31,6 +32,11 @@ pub const vk = struct {
     pub const spv = @import("vk/spv.zig");
     pub const tp = @import("vk/tp.zig");
 };
+pub const cuda = struct {
+    pub const loader = @import("cuda/loader.zig");
+    pub const ptx = @import("cuda/ptx.zig");
+    pub const runtime = @import("cuda/runtime.zig");
+};
 pub const kernels = struct {
     pub const dense_f16 = @import("kernels/dense_f16.zig");
     pub const kquant = @import("kernels/kquant.zig");
@@ -60,6 +66,7 @@ pub const models = struct {
 };
 
 test {
+    _ = backend;
     _ = shaders;
     _ = @import("numeric.zig");
     _ = format.gguf;
@@ -82,6 +89,9 @@ test {
     _ = vk.sl;
     _ = vk.spv;
     _ = vk.tp;
+    _ = cuda.loader;
+    _ = cuda.ptx;
+    _ = cuda.runtime;
     _ = kernels.dense_f16;
     _ = kernels.kquant;
     _ = kernels.norm;

@@ -4,7 +4,9 @@ const gguf = spindle.format.gguf;
 const model_spec = spindle.models.spec;
 const text_model = spindle.models.deltanet_gqa;
 const vk_loader = spindle.vk.loader;
+const Backend = spindle.backend.Backend;
 const gpu_test = @import("gpu_test.zig");
+const cuda_test = @import("cuda_test.zig");
 const bench = @import("bench.zig");
 
 const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
@@ -17,13 +19,22 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_w.interface;
     defer out.flush() catch {};
 
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B]] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B]] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
+        try out.print("usage: spindle <devices [--backend auto|vulkan|cuda] | gpu-test [--device N] | cuda-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B]] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B]] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n  serve, bench, run, transcribe and edit also take --backend auto|vulkan|cuda|hip. Models run on vulkan, which is the default; the others are not supported yet.\n", .{});
         return;
     }
 
     const cmd = args[1];
+    var backend: Backend = .auto;
+    for ([_][]const u8{ "devices", "serve", "bench", "run", "transcribe", "edit" }, 0..) |name, i| {
+        if (!std.mem.eql(u8, cmd, name)) continue;
+        backend, args = try spindle.backend.extract(args, try init.arena.allocator().alloc([:0]const u8, args.len));
+        if (i > 0) _ = backend.forInference() catch |err| {
+            try out.print("{s} runs on vulkan only, not on {t}\n", .{ cmd, backend });
+            return err;
+        };
+    }
     if (std.mem.eql(u8, cmd, "dump-spv")) {
         if (args.len != 3) return error.InvalidArguments;
         try spindle.shaders.dump(gpa, io, args[2]);
@@ -31,41 +42,14 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "devices")) {
-        var devs: [vk_loader.MAX_DEVICES]vk_loader.DeviceInfo = undefined;
-        const n = vk_loader.probeDevices(&devs) catch |err| {
-            try out.print("vulkan probe error: {s}\n", .{@errorName(err)});
-            return err;
-        };
-        try out.print("found {d} Vulkan device(s):\n", .{n});
-        for (devs[0..n], 0..) |*d, i| {
-            const maj = d.api_version >> 22;
-            const min = (d.api_version >> 12) & 0x3FF;
-            try out.print(
-                "  [{d}] {s} uuid={s} ({s}, {d} MiB VRAM, vk {d}.{d}) coopmat={} fp16_int8={} int_dot={} subgroup_ctrl={}\n",
-                .{
-                    i,
-                    d.name(),
-                    std.fmt.bytesToHex(d.uuid, .lower),
-                    if (d.isDiscrete()) "discrete" else "other",
-                    d.vram_mib,
-                    maj,
-                    min,
-                    d.has_coopmat,
-                    d.has_fp16_int8,
-                    d.has_int_dot,
-                    d.has_subgroup_size_ctrl,
-                },
-            );
-        }
-        return;
+        if (args.len != 2) return error.InvalidArguments;
+        return listDevices(out, backend);
     }
 
+    if (std.mem.eql(u8, cmd, "cuda-test")) return cuda_test.run(gpa, out, try deviceOption(args[2..]));
+
     if (std.mem.eql(u8, cmd, "gpu-test")) {
-        const index: ?usize = if (args.len == 2) null else if (args.len == 4 and std.mem.eql(u8, args[2], "--device"))
-            try std.fmt.parseInt(usize, args[3], 10)
-        else
-            return error.InvalidArguments;
-        return gpu_test.run(gpa, io, out, index);
+        return gpu_test.run(gpa, io, out, try deviceOption(args[2..]));
     }
 
     if (std.mem.eql(u8, cmd, "tp-test")) {
@@ -250,6 +234,77 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.print("unknown command: {s}\n", .{cmd});
+}
+
+/// `[--device N]`.
+fn deviceOption(args: []const [:0]const u8) !?usize {
+    if (args.len == 0) return null;
+    if (args.len != 2 or !std.mem.eql(u8, args[0], "--device")) return error.InvalidArguments;
+    return try std.fmt.parseInt(usize, args[1], 10);
+}
+
+/// `auto` lists what is there and only fails without Vulkan, which the models need.
+fn listDevices(out: *std.Io.Writer, backend: Backend) !void {
+    switch (backend) {
+        .vulkan => try listVulkan(out),
+        .cuda => try listCuda(out),
+        .auto => {
+            const vulkan = listVulkan(out);
+            listCuda(out) catch {};
+            return vulkan;
+        },
+        .hip => {
+            try out.writeAll("hip devices are not supported yet\n");
+            return error.UnsupportedBackend;
+        },
+    }
+}
+
+fn listVulkan(out: *std.Io.Writer) !void {
+    var devs: [vk_loader.MAX_DEVICES]vk_loader.DeviceInfo = undefined;
+    const n = vk_loader.probeDevices(&devs) catch |err| {
+        try out.print("vulkan probe error: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    try out.print("found {d} Vulkan device(s):\n", .{n});
+    for (devs[0..n], 0..) |*d, i| {
+        const maj = d.api_version >> 22;
+        const min = (d.api_version >> 12) & 0x3FF;
+        try out.print(
+            "  [{d}] {s} uuid={s} ({s}, {d} MiB VRAM, vk {d}.{d}) coopmat={} fp16_int8={} int_dot={} subgroup_ctrl={}\n",
+            .{
+                i,
+                d.name(),
+                std.fmt.bytesToHex(d.uuid, .lower),
+                if (d.isDiscrete()) "discrete" else "other",
+                d.vram_mib,
+                maj,
+                min,
+                d.has_coopmat,
+                d.has_fp16_int8,
+                d.has_int_dot,
+                d.has_subgroup_size_ctrl,
+            },
+        );
+    }
+}
+
+fn listCuda(out: *std.Io.Writer) !void {
+    const cuda = spindle.cuda.runtime;
+    var devs: [cuda.MAX_DEVICES]cuda.DeviceInfo = undefined;
+    const n = cuda.probeDevices(&devs) catch |err| {
+        if (err == error.CudaUnavailable) {
+            try out.writeAll("CUDA unavailable: no NVIDIA driver library\n");
+        } else try out.print("cuda probe error: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    try out.print("found {d} CUDA device(s):\n", .{n});
+    for (devs[0..n]) |*d| {
+        try out.print("  [{d}] {s} ({d} MiB VRAM, sm_{d}{d}) sms={d} unified_addressing={}{s}\n", .{
+            d.index,              d.name(),                                                d.vramMib(), d.compute_major, d.compute_minor, d.sm_count,
+            d.unified_addressing, if (d.supported()) "" else " (too old for the kernels)",
+        });
+    }
 }
 
 fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const []const u8) !void {

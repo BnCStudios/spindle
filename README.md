@@ -30,6 +30,8 @@ zig build -Doptimize=ReleaseFast
 
 `devices` lists your Vulkan adapters. `gpu-test` ends with `PASS 21 shaders` when the selected adapter matches the CPU references. On Linux, run `./zig-out/bin/spindle` instead.
 
+`devices` also lists CUDA devices if an NVIDIA driver is installed (`--backend vulkan` or `--backend cuda` lists one kind). See [CUDA](#cuda).
+
 Then try your own files:
 
 ```powershell
@@ -49,6 +51,7 @@ The compute runtime targets **Vulkan 1.2 with SPIR-V 1.5**. It loads `vulkan-1.d
 - [`src/format/`](src/format/) parses GGUF v3 headers, looks up tensors across shards (`shards.zig`), reads GGML speech model files and provides quantized block layouts and CPU reference kernels.
 - [`src/text/bpe.zig`](src/text/bpe.zig) loads byte-level BPE from GGUF. [`src/text/sampler.zig`](src/text/sampler.zig) picks tokens. [`src/audio/log_mel.zig`](src/audio/log_mel.zig) extracts log-Mel features from 16 kHz mono audio.
 - [`src/vk/`](src/vk/) probes devices, manages compute resources, emits SPIR-V, compiles the shader language in `sl.zig` and exchanges data between two GPUs (`tp.zig`).
+- [`src/cuda/`](src/cuda/) loads the CUDA driver API (`loader.zig`), wraps it (`runtime.zig`) and emits PTX kernels (`ptx.zig`).
 - [`src/kernels/`](src/kernels/) groups FP16, K-quant, normalization, elementwise, attention and DeltaNet shaders by operation. The packed batch kernels cover matrix products, expert routing, hyper-connections, n-gram gates, indexed and sliding-window attention and the draft block.
 - [`src/models/`](src/models/) contains architecture metadata and TP=2 planning in `spec.zig`, encoder-decoder ASR in `encdec_asr.zig`, hybrid text generation in `deltanet_gqa.zig`, dense sliding-window text generation in `dense_swa.zig` and the two-GPU mixture-of-experts runtime in `deltanet_moe.zig`.
 - [`src/server/`](src/server/) implements the HTTP server with the OpenAI, Anthropic and Ollama request formats. [`src/bench.zig`](src/bench.zig) implements `bench` and `run`.
@@ -103,6 +106,18 @@ Get-ChildItem shaders -Filter *.spv | ForEach-Object {
 ```
 
 `run` and `bench` choose the engine from the file (`inspect` shows `arch: dense_swa`). `--gpus` takes one adapter, 0 by default, or two that share the model. Blocks with a sliding window keep only that many positions plus one batch, so `--ctx` mostly costs memory in the global blocks. `bench --file` compares batches with token-by-token evaluation. `serve` does not support these models yet, because it relies on the batching of several texts and the saved states of the mixture-of-experts engine.
+
+## CUDA
+
+Models run on Vulkan. A CUDA backend is in progress and has the runtime and nine kernels so far. It needs only the NVIDIA display driver: it loads `nvcuda.dll` or `libcuda.so.1` dynamically, and the driver compiles the PTX text that Spindle emits for compute capability 7.5 (Turing) and later.
+
+```powershell
+.\zig-out\bin\spindle.exe cuda-test --device 0
+```
+
+`cuda-test` compares the copy, RMSNorm, SiLU product, softmax, RoPE and Q8_0, Q4_K, Q3_K and Q2_K matrix-vector kernels with CPU references and ends with `PASS 9 CUDA kernels`. It also streams 64 MiB from page-locked memory to the GPU and back. CUDA device numbers can differ from Vulkan ones.
+
+`serve`, `bench`, `run`, `transcribe` and `edit` accept `--backend auto|vulkan|cuda|hip`. `auto` is the default and means `vulkan`; `cuda` and `hip` are rejected until they can run models.
 
 ## Contributing
 
