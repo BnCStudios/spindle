@@ -252,6 +252,7 @@ pub fn run(gpa: Allocator, io: std.Io, out: *std.Io.Writer, index: usize) !void 
         for ([_][]const usize{ &.{index}, &.{ index, index } }) |gpus| {
             const e = try dense.Engine.init(gpa, io, .{ .memory = s.tensors.items }, c.spec, c.windowed, c.n_vocab, .{ .gpus = gpus, .context = c.context, .group = c.group });
             defer e.deinit();
+            try checkFootprint(arena, &s, c, e);
             var worst: f32 = 0;
             for (0..2) |_| { // the second time, with old values in the caches
                 e.restart();
@@ -273,4 +274,19 @@ pub fn run(gpa: Allocator, io: std.Io, out: *std.Io.Writer, index: usize) !void 
             try out.flush();
         }
     }
+}
+
+/// The memory that `spindle fit` predicts from headers is what the engine has allocated.
+fn checkFootprint(arena: Allocator, s: *const Small, c: *const Case, e: *const dense.Engine) !void {
+    const footprint = spindle.models.footprint;
+    const h = try arena.alloc(spindle.format.gguf.Header, 1);
+    h[0].tensor_len = s.tensors.items.len;
+    for (s.tensors.items, h[0].tensors[0..h[0].tensor_len]) |t, *to| to.* = t.info;
+    var fault: []const u8 = "";
+    const m = try footprint.describeDense(arena, .{ .headers = h, .meta = &.{} }, c.spec, c.windowed, c.n_vocab, &fault);
+    const u = try m.usage(arena, .{ .n_gpu = @intCast(e.n_gpu), .context = c.context });
+    for (e.gpus[0..e.n_gpu], u.device[0..e.n_gpu]) |*g, want| if (g.vram_used != want) {
+        std.debug.print("{s}: {d} bytes allocated, {d} predicted\n", .{ c.name, g.vram_used, want });
+        return error.FootprintMismatch;
+    };
 }
