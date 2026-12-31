@@ -172,15 +172,22 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "transcribe")) {
         if (args.len < 4) {
-            try out.print("usage: spindle transcribe <model.bin> <audio.wav> [--device N]\n", .{});
+            try out.print("usage: spindle transcribe <model.bin> <audio.wav> [--device N] [--profile]\n", .{});
             return;
         }
         const model_path = args[2];
         const wav_path = args[3];
-        const dev_idx: ?usize = if (args.len == 4) null else if (args.len == 6 and std.mem.eql(u8, args[4], "--device"))
-            try std.fmt.parseInt(usize, args[5], 10)
-        else
-            return error.InvalidArguments;
+        var dev_idx: ?usize = null;
+        var do_profile = false;
+        var ai: usize = 4;
+        while (ai < args.len) : (ai += 1) {
+            if (std.mem.eql(u8, args[ai], "--device") and ai + 1 < args.len) {
+                ai += 1;
+                dev_idx = try std.fmt.parseInt(usize, args[ai], 10);
+            } else if (std.mem.eql(u8, args[ai], "--profile")) {
+                do_profile = true;
+            } else return error.InvalidArguments;
+        }
 
         const wav_file = try std.Io.Dir.cwd().openFile(io, wav_path, .{});
         defer wav_file.close(io);
@@ -205,11 +212,26 @@ pub fn main(init: std.process.Init) !void {
         });
         try out.flush();
 
+        var prof = spindle.models.encdec_asr.Profile{};
         const t2 = std.Io.Timestamp.now(io, .awake);
-        const text = try asr.transcribe(pcm, .{});
+        const text = try asr.transcribe(pcm, .{
+            .io = if (do_profile) io else null,
+            .profile = if (do_profile) &prof else null,
+        });
         defer gpa.free(text);
         const t3 = std.Io.Timestamp.now(io, .awake);
         const infer_ms = t2.durationTo(t3).toMilliseconds();
+        if (do_profile) {
+            try out.print("profile: mel={d:.1}ms conv={d:.1}ms encoder={d:.1}ms cross_kv={d:.1}ms decoder={d:.1}ms tokens={d} total={d}ms\n", .{
+                prof.mel_ms,
+                prof.conv_ms,
+                prof.encoder_ms,
+                prof.cross_kv_ms,
+                prof.decoder_ms,
+                prof.tokens,
+                infer_ms,
+            });
+        }
         try out.print("transcript ({d} ms): {s}\n", .{ infer_ms, text });
         return;
     }

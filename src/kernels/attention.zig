@@ -1,5 +1,6 @@
 const std = @import("std");
 const spv = @import("../vk/spv.zig");
+const sl = @import("../vk/sl.zig");
 const Allocator = std.mem.Allocator;
 const Builder = spv.Builder;
 const Op = spv.Op;
@@ -131,6 +132,71 @@ pub fn buildAttention(gpa: Allocator) Allocator.Error![]u32 {
     }.run);
     try b.ret();
     return b.finish(gpa, 64, 1, 1);
+}
+
+/// Subgroup-reduction multi-head attention (`hd <= 64`, zero workgroup barriers).
+/// Each subgroup handles one `(qi, h)` pair, computing `Q.K` via `subgroupAdd`.
+/// Same bindings/push/grid as `buildAttention`.
+pub const attention_fast_src =
+    \\local SG;
+    \\push { uint q_len, kv_len, n_head, hd, causal; float scale; };
+    \\buffer(0) readonly float q[];
+    \\buffer(1) readonly float k[];
+    \\buffer(2) readonly float v[];
+    \\buffer(3) float o[];
+    \\void main() {
+    \\  const uint qi = wid.x;
+    \\  const uint h = wid.y;
+    \\  if (qi >= q_len || h >= n_head) { return; }
+    \\  const uint d0 = sg_lid;
+    \\  const uint d1 = sg_lid + SG;
+    \\  const uint d_tot = n_head * hd;
+    \\  const uint h_off = h * hd;
+    \\  const uint q_base = qi * d_tot + h_off;
+    \\  const bool ok0 = d0 < hd;
+    \\  const bool ok1 = d1 < hd;
+    \\  const float q0 = ok0 ? q[q_base + d0] : 0.0;
+    \\  const float q1 = ok1 ? q[q_base + d1] : 0.0;
+    \\  const uint lim = (causal != 0) ? min(qi + 1, kv_len) : kv_len;
+    \\  float m = -1.0e30;
+    \\  float l = 0.0;
+    \\  float acc0 = 0.0;
+    \\  float acc1 = 0.0;
+    \\  for (uint kj = 0; kj < lim; kj += 1) {
+    \\    const uint kv_base = kj * d_tot + h_off;
+    \\    const float k0 = ok0 ? k[kv_base + d0] : 0.0;
+    \\    const float k1 = ok1 ? k[kv_base + d1] : 0.0;
+    \\    const float dot = subgroupAdd(q0 * k0 + q1 * k1);
+    \\    const float score = dot * scale;
+    \\    const float m_new = max(m, score);
+    \\    const float alpha = exp(m - m_new);
+    \\    const float p = exp(score - m_new);
+    \\    l = l * alpha + p;
+    \\    const float v0 = ok0 ? v[kv_base + d0] : 0.0;
+    \\    const float v1 = ok1 ? v[kv_base + d1] : 0.0;
+    \\    acc0 = acc0 * alpha + p * v0;
+    \\    acc1 = acc1 * alpha + p * v1;
+    \\    m = m_new;
+    \\  }
+    \\  const float inv_l = 1.0 / l;
+    \\  if (ok0) { o[q_base + d0] = acc0 * inv_l; }
+    \\  if (ok1) { o[q_base + d1] = acc1 * inv_l; }
+    \\}
+;
+
+pub fn buildAttentionFast(gpa: Allocator, subgroup_size: u32) !sl.Shader {
+    const sg_val: []const u8 = if (subgroup_size == 64) "64" else "32";
+    const defs = [_]sl.Def{.{ "SG", sg_val }};
+    return sl.compile(gpa, "attention_fast", attention_fast_src, &defs);
+}
+
+test "subgroup attention compiles for 32-lane and 64-lane subgroups" {
+    for ([_]u32{ 32, 64 }) |sg| {
+        var s = try buildAttentionFast(std.testing.allocator, sg);
+        defer s.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 4), s.bindings);
+        try std.testing.expectEqual(@as(u32, 24), s.push_bytes);
+    }
 }
 
 /// Splits interleaved `[n_head, 2 * hd]` Q+Gate projection into separate `q_out` and `gate_out`.

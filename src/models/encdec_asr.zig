@@ -9,10 +9,21 @@ const elementwise = @import("../kernels/elementwise.zig");
 const attention = @import("../kernels/attention.zig");
 const Allocator = std.mem.Allocator;
 
+pub const Profile = struct {
+    mel_ms: f64 = 0,
+    conv_ms: f64 = 0,
+    encoder_ms: f64 = 0,
+    cross_kv_ms: f64 = 0,
+    decoder_ms: f64 = 0,
+    tokens: usize = 0,
+};
+
 pub const TranscribeOptions = struct {
     prompt: []const u8 = "",
     max_tokens: usize = 224,
     cancelled: ?*const std.atomic.Value(bool) = null,
+    io: ?std.Io = null,
+    profile: ?*Profile = null,
 };
 
 const EncLayer = struct {
@@ -118,6 +129,7 @@ const DecLayer = struct {
 const Pipelines = struct {
     linear_f16: rt.Pipeline,
     gemm_f16: rt.Pipeline,
+    gemm_tile: u32,
     layernorm: rt.Pipeline,
     add_inplace: rt.Pipeline,
     gelu_inplace: rt.Pipeline,
@@ -129,8 +141,6 @@ const Pipelines = struct {
     pub fn init(gpa: Allocator, ctx: *rt.Context) !Pipelines {
         const s_lin = try dense_f16.buildLinearF16(gpa);
         defer gpa.free(s_lin);
-        const s_gemm = try dense_f16.buildGemmF16(gpa);
-        defer gpa.free(s_gemm);
         const s_ln = try norm.buildLayerNorm(gpa);
         defer gpa.free(s_ln);
         const s_add = try elementwise.buildAddInplace(gpa);
@@ -139,8 +149,6 @@ const Pipelines = struct {
         defer gpa.free(s_gelu);
         const s_conv = try dense_f16.buildConv1dF16(gpa);
         defer gpa.free(s_conv);
-        const s_attn = try attention.buildAttention(gpa);
-        defer gpa.free(s_attn);
         const s_emb = try dense_f16.buildEmbedPosF16(gpa);
         defer gpa.free(s_emb);
         const s_cp = try elementwise.buildCopyKv(gpa);
@@ -149,7 +157,17 @@ const Pipelines = struct {
         var p: Pipelines = undefined;
         p.linear_f16 = try ctx.createPipeline(s_lin, 4, 16);
         errdefer p.linear_f16.deinit(ctx);
-        p.gemm_f16 = try ctx.createPipeline(s_gemm, 4, 16);
+        if (ctx.matrices) {
+            var s_cm = try dense_f16.buildGemmF16CoopMat(gpa, ctx.subgroup_size);
+            defer s_cm.deinit(gpa);
+            p.gemm_f16 = try ctx.createPipeline(s_cm.words, 4, 16);
+            p.gemm_tile = 32;
+        } else {
+            const s_gemm = try dense_f16.buildGemmF16(gpa);
+            defer gpa.free(s_gemm);
+            p.gemm_f16 = try ctx.createPipeline(s_gemm, 4, 16);
+            p.gemm_tile = 64;
+        }
         errdefer p.gemm_f16.deinit(ctx);
         p.layernorm = try ctx.createPipeline(s_ln, 4, 12);
         errdefer p.layernorm.deinit(ctx);
@@ -159,7 +177,15 @@ const Pipelines = struct {
         errdefer p.gelu_inplace.deinit(ctx);
         p.conv1d_f16 = try ctx.createPipeline(s_conv, 4, 24);
         errdefer p.conv1d_f16.deinit(ctx);
-        p.attention = try ctx.createPipeline(s_attn, 4, 24);
+        if (ctx.subgroup_size == 32 or ctx.subgroup_size == 64) {
+            var s_af = try attention.buildAttentionFast(gpa, ctx.subgroup_size);
+            defer s_af.deinit(gpa);
+            p.attention = try ctx.createPipeline(s_af.words, 4, 24);
+        } else {
+            const s_attn = try attention.buildAttention(gpa);
+            defer gpa.free(s_attn);
+            p.attention = try ctx.createPipeline(s_attn, 4, 24);
+        }
         errdefer p.attention.deinit(ctx);
         p.embed_pos_f16 = try ctx.createPipeline(s_emb, 3, 12);
         errdefer p.embed_pos_f16.deinit(ctx);
@@ -186,6 +212,7 @@ pub const Model = struct {
     ctx: rt.Context,
     pipes: Pipelines,
     file_meta: ggml.ModelFile,
+    mel_plan: mel.Plan,
 
     // Encoder weights.
     conv1_w: rt.Buffer,
@@ -239,8 +266,11 @@ pub const Model = struct {
         if (meta.mel_n_mel != hp.n_mels or meta.mel_n_fft != mel.N_BINS or
             meta.vocab.len > hp.n_vocab) return error.UnsupportedShape;
 
-        var ctx = try rt.Context.initDevice(gpa, device_index);
+        var ctx = try rt.Context.initOpts(gpa, .{ .device_index = device_index, .matrices = true });
         errdefer ctx.deinit();
+
+        var mel_plan = try mel.Plan.init(gpa);
+        errdefer mel_plan.deinit(gpa);
 
         var pipes = try Pipelines.init(gpa, &ctx);
         errdefer pipes.deinit(&ctx);
@@ -406,6 +436,7 @@ pub const Model = struct {
             .ctx = ctx,
             .pipes = pipes,
             .file_meta = meta,
+            .mel_plan = mel_plan,
             .conv1_w = conv1_w,
             .conv1_b = conv1_b,
             .conv2_w = conv2_w,
@@ -482,6 +513,7 @@ pub const Model = struct {
         self.logits.deinit(&self.ctx);
 
         self.pipes.deinit(&self.ctx);
+        self.mel_plan.deinit(self.gpa);
         self.file_meta.deinit();
         self.ctx.deinit();
         self.* = undefined;
@@ -505,9 +537,14 @@ pub const Model = struct {
         const scale_dec: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd_dec)));
 
         // 1. Compute 128-bin log-Mel spectrogram and upload to GPU.
-        const mel_data = try mel.compute(self.gpa, pcm_16k, self.file_meta.mel_filters, n_mels);
+        const t_mel0 = if (opts.profile != null and opts.io != null) std.Io.Timestamp.now(opts.io.?, .awake) else null;
+        const mel_data = try mel.computeWithPlan(self.gpa, &self.mel_plan, pcm_16k, self.file_meta.mel_filters, n_mels);
         defer self.gpa.free(mel_data);
         try self.mel_buf.upload(&self.ctx, std.mem.sliceAsBytes(mel_data));
+        const t_mel1 = if (opts.profile != null and opts.io != null) std.Io.Timestamp.now(opts.io.?, .awake) else null;
+        if (opts.profile) |pf| if (t_mel0) |a| {
+            pf.mel_ms = @as(f64, @floatFromInt(a.durationTo(t_mel1.?).nanoseconds)) / 1e6;
+        };
 
         // 2. Encoder forward pass (batched per stage to stay responsive).
         const ConvPc = extern struct { c_in: u32, c_out: u32, t_in: u32, t_out: u32, stride: u32, in_layout: u32 };
@@ -528,6 +565,15 @@ pub const Model = struct {
         try self.ctx.dispatch(&self.pipes.conv1d_f16, &.{ &self.enc_c1, &self.conv2_w, &self.conv2_b, &self.enc_x }, std.mem.asBytes(&c2_pc), (d_audio + 63) / 64, t_enc, 1);
         const enc_elems: u32 = t_enc * d_audio;
         try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.enc_x, &self.enc_pos }, std.mem.asBytes(&enc_elems), (enc_elems + 63) / 64, 1, 1);
+        if (opts.profile != null and opts.io != null) {
+            try self.ctx.endBatch();
+            batch_open = false;
+            const t_conv1 = std.Io.Timestamp.now(opts.io.?, .awake);
+            opts.profile.?.conv_ms = @as(f64, @floatFromInt(t_mel1.?.durationTo(t_conv1).nanoseconds)) / 1e6;
+            try self.ctx.beginBatch();
+            batch_open = true;
+        }
+        const t_enc0 = if (opts.profile != null and opts.io != null) std.Io.Timestamp.now(opts.io.?, .awake) else null;
 
         for (self.enc_layers, 0..) |*l, li| {
             if (li > 0 and li % chunk == 0) {
@@ -541,35 +587,50 @@ pub const Model = struct {
             try self.ctx.dispatch(&self.pipes.layernorm, &.{ &self.enc_x, &l.attn_ln_w, &l.attn_ln_b, &self.enc_n }, std.mem.asBytes(&ln_pc), (t_enc + 63) / 64, 1, 1);
             const qkv_pc: LinPc = .{ .m = t_enc, .n = d_audio, .k = d_audio, .has_bias = 1 };
             const k_pc: LinPc = .{ .m = t_enc, .n = d_audio, .k = d_audio, .has_bias = 0 };
-            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.q_w, &l.q_b, &self.enc_q }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
-            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.k_w, &self.zero_bias, &self.enc_k }, std.mem.asBytes(&k_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
-            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.v_w, &l.v_b, &self.enc_v }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
+            const gt = self.pipes.gemm_tile;
+            const gm = (t_enc + gt - 1) / gt;
+            const gd = (d_audio + gt - 1) / gt;
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.q_w, &l.q_b, &self.enc_q }, std.mem.asBytes(&qkv_pc), gd, gm, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.k_w, &self.zero_bias, &self.enc_k }, std.mem.asBytes(&k_pc), gd, gm, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.v_w, &l.v_b, &self.enc_v }, std.mem.asBytes(&qkv_pc), gd, gm, 1);
             const attn_pc: AttnPc = .{ .q_len = t_enc, .kv_len = t_enc, .n_head = n_head_enc, .hd = hd_enc, .causal = 0, .scale = scale_enc };
             try self.ctx.dispatch(&self.pipes.attention, &.{ &self.enc_q, &self.enc_k, &self.enc_v, &self.enc_attn }, std.mem.asBytes(&attn_pc), t_enc, n_head_enc, 1);
-            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_attn, &l.o_w, &l.o_b, &self.enc_proj }, std.mem.asBytes(&qkv_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_attn, &l.o_w, &l.o_b, &self.enc_proj }, std.mem.asBytes(&qkv_pc), gd, gm, 1);
             try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.enc_x, &self.enc_proj }, std.mem.asBytes(&enc_elems), (enc_elems + 63) / 64, 1, 1);
 
             try self.ctx.dispatch(&self.pipes.layernorm, &.{ &self.enc_x, &l.mlp_ln_w, &l.mlp_ln_b, &self.enc_n }, std.mem.asBytes(&ln_pc), (t_enc + 63) / 64, 1, 1);
             const f0_pc: LinPc = .{ .m = t_enc, .n = n_ff, .k = d_audio, .has_bias = 1 };
-            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.mlp0_w, &l.mlp0_b, &self.enc_ff }, std.mem.asBytes(&f0_pc), (n_ff + 63) / 64, (t_enc + 63) / 64, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.mlp0_w, &l.mlp0_b, &self.enc_ff }, std.mem.asBytes(&f0_pc), (n_ff + gt - 1) / gt, gm, 1);
             const ff_elems: u32 = t_enc * n_ff;
             try self.ctx.dispatch(&self.pipes.gelu_inplace, &.{&self.enc_ff}, std.mem.asBytes(&ff_elems), (ff_elems + 63) / 64, 1, 1);
             const f2_pc: LinPc = .{ .m = t_enc, .n = d_audio, .k = n_ff, .has_bias = 1 };
-            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_ff, &l.mlp2_w, &l.mlp2_b, &self.enc_proj }, std.mem.asBytes(&f2_pc), (d_audio + 63) / 64, (t_enc + 63) / 64, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_ff, &l.mlp2_w, &l.mlp2_b, &self.enc_proj }, std.mem.asBytes(&f2_pc), gd, gm, 1);
             try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.enc_x, &self.enc_proj }, std.mem.asBytes(&enc_elems), (enc_elems + 63) / 64, 1, 1);
         }
 
         if (!batch_open) try self.ctx.beginBatch();
         const ln_post_pc: LnPc = .{ .rows = t_enc, .d = d_audio, .eps = eps };
         try self.ctx.dispatch(&self.pipes.layernorm, &.{ &self.enc_x, &self.enc_ln_w, &self.enc_ln_b, &self.enc_n }, std.mem.asBytes(&ln_post_pc), (t_enc + 63) / 64, 1, 1);
+        if (opts.profile != null and opts.io != null) {
+            try self.ctx.endBatch();
+            const t_enc1 = std.Io.Timestamp.now(opts.io.?, .awake);
+            opts.profile.?.encoder_ms = @as(f64, @floatFromInt(t_enc0.?.durationTo(t_enc1).nanoseconds)) / 1e6;
+            try self.ctx.beginBatch();
+        }
+        const t_ckv0 = if (opts.profile != null and opts.io != null) std.Io.Timestamp.now(opts.io.?, .awake) else null;
         // 3. Precompute cross-attention K and V for all decoder layers once.
         const ck_pc: LinPc = .{ .m = t_enc, .n = d_text, .k = d_audio, .has_bias = 0 };
         const cv_pc: LinPc = .{ .m = t_enc, .n = d_text, .k = d_audio, .has_bias = 1 };
+        const gt_ckv = self.pipes.gemm_tile;
         for (self.dec_layers) |*l| {
-            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.cross_k_w, &self.zero_bias, &l.cross_k }, std.mem.asBytes(&ck_pc), (d_text + 63) / 64, (t_enc + 63) / 64, 1);
-            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.cross_v_w, &l.cross_v_b, &l.cross_v }, std.mem.asBytes(&cv_pc), (d_text + 63) / 64, (t_enc + 63) / 64, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.cross_k_w, &self.zero_bias, &l.cross_k }, std.mem.asBytes(&ck_pc), (d_text + gt_ckv - 1) / gt_ckv, (t_enc + gt_ckv - 1) / gt_ckv, 1);
+            try self.ctx.dispatch(&self.pipes.gemm_f16, &.{ &self.enc_n, &l.cross_v_w, &l.cross_v_b, &l.cross_v }, std.mem.asBytes(&cv_pc), (d_text + gt_ckv - 1) / gt_ckv, (t_enc + gt_ckv - 1) / gt_ckv, 1);
         }
         try self.ctx.endBatch();
+        const t_ckv1 = if (opts.profile != null and opts.io != null) std.Io.Timestamp.now(opts.io.?, .awake) else null;
+        if (opts.profile) |pf| if (t_ckv0) |a| {
+            pf.cross_kv_ms = @as(f64, @floatFromInt(a.durationTo(t_ckv1.?).nanoseconds)) / 1e6;
+        };
 
         // 4. Build initial decoder prompt tokens.
         const sp = self.file_meta.special;
@@ -596,6 +657,7 @@ pub const Model = struct {
         if (prompt_toks.items.len > max_pos) return error.PromptTooLong;
         const max_gen = @min(opts.max_tokens, max_pos - prompt_toks.items.len + 1);
 
+        const t_dec0 = if (opts.profile != null and opts.io != null) std.Io.Timestamp.now(opts.io.?, .awake) else null;
         var next_tok: u32 = 0;
         const total_steps = prompt_toks.items.len + max_gen - 1;
         for (0..total_steps) |step| {
@@ -674,6 +736,11 @@ pub const Model = struct {
             }
         }
 
+        if (opts.profile) |pf| if (t_dec0) |a| {
+            const t_dec1 = std.Io.Timestamp.now(opts.io.?, .awake);
+            pf.decoder_ms = @as(f64, @floatFromInt(a.durationTo(t_dec1).nanoseconds)) / 1e6;
+            pf.tokens = emitted.items.len;
+        };
         return self.file_meta.decodeTokens(self.gpa, emitted.items);
     }
 };

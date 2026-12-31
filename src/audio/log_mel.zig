@@ -17,32 +17,57 @@ pub const HOP: usize = 160;
 pub const CHUNK_SAMPLES: usize = 30 * SAMPLE_RATE; // 480,000
 pub const N_FRAMES: usize = 3000;
 
+/// Precomputed Hann window and real DFT cos/sin tables reused across calls.
+pub const Plan = struct {
+    hann: [N_FFT]f32,
+    cos_tab: []f32,
+    sin_tab: []f32,
+
+    pub fn init(gpa: Allocator) !Plan {
+        var hann: [N_FFT]f32 = undefined;
+        for (0..N_FFT) |i| {
+            const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(N_FFT));
+            hann[i] = @floatCast(0.5 * (1.0 - @cos(angle)));
+        }
+        const cos_tab = try gpa.alloc(f32, N_BINS * N_FFT);
+        errdefer gpa.free(cos_tab);
+        const sin_tab = try gpa.alloc(f32, N_BINS * N_FFT);
+        errdefer gpa.free(sin_tab);
+        for (0..N_BINS) |k| {
+            for (0..N_FFT) |n| {
+                const angle = -2.0 * std.math.pi * @as(f64, @floatFromInt(k * n)) / @as(f64, @floatFromInt(N_FFT));
+                cos_tab[k * N_FFT + n] = @floatCast(@cos(angle));
+                sin_tab[k * N_FFT + n] = @floatCast(@sin(angle));
+            }
+        }
+        return .{ .hann = hann, .cos_tab = cos_tab, .sin_tab = sin_tab };
+    }
+
+    pub fn deinit(self: *Plan, gpa: Allocator) void {
+        gpa.free(self.cos_tab);
+        gpa.free(self.sin_tab);
+        self.* = undefined;
+    }
+};
+
 /// Computes `[n_mel, N_FRAMES]` row-major log-Mel spectrogram.
 pub fn compute(gpa: Allocator, pcm: []const f32, mel_filters: []const f32, n_mel: usize) ![]f32 {
+    var plan = try Plan.init(gpa);
+    defer plan.deinit(gpa);
+    return computeWithPlan(gpa, &plan, pcm, mel_filters, n_mel);
+}
+
+/// Computes `[n_mel, N_FRAMES]` row-major log-Mel spectrogram using a precomputed `Plan`.
+pub fn computeWithPlan(gpa: Allocator, plan: *const Plan, pcm: []const f32, mel_filters: []const f32, n_mel: usize) ![]f32 {
     if (pcm.len > CHUNK_SAMPLES) return error.AudioTooLong;
     if (n_mel == 0 or mel_filters.len % N_BINS != 0 or mel_filters.len / N_BINS != n_mel) return error.InvalidFilters;
     const out = try gpa.alloc(f32, n_mel * N_FRAMES);
     errdefer gpa.free(out);
     @memset(out, 0);
 
-    // Precompute periodic Hann window and 400-point DFT cos/sin tables (201 x 400).
-    var hann: [N_FFT]f32 = undefined;
-    for (0..N_FFT) |i| {
-        const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(N_FFT));
-        hann[i] = @floatCast(0.5 * (1.0 - @cos(angle)));
-    }
-
-    const cos_tab = try gpa.alloc(f32, N_BINS * N_FFT);
-    defer gpa.free(cos_tab);
-    const sin_tab = try gpa.alloc(f32, N_BINS * N_FFT);
-    defer gpa.free(sin_tab);
-    for (0..N_BINS) |k| {
-        for (0..N_FFT) |n| {
-            const angle = -2.0 * std.math.pi * @as(f64, @floatFromInt(k * n)) / @as(f64, @floatFromInt(N_FFT));
-            cos_tab[k * N_FFT + n] = @floatCast(@cos(angle));
-            sin_tab[k * N_FFT + n] = @floatCast(@sin(angle));
-        }
-    }
+    const hann = &plan.hann;
+    const cos_tab = plan.cos_tab;
+    const sin_tab = plan.sin_tab;
 
     // Only compute active frames (+ small margin); silent padded tail stays at floor.
     const active_samples = pcm.len;

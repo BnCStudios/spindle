@@ -4,6 +4,7 @@
 //! All FP16 weights are decoded via pure bit-math `spv.Builder.f16BitsToF32` (immune to driver `UnpackHalf2x16` quirks).
 const std = @import("std");
 const spv = @import("../vk/spv.zig");
+const sl = @import("../vk/sl.zig");
 const Allocator = std.mem.Allocator;
 const Builder = spv.Builder;
 const Op = spv.Op;
@@ -345,8 +346,89 @@ pub fn buildEmbedPosF16(gpa: Allocator) Allocator.Error![]u32 {
     return b.finish(gpa, 64, 1, 1);
 }
 
+/// Cooperative-matrix FP16 GEMM (`BM=32, BN=32, BK=16`, `local_size=(SG, 1, 1)`).
+/// Uses `VK_KHR_cooperative_matrix` 16x16x16 FP16->FP32 Tensor Cores when available.
+/// Same bindings/push as `buildGemmF16`. Grid: `(ceil(N/32), ceil(M/32), 1)`.
+pub const gemm_coopmat_src =
+    \\local SG;
+    \\push { uint m_dim, n_dim, k_dim, has_bias; };
+    \\buffer(0) readonly float x[];
+    \\buffer(1) readonly uint w[];
+    \\buffer(2) readonly float b[];
+    \\buffer(3) float y[];
+    \\shared half xs[512];
+    \\shared half ws[512];
+    \\shared float cs[1024];
+    \\void main() {
+    \\  const uint m0 = wid.y * 32;
+    \\  const uint n0 = wid.x * 32;
+    \\  mat_c c00 = matZero();
+    \\  mat_c c01 = matZero();
+    \\  mat_c c10 = matZero();
+    \\  mat_c c11 = matZero();
+    \\  for (uint k0 = 0; k0 < k_dim; k0 += 16) {
+    \\    for (uint idx = sg_lid; idx < 512; idx += SG) {
+    \\      const uint k = idx >> 5;
+    \\      const uint m = idx & 31;
+    \\      const uint gm = m0 + m;
+    \\      const uint gk = k0 + k;
+    \\      const float xv = (gm < m_dim && gk < k_dim) ? clamp(x[gm * k_dim + gk], -65504.0, 65504.0) : 0.0;
+    \\      xs[idx] = half(xv);
+    \\      const uint gn = n0 + m;
+    \\      float wv = 0.0;
+    \\      if (gn < n_dim && gk < k_dim) {
+    \\        const uint lin = gn * k_dim + gk;
+    \\        const vec2 pair = unpackHalf2x16(w[lin >> 1]);
+    \\        wv = ((lin & 1) == 0) ? pair.x : pair.y;
+    \\      }
+    \\      ws[idx] = half(wv);
+    \\    }
+    \\    subgroupBarrier();
+    \\    const mat_a a0 = loadA(xs[0], 32);
+    \\    const mat_a a1 = loadA(xs[16], 32);
+    \\    const mat_b b0 = loadB(ws[0], 32);
+    \\    const mat_b b1 = loadB(ws[16], 32);
+    \\    c00 = matMulAdd(a0, b0, c00);
+    \\    c01 = matMulAdd(a0, b1, c01);
+    \\    c10 = matMulAdd(a1, b0, c10);
+    \\    c11 = matMulAdd(a1, b1, c11);
+    \\    subgroupBarrier();
+    \\  }
+    \\  storeC(cs[0], 32, c00);
+    \\  storeC(cs[16], 32, c01);
+    \\  storeC(cs[512], 32, c10);
+    \\  storeC(cs[528], 32, c11);
+    \\  subgroupBarrier();
+    \\  for (uint idx = sg_lid; idx < 1024; idx += SG) {
+    \\    const uint m = idx >> 5;
+    \\    const uint n = idx & 31;
+    \\    const uint gm = m0 + m;
+    \\    const uint gn = n0 + n;
+    \\    if (gm < m_dim && gn < n_dim) {
+    \\      const float bias = (has_bias != 0) ? b[gn] : 0.0;
+    \\      y[gm * n_dim + gn] = cs[idx] + bias;
+    \\    }
+    \\  }
+    \\}
+;
+
+pub fn buildGemmF16CoopMat(gpa: Allocator, subgroup_size: u32) !sl.Shader {
+    const sg_val: []const u8 = if (subgroup_size == 64) "64" else "32";
+    const defs = [_]sl.Def{.{ "SG", sg_val }};
+    return sl.compile(gpa, "gemm_f16_coopmat", gemm_coopmat_src, &defs);
+}
+
 test "packed linear inputs require whole pairs" {
     try validateK(48);
     try std.testing.expectError(error.InvalidK, validateK(47));
     try std.testing.expectError(error.InvalidK, validateK(0));
+}
+
+test "coopmat FP16 GEMM compiles for 32-lane and 64-lane subgroups" {
+    for ([_]u32{ 32, 64 }) |sg| {
+        var s = try buildGemmF16CoopMat(std.testing.allocator, sg);
+        defer s.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 4), s.bindings);
+        try std.testing.expectEqual(@as(u32, 16), s.push_bytes);
+    }
 }
