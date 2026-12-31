@@ -517,9 +517,9 @@ pub const Model = struct {
         const EmbPc = extern struct { d: u32, tok: u32, pos: u32 };
         const CopyPc = extern struct { d: u32, pos: u32 };
 
-        // Coalesce encoder layers into a single batch when cancellation is unused,
-        // or chunk every 8 layers to avoid per-layer submit/fence stalls.
-        const chunk: usize = if (opts.cancelled == null) self.enc_layers.len else 8;
+        // Chunk encoder submissions so no single command buffer trips OS GPU
+        // watchdogs (e.g. Windows WDDM TDR at ~2s) while still amortizing submits.
+        const chunk: usize = 2;
         var batch_open = true;
         try self.ctx.beginBatch();
         const c1_pc: ConvPc = .{ .c_in = n_mels, .c_out = d_audio, .t_in = mel.N_FRAMES, .t_out = mel.N_FRAMES, .stride = 1, .in_layout = 0 };
@@ -530,10 +530,10 @@ pub const Model = struct {
         try self.ctx.dispatch(&self.pipes.add_inplace, &.{ &self.enc_x, &self.enc_pos }, std.mem.asBytes(&enc_elems), (enc_elems + 63) / 64, 1, 1);
 
         for (self.enc_layers, 0..) |*l, li| {
-            if (opts.cancelled != null and li > 0 and li % chunk == 0) {
+            if (li > 0 and li % chunk == 0) {
                 try self.ctx.endBatch();
                 batch_open = false;
-                if (opts.cancelled.?.load(.acquire)) return error.Canceled;
+                if (opts.cancelled) |cf| if (cf.load(.acquire)) return error.Canceled;
                 try self.ctx.beginBatch();
                 batch_open = true;
             }

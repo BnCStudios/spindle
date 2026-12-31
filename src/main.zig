@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B]] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B]] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve (<path.gguf> | --asr <speech.bin> [--device N]) [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A,B] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B]] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B]] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
         return;
     }
 
@@ -188,7 +188,7 @@ pub fn main(init: std.process.Init) !void {
         const wav_bytes = try gpa.alloc(u8, @intCast(wav_stat.size));
         defer gpa.free(wav_bytes);
         const got = try wav_file.readPositionalAll(io, wav_bytes, 0);
-        const pcm = try loadWavPcm16Mono16k(gpa, wav_bytes[0..got]);
+        const pcm = try spindle.server.asr.parseWavPcm16Mono16k(gpa, wav_bytes[0..got]);
         defer gpa.free(pcm);
 
         try out.print("loading {s} ...\n", .{model_path});
@@ -255,6 +255,10 @@ pub fn main(init: std.process.Init) !void {
 fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const []const u8) !void {
     var model = spindle.models.deltanet_moe.Options{};
     var o = spindle.server.http.Options{};
+    var asr_path: ?[]const u8 = null;
+    var asr_device: ?usize = null;
+    var asr_alias: ?[]const u8 = null;
+    var asr_max_tokens: usize = 224;
     var path: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -267,12 +271,19 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
         i += 1;
         if (i >= args.len) return error.InvalidArguments;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--host")) {
+        if (std.mem.eql(u8, a, "--asr")) {
+            asr_path = v;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            asr_device = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, a, "--max-tokens")) {
+            asr_max_tokens = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, a, "--host")) {
             o.host = v;
         } else if (std.mem.eql(u8, a, "--port")) {
             o.port = try std.fmt.parseInt(u16, v, 10);
         } else if (std.mem.eql(u8, a, "--alias")) {
             o.alias = v;
+            asr_alias = v;
         } else if (std.mem.eql(u8, a, "--reasoning-budget")) {
             o.reasoning_budget = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--max-seconds")) {
@@ -294,6 +305,24 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
         } else if (std.mem.eql(u8, a, "--gpus")) {
             if ((try bench.parseGpus(v, &model.gpus)).len != 2) return error.NeedsTwoAdapters;
         } else return error.InvalidArguments;
+    }
+    if (asr_path) |sp| {
+        if (path != null) return error.InvalidArguments;
+        try out.print("loading {s} ...\n", .{sp});
+        try out.flush();
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        var asr = try spindle.models.encdec_asr.Model.load(gpa, io, sp, asr_device);
+        defer asr.deinit();
+        const t1 = std.Io.Timestamp.now(io, .awake);
+        try out.print("loaded on {s} in {d} ms\n", .{ asr.ctx.deviceName(), t0.durationTo(t1).toMilliseconds() });
+        try out.flush();
+        const asr_opts = spindle.server.asr.Options{
+            .host = o.host,
+            .port = o.port,
+            .alias = asr_alias orelse "asr",
+            .max_tokens = asr_max_tokens,
+        };
+        return spindle.server.asr.run(gpa, io, &asr, asr_opts, out);
     }
     const file = path orelse return error.InvalidArguments;
     const arch = try bench.archOf(gpa, io, file);
@@ -348,45 +377,4 @@ fn editTranscript(model: *text_model.Model, system_prompt: []const u8, raw_text:
     try tok.encodeInto(gpa, "\n\n", &prompt);
 
     return model.generate(prompt.items, .{ .stop_token_ids = &.{ im_end, end_of_text } });
-}
-
-fn loadWavPcm16Mono16k(gpa: std.mem.Allocator, data: []const u8) ![]f32 {
-    if (data.len < 44) return error.InvalidWav;
-    if (!std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WAVE")) {
-        return error.InvalidWav;
-    }
-    var pos: usize = 12;
-    var sample_rate: u32 = 0;
-    var channels: u16 = 0;
-    var bits_per_sample: u16 = 0;
-    var audio_fmt: u16 = 0;
-    var pcm_bytes: ?[]const u8 = null;
-
-    while (pos + 8 <= data.len) {
-        const id = data[pos .. pos + 4];
-        const sz: usize = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
-        pos += 8;
-        if (pos + sz > data.len) return error.InvalidWav;
-        if (std.mem.eql(u8, id, "fmt ") and sz >= 16) {
-            audio_fmt = std.mem.readInt(u16, data[pos..][0..2], .little);
-            channels = std.mem.readInt(u16, data[pos + 2 ..][0..2], .little);
-            sample_rate = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
-            bits_per_sample = std.mem.readInt(u16, data[pos + 14 ..][0..2], .little);
-        } else if (std.mem.eql(u8, id, "data")) {
-            pcm_bytes = data[pos .. pos + sz];
-        }
-        pos += sz + (sz & 1);
-    }
-
-    if (audio_fmt != 1 or channels != 1 or bits_per_sample != 16 or sample_rate != 16000) {
-        return error.UnsupportedWavFormat;
-    }
-    const raw = pcm_bytes orelse return error.InvalidWav;
-    const n_samples = raw.len / 2;
-    const out = try gpa.alloc(f32, n_samples);
-    for (0..n_samples) |i| {
-        const s = std.mem.readInt(i16, raw[i * 2 ..][0..2], .little);
-        out[i] = @as(f32, @floatFromInt(s)) / 32768.0;
-    }
-    return out;
 }

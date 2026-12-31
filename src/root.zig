@@ -14,6 +14,7 @@ pub const text = struct {
     pub const unicode_class = @import("text/unicode_class.zig");
 };
 pub const server = struct {
+    pub const asr = @import("server/asr.zig");
     pub const chat = @import("server/chat.zig");
     pub const http = @import("server/server.zig");
     pub const wire = @import("server/wire.zig");
@@ -70,6 +71,7 @@ test {
     _ = text.bpe;
     _ = text.sampler;
     _ = text.unicode_class;
+    _ = server.asr;
     _ = server.chat;
     _ = server.http;
     _ = server.wire;
