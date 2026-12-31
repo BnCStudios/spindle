@@ -15,6 +15,8 @@ const sa = spindle.kernels.sparse_attn;
 const ng = spindle.kernels.ngram_gate;
 const dh = spindle.kernels.draft_head;
 const br = spindle.kernels.batch_rows;
+const se = spindle.kernels.state_edit;
+const state_adapter = spindle.models.state_adapter;
 const expert_placement = spindle.models.expert_placement;
 const Allocator = std.mem.Allocator;
 const bytesOf = std.mem.asBytes;
@@ -252,7 +254,7 @@ fn rmsNorm(x: []const f32, w: []const f32, out: []f32) void {
     for (x, w, out) |a, b, *o| o.* = a * k * b;
 }
 
-pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
+pub fn run(gpa: Allocator, io: std.Io, out: *std.Io.Writer, index: ?usize) !void {
     var t: T = .{ .gpu = try tp.Gpu.init(gpa, index orelse 0), .cmd = undefined, .arena = .init(gpa), .r = undefined, .out = out };
     defer t.gpu.deinit();
     defer t.arena.deinit();
@@ -280,6 +282,7 @@ pub fn run(gpa: Allocator, out: *std.Io.Writer, index: ?usize) !void {
     if (t.gpu.ctx.matrices) try rankedExperts(&t, true);
     try mixing(&t);
     try recurrence(&t);
+    try stateEdit(&t, io);
     try ngram(&t);
     try attention(&t);
     try select(&t);
@@ -904,6 +907,55 @@ fn recurrence(t: *T) !void {
     if (f.at[0] != total or f.at[1] != total) return error.BadTest;
     for (f.live) |v| try t.check(st.sub(v * state.len * 4, state.len * 4), state, 1e-4, 1e-4);
     try t.done("deltanet_batch");
+}
+
+/// Edits of as many matrices as a model with 30 recurrent blocks has, in one of two versions of a state with gaps.
+fn stateEdit(t: *T, io: std.Io) !void {
+    const hk = 8;
+    const layers = 60;
+    const head = 128 * 128;
+    const n = 2 * hk * head;
+    const stride = n + 4096; // what lies between the matrices stays as it is
+    const start = try t.randn(2 * layers * stride);
+    const delta = try t.randn(layers * n);
+    const gain = try t.randn(layers * 2 * hk * 128);
+    const at = try t.alloc(u32, layers);
+    for (at, 0..) |*x, i| x.* = @intCast(i * stride / 4);
+    const d_at = try t.put(u32, at);
+    const d_delta = try t.put(f32, delta);
+    const d_gain = try t.put(f32, gain);
+    const st = try t.gpu.alloc(start.len * 4);
+    const size = layers * stride * 4;
+    const got = try t.alloc(f32, start.len);
+    for ([_]bool{ false, true }) |gains| {
+        const p = try t.pipe("state_edit", se.source, .{ .subgroup = t.gpu.ctx.subgroup_size, .key_heads = hk }, if (gains) &.{"GAINS"} else &.{});
+        const spans = [_]tp.Span{ st.sub(size, size), d_at, d_delta, d_gain };
+        const push = se.Push{ .s = 0.07 * 0.3 };
+        try t.gpu.upload(st, std.mem.sliceAsBytes(start));
+        try t.cmd.begin();
+        try t.cmd.dispatch(&p, spans[0..if (gains) 4 else 3], bytesOf(&push), .{ se.groups(hk), layers, 1 });
+        try t.cmd.finishAndRun();
+        try t.gpu.download(st, std.mem.sliceAsBytes(got));
+        const want = try t.alloc(f32, start.len);
+        @memcpy(want, start);
+        for (0..layers) |i| for (0..2 * hk) |h| {
+            const k = i * 2 * hk + h;
+            state_adapter.reference(want[layers * stride + i * stride + h * head ..][0..head], delta[k * head ..][0..head], if (gains) gain[k * 128 ..][0..128] else null, push.s, 128);
+        };
+        for (got, want, start) |a, b, before| if (if (gains and b != before) @abs(a - b) > 1e-6 else @as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) {
+            std.debug.print("state edit: got {d} want {d}\n", .{ a, b });
+            return error.Mismatch;
+        };
+        var best: i96 = std.math.maxInt(i96);
+        for (0..50) |_| {
+            const t0 = std.Io.Timestamp.now(io, .awake);
+            try t.cmd.run();
+            best = @min(best, t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
+        }
+        try t.out.print("state edit of {d} MiB{s}: {d} us\n", .{ (layers * n * 4) >> 20, if (gains) " with gains" else ", exact", @divTrunc(best, 1000) });
+        t.checks += got.len;
+    }
+    try t.done("state_edit");
 }
 
 fn ngram(t: *T) !void {

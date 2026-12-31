@@ -53,6 +53,7 @@ pub fn parse(arena: Allocator, body: []const u8, problem: *chat.Problem) !wire.R
         .sampling = try f.sampling(),
         .presence = try f.presence(),
         .frequency = try f.frequency(),
+        .state_strength = try f.stateStrength(),
         .stop = try f.stops(arena, "stop"),
         .stream = try f.boolean("stream", false),
     };

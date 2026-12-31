@@ -6,6 +6,7 @@ const text_model = spindle.models.deltanet_gqa;
 const vk_loader = spindle.vk.loader;
 const gpu_test = @import("gpu_test.zig");
 const bench = @import("bench.zig");
+const engine_test = @import("gpu_moe_test.zig");
 
 const HEADER_READ_BYTES: usize = 32 * 1024 * 1024;
 
@@ -19,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--expert-profile F] [--save-expert-profile F] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--expert-profile F] [--save-expert-profile F] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--expert-profile F] [--save-expert-profile F] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | engine-test <scratch file> [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--expert-profile F] [--save-expert-profile F] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--state-adapter F] [--state-strength X] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--expert-profile F] [--save-expert-profile F] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] [--fanout N] [--state-adapter F] [--state-strength X] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--expert-profile F] [--save-expert-profile F] [--state-adapter F] [--state-strength X] |\n  pack-adapter <config.json> <adapter.safetensors> <output file> |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
         return;
     }
 
@@ -66,6 +67,26 @@ pub fn main(init: std.process.Init) !void {
         else
             return error.InvalidArguments;
         return gpu_test.run(gpa, io, out, index);
+    }
+
+    if (std.mem.eql(u8, cmd, "engine-test")) {
+        if (args.len != 3 and !(args.len == 5 and std.mem.eql(u8, args[3], "--device"))) return error.InvalidArguments;
+        return engine_test.run(gpa, io, out, args[2], if (args.len == 5) try std.fmt.parseInt(usize, args[4], 10) else 0);
+    }
+
+    if (std.mem.eql(u8, cmd, "pack-adapter")) {
+        if (args.len != 5) return error.InvalidArguments;
+        const dir = std.Io.Dir.cwd();
+        const config = try dir.readFileAlloc(io, args[2], gpa, .limited(1 << 20));
+        defer gpa.free(config);
+        const tensors = try dir.readFileAlloc(io, args[3], gpa, .limited(1 << 30));
+        defer gpa.free(tensors);
+        const bytes = try spindle.models.state_adapter.convert(gpa, config, tensors);
+        defer gpa.free(bytes);
+        try dir.writeFile(io, .{ .sub_path = args[4], .data = bytes });
+        const a = try spindle.models.state_adapter.Adapter.parse(bytes);
+        try out.print("wrote {s}: {d} blocks, {d} heads of {d}, scale {d}, {d} bytes\n", .{ args[4], a.layers, a.heads, a.dim, a.scale, bytes.len });
+        return;
     }
 
     if (std.mem.eql(u8, cmd, "tp-test")) {
@@ -257,6 +278,7 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
     var o = spindle.server.http.Options{};
     var path: ?[]const u8 = null;
     var ids: [2]usize = undefined;
+    var strength = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -301,9 +323,15 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
             model.expert_profile = v;
         } else if (std.mem.eql(u8, a, "--save-expert-profile")) {
             model.save_expert_profile = v;
+        } else if (std.mem.eql(u8, a, "--state-adapter")) {
+            model.state_adapter = v;
+        } else if (std.mem.eql(u8, a, "--state-strength")) {
+            model.state_strength = try bench.parseStrength(v);
+            strength = true;
         } else return error.InvalidArguments;
     }
     const file = path orelse return error.InvalidArguments;
+    if (strength and model.state_adapter == null) return bench.strengthAlone(out);
     const arch = try bench.archOf(gpa, io, file);
     if (arch != .deltanet_moe) {
         // The server batches several texts and saves their states, which only that engine can do.

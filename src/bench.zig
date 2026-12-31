@@ -17,6 +17,8 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     var verify = false;
     var parity = false;
     var parallel = false;
+    var fanout: usize = 0;
+    var strength = false;
     var ids: [2]usize = undefined;
     var gpus: ?[]const usize = null;
     // An option that only the mixture-of-experts engine has.
@@ -31,7 +33,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             path = a;
             continue;
         }
-        for ([_][]const u8{ "--profile", "--verify", "--parallel", "--parity", "--blocks", "--draft", "--lookup", "--matrices", "--vram-mb", "--expert-profile", "--save-expert-profile" }) |x| if (std.mem.eql(u8, a, x)) {
+        for ([_][]const u8{ "--profile", "--verify", "--parallel", "--parity", "--blocks", "--draft", "--lookup", "--matrices", "--vram-mb", "--expert-profile", "--save-expert-profile", "--fanout", "--state-adapter", "--state-strength" }) |x| if (std.mem.eql(u8, a, x)) {
             special = x;
         };
         if (std.mem.eql(u8, a, "--profile")) {
@@ -62,6 +64,14 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             opts.expert_profile = v;
         } else if (std.mem.eql(u8, a, "--save-expert-profile")) {
             opts.save_expert_profile = v;
+        } else if (std.mem.eql(u8, a, "--state-adapter")) {
+            opts.state_adapter = v;
+        } else if (std.mem.eql(u8, a, "--state-strength")) {
+            opts.state_strength = try parseStrength(v);
+            strength = true;
+        } else if (std.mem.eql(u8, a, "--fanout")) {
+            fanout = try std.fmt.parseInt(usize, v, 10);
+            if (fanout < 2 or fanout > engine.MAX_STREAMS) return error.InvalidArguments;
         } else if (std.mem.eql(u8, a, "--ctx")) {
             opts.context = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--blocks")) {
@@ -104,6 +114,12 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         if (!bench or files.items.len == 0 or files.items.len > engine.MAX_STREAMS) return error.InvalidArguments;
         opts.sequences = @intCast(files.items.len);
     }
+    if (strength and opts.state_adapter == null) return strengthAlone(out);
+    if (fanout > 0) {
+        if (!bench or parallel or files.items.len == 0) return error.InvalidArguments;
+        opts.sequences = @intCast(fanout);
+        opts.checkpoints = @intCast(4 * fanout);
+    }
     const m = try engine.Model.load(gpa, io, file, opts, out);
     defer m.deinit();
 
@@ -120,9 +136,10 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         try s.eval(toks.items, true);
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
-        for (0..n_gen) |_| {
+        for (0..n_gen) |n| {
             const id = (try sampler.best(s.logits())).id;
             if (id == m.tok.eos_token_id) break;
+            if (n == 0) try s.steer(m.strength(null));
             bytes.clearRetainingCapacity();
             try m.tok.appendBytes(gpa, id, &bytes);
             try out.writeAll(bytes.items);
@@ -162,7 +179,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         }
         if (opts.profile) try m.report(0, out);
     }
-    if (files.items.len > 0 and !parity) try m.timeBatches(out);
+    if (files.items.len > 0 and !parity and fanout == 0) try m.timeBatches(out);
     // If there are texts, a profile is only about them.
     if (files.items.len > 0) try m.forgetUses();
     if (parallel) {
@@ -172,7 +189,7 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     for (files.items) |f| {
         var text = try encodeFile(gpa, io, m, f);
         defer text.deinit(gpa);
-        if (parity) try prefillParity(gpa, m, text.items, n_gen, f, out) else try compare(gpa, io, m, text.items, n_gen, f, out);
+        if (fanout > 0) try fanOut(gpa, io, m, text.items, fanout, n_gen, f, out) else if (parity) try prefillParity(gpa, m, text.items, n_gen, f, out) else try compare(gpa, io, m, text.items, n_gen, f, out);
     }
     try m.saveProfile();
 }
@@ -197,6 +214,7 @@ fn compare(gpa: std.mem.Allocator, io: Io, m: *engine.Model, ids: []const u32, n
     const tops = try gpa.alloc(f32, n_gen);
     defer gpa.free(tops);
     var drift: f32 = 0;
+    var steer_ms: f64 = 0;
     const s = try m.open(&.{});
     defer s.close();
     for (0..2) |pass| {
@@ -214,6 +232,11 @@ fn compare(gpa: std.mem.Allocator, io: Io, m: *engine.Model, ids: []const u32, n
                 same = i;
                 margin = @abs(s.logits()[id] - s.logits()[w.*]);
             }
+            if (i == 0) {
+                const t1 = Io.Timestamp.now(io, .awake);
+                try s.steer(m.strength(null));
+                steer_ms = elapsed(io, t1);
+            }
             // After a difference the texts are no longer comparable: follow the reference.
             if (pass == 0) try s.eval(&.{id}, true) else try s.advance(w.*);
         }
@@ -228,6 +251,7 @@ fn compare(gpa: std.mem.Allocator, io: Io, m: *engine.Model, ids: []const u32, n
     try out.print(", decode {d:.1} -> {d:.1} tok/s, {d:.2} tokens per batch, draft {d}/{d}, lookup {d}/{d}, logit drift {d:.5}, hash {x:0>8}, ", .{
         per_s / ms[0], per_s / ms[1], @as(f64, @floatFromInt(n_gen)) / @as(f64, @floatFromInt(@max(1, x.batches))), x.draft.right, x.draft.guessed, x.lookup.right, x.lookup.guessed, drift, hash.final(),
     });
+    if (m.strength(null) > 0) try out.print("state edit {d:.3} ms, ", .{steer_ms});
     if (same == n_gen) try out.writeAll("identical\n") else try out.print("first difference at {d} (logit margin {d:.4})\n", .{ same, margin });
     try out.flush();
 }
@@ -239,6 +263,9 @@ const Writer = struct {
     toks: []u32,
     tops: []f32,
     stats: engine.Model.Stats = .{},
+    /// Where the texts of a fan-out part. Null: evaluate everything.
+    mark: ?usize = null,
+    reused: usize = 0,
     /// Counts down to the end of all prompts, so that generation can be timed on its own.
     busy: *std.atomic.Value(usize),
     failed: ?anyerror = null,
@@ -252,6 +279,11 @@ const Writer = struct {
     fn write(w: *Writer) !void {
         const s = blk: {
             defer _ = w.busy.fetchSub(1, .acq_rel);
+            if (w.mark) |mark| {
+                const s = try w.m.start(w.ids.items, &.{mark});
+                w.reused = s.reused;
+                break :blk s;
+            }
             const s = try w.m.open(&.{});
             errdefer s.close();
             try s.eval(w.ids.items, true);
@@ -259,10 +291,11 @@ const Writer = struct {
         };
         defer s.close();
         while (w.busy.load(.acquire) > 0) std.Thread.yield() catch {};
-        for (w.toks, w.tops) |*t, *top| {
+        for (w.toks, w.tops, 0..) |*t, *top, i| {
             const best = try sampler.best(s.logits());
             t.* = best.id;
             top.* = best.logit;
+            if (i == 0) try s.steer(w.m.strength(null));
             try s.advance(best.id);
         }
         w.stats = s.stats;
@@ -309,6 +342,57 @@ fn together(gpa: std.mem.Allocator, io: Io, m: *engine.Model, paths: []const []c
         try out.writeAll("\n");
         try out.flush();
     }
+}
+
+/// Continues one prompt in several ways, each from a cold cache and then all at the same time, and checks that both give the
+/// same tokens and logits and that the prompt was evaluated only once.
+fn fanOut(gpa: std.mem.Allocator, io: Io, m: *engine.Model, prefix: []const u32, n: usize, n_gen: usize, name: []const u8, out: *Io.Writer) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const alone = try arena.alloc(Writer, n);
+    const shared = try arena.alloc(Writer, n);
+    var busy: std.atomic.Value(usize) = .init(0);
+    var prompts: f64 = 0;
+    var needed = prefix.len;
+    var total: usize = 0;
+    for (alone, shared, 1..) |*a, *b, k| {
+        var ids: std.ArrayList(u32) = .empty;
+        try ids.appendSlice(arena, prefix);
+        const text = try std.fmt.allocPrint(arena, "\n{d}. Agent {d}: look at the text above from point of view number {d} and answer in detail.", .{ k, k, k });
+        while (ids.items.len < prefix.len + 80) try m.tok.encodeInto(arena, text, &ids);
+        for ([_]*Writer{ a, b }) |w| w.* = .{ .m = m, .ids = ids, .toks = try arena.alloc(u32, n_gen), .tops = try arena.alloc(f32, n_gen), .busy = &busy, .mark = prefix.len };
+        needed += ids.items.len - prefix.len;
+        total += ids.items.len;
+        try m.forget();
+        prompts += try race(io, &busy, a[0..1]);
+    }
+    try m.forget();
+    const together_ms = try race(io, &busy, shared);
+    var evaluated: usize = 0;
+    var same = true;
+    for (alone, shared) |*a, *b| {
+        evaluated += b.ids.items.len - b.reused;
+        same = same and std.mem.eql(u32, a.toks, b.toks) and std.mem.eql(f32, a.tops, b.tops);
+    }
+    try out.print("{s}: {d} continuations of {d} tokens, prompts one by one {d:.1} ms ({d} tokens), fan-out {d:.1} ms ({d} tokens, {d:.2} times as fast), {s}\n", .{ std.fs.path.basename(name), n, prefix.len, prompts, total, together_ms, evaluated, prompts / together_ms, if (same) "identical" else "DIFFERENT" });
+    try out.flush();
+    if (!same) return error.Mismatch;
+    if (evaluated > needed) return error.PrefixEvaluatedTwice;
+}
+
+/// Runs writers at the same time. Returns the milliseconds until all prompts were done.
+fn race(io: Io, busy: *std.atomic.Value(usize), writers: []Writer) !f64 {
+    var threads: [engine.MAX_STREAMS]std.Thread = undefined;
+    const n = writers.len;
+    busy.store(n, .release);
+    const t0 = Io.Timestamp.now(io, .awake);
+    for (threads[0..n], writers) |*t, *w| t.* = try std.Thread.spawn(.{}, Writer.run, .{w});
+    while (busy.load(.acquire) > 0) std.Thread.yield() catch {};
+    const ms = elapsed(io, t0);
+    for (threads[0..n]) |t| t.join();
+    for (writers) |*w| if (w.failed) |e| return e;
+    return ms;
 }
 
 /// Compares the greedy continuation after a prompt evaluated token by token with that after batches, with and without
@@ -376,6 +460,15 @@ fn divergence(a: []const f32, b: []const f32) f64 {
 
 fn elapsed(io: Io, since: Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(since.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+}
+
+pub fn parseStrength(v: []const u8) !f32 {
+    return spindle.models.state_adapter.validStrength(try std.fmt.parseFloat(f32, v));
+}
+
+pub fn strengthAlone(out: *Io.Writer) !void {
+    try out.writeAll("--state-strength needs --state-adapter\n");
+    return error.InvalidArguments;
 }
 
 /// One adapter index, or two separated by a comma.

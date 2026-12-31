@@ -29,6 +29,12 @@
 //! Several threads can each continue a text of their own (`Model.open`). They take turns with the GPUs for batches of a
 //! prompt, and their next tokens share one batch, which loads the weights once for all of them. Kernels treat a token the
 //! same wherever it is in a batch, so the results do not depend on what else runs.
+//!
+//! Prompts with a common beginning evaluate it once, even if they arrive together: `Model.start` waits for the state that
+//! another stream is about to reach, then copies it with the attention caches to a sequence of its own.
+//!
+//! A state adapter (see `state_adapter`) edits the recurrent state of a stream once, on the GPU (`Stream.steer`). What
+//! follows is never saved, so later texts only reuse what the unedited model computed.
 const std = @import("std");
 const builtin = @import("builtin");
 const gguf = @import("../format/gguf.zig");
@@ -40,6 +46,7 @@ const spec = @import("spec.zig");
 const expert_placement = @import("expert_placement.zig");
 const guess_policy = @import("guess_policy.zig");
 const prefix_cache = @import("prefix_cache.zig");
+const state_adapter = @import("state_adapter.zig");
 const tp = @import("../vk/tp.zig");
 const mm = @import("../kernels/packed_matmul.zig");
 const tm = @import("../kernels/tile_matmul.zig");
@@ -49,6 +56,7 @@ const dn = @import("../kernels/deltanet_batch.zig");
 const sa = @import("../kernels/sparse_attn.zig");
 const ng = @import("../kernels/ngram_gate.zig");
 const dh = @import("../kernels/draft_head.zig");
+const se = @import("../kernels/state_edit.zig");
 const batch_rows = @import("../kernels/batch_rows.zig");
 const Allocator = std.mem.Allocator;
 const Type = gguf.GgmlType;
@@ -64,6 +72,8 @@ const HK = 8; // key heads per share
 const TOPK = 512; // attention blocks
 const KV_ROWS = 512; // key and value rows per share
 const HID = 256; // hidden units per share of every expert
+const VH = 2 * HK; // value heads per share
+const HD = 128; // keys and values of a head
 /// Largest batch evaluated token by token as far as state and predictions are concerned, if there is memory for a version
 /// of the recurrent state per token (see `Model.track`). Only repeated text supplies that many guesses.
 pub const MAX_TRACK = 32;
@@ -113,6 +123,9 @@ pub const Options = struct {
     expert_profile: ?[]const u8 = null,
     /// Where `saveProfile` writes how often this run used each expert.
     save_expert_profile: ?[]const u8 = null,
+    /// Learned edit of the recurrent state (see `state_adapter`), and its strength for texts that ask for no other.
+    state_adapter: ?[]const u8 = null,
+    state_strength: f32 = 1,
 };
 
 const Matrix = struct { data: Span = .{}, head: Span = .{}, ty: Type = .f32 };
@@ -254,6 +267,8 @@ const Rank = struct {
     /// `Block.slots` and `Block.uses` of all blocks.
     slots: Span = .{},
     uses: Span = .{},
+    /// The state adapter: where the edited matrices are in a version of the state, what is added, and the gains.
+    edit: struct { at: Span = .{}, delta: Span = .{}, gain: Span = .{} } = .{},
 
     /// The draft block comes last.
     fn block(r: *Rank, i: usize) ?*Block {
@@ -311,6 +326,8 @@ pub const Model = struct {
     host_logits: tp.HostMem,
     embeddings: Mapped,
     table: Mapped,
+    /// Applies the state adapter, if there is one.
+    editor: ?Editor = null,
     /// Decode, full prefill batch, the most recent other shape, tracked batches of 2 and more, then from `DRAFTS` on two of
     /// the draft block for each number of streams.
     recordings: [DRAFTS + 2 * MAX_STREAMS]Recording = @splat(.{}),
@@ -359,6 +376,7 @@ pub const Model = struct {
     /// Tokens evaluated since then. The GPU's 32-bit counters go up by at most one for each.
     uncollected: u64 = 0,
 
+    const Editor = struct { cmd: [2]tp.Cmd, pipe: [2]tp.Pipeline, layers: u32, scale: f32, gains: bool };
     const DRAFTS = 2 + MAX_TRACK;
     const Policy = guess_policy.Policy(MAX_TRACK, MAX_STREAMS);
     pub const Source = struct { guessed: u64 = 0, right: u64 = 0 };
@@ -414,6 +432,12 @@ pub const Model = struct {
             std.debug.print("cannot use expert profile {s}: {s}\n", .{ p, @errorName(e) });
             return e;
         } else null;
+        _ = try state_adapter.validStrength(opts.state_strength);
+        const adapter: ?state_adapter.Adapter = if (opts.state_adapter) |p| self.readAdapter(p) catch |e| {
+            std.debug.print("cannot use state adapter {s}: {s}\n", .{ p, @errorName(e) });
+            return e;
+        } else null;
+        defer if (adapter) |a| gpa.free(a.bytes);
         if (opts.save_expert_profile != null) self.uses = try .init(arena, sp.block_count, moe.EXPERTS);
         self.profiled = self.uses != null or (profile != null and n_gpu == 1);
         // The draft block continues the trunk, so it needs all of it.
@@ -469,6 +493,8 @@ pub const Model = struct {
         if (self.profiled) for (0..2) |g| try self.prepareUses(g);
         for (gpus) |*g| g.freeStage();
         self.version_bytes = stateBytes(&self.ranks[0]);
+        errdefer self.freeEditor();
+        if (adapter) |a| try self.prepareEditor(a);
         self.saved_logits = try gpa.alloc(f32, opts.checkpoints * self.n_vocab);
         errdefer gpa.free(self.saved_logits);
         const sizes = try loader.expertLayers();
@@ -498,6 +524,7 @@ pub const Model = struct {
                 @max(self.opts.draft, self.lookup),
                 (tp.commitAvailable() orelse 0) >> 20,
             });
+            if (self.editor) |x| try w.print("state adapter: {d} blocks{s}, strength {d}\n", .{ x.layers, if (x.gains) " with gains" else "", opts.state_strength });
             if (placed) |p| {
                 const hot = p.get(.gpu0);
                 const cold = p.get(.host);
@@ -515,6 +542,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         const gpa = self.gpa;
+        self.freeEditor();
         for (&self.recordings) |*r| if (r.ready) for (r.cmd[0..self.n_gpu]) |*c| c.deinit();
         for (self.gpus[0..self.n_gpu], self.ranks[0..self.n_gpu]) |*g, *r| {
             r.products.deinit(gpa);
@@ -843,6 +871,89 @@ pub const Model = struct {
         defer self.gpa.free(bytes);
         try h.importSnapshot(bytes);
         return h;
+    }
+
+    /// The caller frees the bytes.
+    fn readAdapter(self: *Model, path: []const u8) !state_adapter.Adapter {
+        const blocks = @min(self.opts.blocks orelse MAX_BLOCKS, self.spec.trunkBlocks());
+        if (blocks > MAX_BLOCKS) return error.UnsupportedShape;
+        const most = state_adapter.mostBytes(blocks, 2 * VH, HD);
+        const bytes = Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(most + 1)) catch |e| return if (e == error.StreamTooLong) error.StateAdapterMismatch else e;
+        errdefer self.gpa.free(bytes);
+        const a = try state_adapter.Adapter.parse(bytes);
+        var recurrent: [MAX_BLOCKS]bool = undefined;
+        for (recurrent[0..blocks], 0..) |*x, i| x.* = self.spec.recurrent(i);
+        try a.check(2 * VH, HD, recurrent[0..blocks]);
+        return a;
+    }
+
+    const MAX_BLOCKS = 1024;
+
+    /// Puts each share of the edits on its GPU.
+    fn prepareEditor(self: *Model, a: state_adapter.Adapter) !void {
+        const n = VH * HD * HD;
+        const deltas = try self.gpa.alloc(f32, n);
+        defer self.gpa.free(deltas);
+        const gains = try self.gpa.alloc(f32, VH * HD);
+        defer self.gpa.free(gains);
+        const at = try self.gpa.alloc(u32, a.layers);
+        defer self.gpa.free(at);
+        for (&self.ranks, 0..) |*r, share| {
+            const g = self.gpuOf(share);
+            _ = layState(r, .{ .len = self.version_bytes }); // offsets in a version
+            for (at, 0..) |*x, i| x.* = @intCast(r.blocks[a.block(i)].mixer.recurrent.state.off / 16);
+            r.edit = .{ .at = try g.alloc(at.len * 4), .delta = try g.alloc(a.layers * n * 4), .gain = if (a.gains) try g.alloc(a.layers * VH * HD * 4) else .{} };
+            try g.upload(r.edit.at, std.mem.sliceAsBytes(at));
+            // The engine has the value heads of all key heads one after the other, the file those of each key head.
+            var heads: [VH]u32 = undefined;
+            for (&heads, 0..) |*h, i| h.* = @intCast((share * HK + i % HK) * (VH / HK) + i / HK);
+            for (0..a.layers) |i| {
+                a.lay(i, &heads, deltas, gains);
+                try g.upload(r.edit.delta.sub(i * n * 4, n * 4), std.mem.sliceAsBytes(deltas));
+                if (a.gains) try g.upload(r.edit.gain.sub(i * VH * HD * 4, VH * HD * 4), std.mem.sliceAsBytes(gains));
+            }
+        }
+        var e = Editor{ .cmd = undefined, .pipe = undefined, .layers = a.layers, .scale = a.scale, .gains = a.gains };
+        var made: usize = 0;
+        errdefer for (e.cmd[0..made]) |*c| c.deinit();
+        for (self.gpus[0..self.n_gpu], 0..) |*g, i| {
+            var d = mm.Defs{};
+            mm.shapeDefs(&d, .{ .subgroup = g.ctx.subgroup_size, .key_heads = HK });
+            mm.flagDefs(&d, if (a.gains) &.{"GAINS"} else &.{});
+            e.pipe[i] = try g.pipeline("state_edit", se.source, d.items());
+            e.cmd[i] = try .init(g, .{ .max_sets = 2 });
+            made += 1;
+        }
+        self.editor = e;
+    }
+
+    fn freeEditor(self: *Model) void {
+        if (self.editor) |*e| for (e.cmd[0..self.n_gpu]) |*c| c.deinit();
+        self.editor = null;
+    }
+
+    /// Edits one version of the recurrent state. The caller has the device.
+    fn editState(self: *Model, slot: usize, amount: f32) !void {
+        const e = &self.editor.?;
+        const push = se.Push{ .s = amount * e.scale };
+        for (e.cmd[0..self.n_gpu], 0..) |*c, i| {
+            try c.begin();
+            c.barrier();
+            for (if (self.n_gpu == 1) &self.ranks else self.ranks[i..][0..1]) |*r| {
+                const state = r.recurrent.sub(slot * self.version_bytes, self.version_bytes);
+                const spans = [_]Span{ state, r.edit.at, r.edit.delta, r.edit.gain };
+                try c.dispatch(&e.pipe[i], spans[0..if (e.gains) 4 else 3], bytesOf(&push), .{ se.groups(HK), e.layers, 1 });
+            }
+            c.barrier();
+            try c.end();
+            try c.submit();
+        }
+        for (e.cmd[0..self.n_gpu]) |*c| try c.wait();
+    }
+
+    /// Strength of the edit for a text that asks for `wanted`, 0 without an adapter.
+    pub fn strength(self: *const Model, wanted: ?f32) f32 {
+        return if (self.editor == null) 0 else wanted orelse self.opts.state_strength;
     }
 
     /// Adds the GPU's counters to `uses` and starts them again. The caller has the device. Both GPUs count the same.
@@ -1662,6 +1773,10 @@ pub const Model = struct {
         /// Text that the next tokens may resemble, for example an earlier answer to a similar prompt. The caller owns it.
         prior: []const u32 = &.{},
         stats: Stats = .{},
+        /// The prompt that `start` evaluates.
+        prefill: prefix_cache.Prefill = .{},
+        /// Tokens that needed no evaluation when the stream was opened.
+        reused: usize = 0,
 
         pub fn position(s: *const Stream) usize {
             return s.m.tokens(s.seq).items.len;
@@ -1714,6 +1829,53 @@ pub const Model = struct {
                     try m.step(&.{s.run(part)}, if (want_logits and at == toks.len) .last else .none);
                 }
                 m.tokens(s.seq).appendSliceAssumeCapacity(part);
+            }
+        }
+
+        /// Edits the recurrent state with the state adapter. Call this once per answer, between the choice of its first token
+        /// and the evaluation of that token. `logits()` stays as it is. Strength 0 does nothing at all.
+        pub fn steer(s: *Stream, amount: f32) !void {
+            const m = s.m;
+            if (try state_adapter.validStrength(amount) == 0) return;
+            if (m.editor == null) return error.NoStateAdapter;
+            m.gate.lockUncancelable(m.io);
+            defer m.gate.unlock(m.io);
+            s.arrive(.idle);
+            s.settle(); // guesses were evaluated without the edit
+            s.guesses = .{};
+            m.enter();
+            defer m.leave();
+            if (m.dirty) return error.StateLost;
+            m.cache.sequences[s.seq].edited = true;
+            m.gate.unlock(m.io);
+            defer m.gate.lockUncancelable(m.io);
+            errdefer m.fail();
+            try m.editState(s.slots[0], amount);
+        }
+
+        /// Evaluates the rest of `prefill`, and saves the states that it says.
+        fn finishPrompt(s: *Stream) !void {
+            const m = s.m;
+            const p = &s.prefill;
+            m.gate.lockUncancelable(m.io);
+            defer m.gate.unlock(m.io);
+            defer p.* = .{};
+            while (s.position() < p.want.len) {
+                m.enter(); // others get their turn between the batches
+                defer m.leave();
+                if (m.dirty) return error.StateLost;
+                if (p.asked(s.position())) try s.saveNow(false);
+                const part = p.want[s.position()..p.end(s.position())];
+                p.at += part.len;
+                const last = p.at == p.want.len;
+                try m.tokens(s.seq).ensureUnusedCapacity(m.gpa, part.len);
+                {
+                    m.gate.unlock(m.io);
+                    defer m.gate.lockUncancelable(m.io);
+                    try m.step(&.{s.run(part)}, if (last) .last else .none);
+                }
+                m.tokens(s.seq).appendSliceAssumeCapacity(part);
+                if (p.saves(p.at)) try s.saveNow(last);
             }
         }
 
@@ -1836,11 +1998,49 @@ pub const Model = struct {
     /// holds the prediction after the last one.
     /// Attention caches only grow, so a saved state is valid while its sequence still starts with the same tokens.
     pub fn open(self: *Model, want: []const u32) !*Stream {
+        return self.openFor(want, null);
+    }
+
+    /// A stream with the text `want` and the prediction after it. What `want` shares with earlier texts, or with one that
+    /// another thread is starting, is copied instead of evaluated: streams that begin the same way evaluate that part once.
+    /// `marks` are positions, ascending, where later texts are likely to go on differently. `want` must stay valid until this
+    /// returns.
+    pub fn start(self: *Model, want: []const u32, marks: []const usize) !*Stream {
+        if (want.len == 0) return error.EmptyBatch;
+        if (want.len > self.opts.context) return error.ContextFull;
+        const s = try self.openFor(want, marks);
+        errdefer s.close();
+        try s.finishPrompt();
+        return s;
+    }
+
+    /// Asks the stream that will have the most of `want` evaluated for that state, if it is worth waiting for. The caller
+    /// holds `gate`.
+    fn awaits(self: *Model, want: []const u32) bool {
+        for (self.streams[0..self.places]) |*s| {
+            if (s.phase == .closed) break;
+        } else return false; // `open` will fail
+        var most = self.cache.find(want).len + prefix_cache.Prefill.LEAST;
+        var from: ?*Stream = null;
+        for (&self.streams) |*s| if (s.phase != .closed) if (s.prefill.offer(want)) |n| if (n >= most) {
+            most = n;
+            from = s;
+        };
+        return if (from) |s| s.prefill.ask(most) else false;
+    }
+
+    fn openFor(self: *Model, want: []const u32, marks: ?[]const usize) !*Stream {
         self.gate.lockUncancelable(self.io);
         defer self.gate.unlock(self.io);
         while (true) {
+            // Every batch wakes this up.
+            while (marks != null and !self.dirty and self.awaits(want)) self.changed.waitUncancelable(self.io, &self.gate);
             self.enter();
-            if (!self.dirty) break;
+            if (!self.dirty) {
+                if (marks == null or !self.awaits(want)) break;
+                self.leave();
+                continue;
+            }
             // Start over once the streams that lost their state are gone.
             if (for (&self.streams) |*s| {
                 if (s.phase != .closed) break false;
@@ -1857,7 +2057,7 @@ pub const Model = struct {
             if (s.phase == .closed) break s;
         } else return error.Busy;
         const plan = self.cache.find(want);
-        s.* = .{ .m = self, .phase = .idle, .seq = plan.seq };
+        s.* = .{ .m = self, .phase = .idle, .seq = plan.seq, .reused = plan.len };
         s.slots[0] = self.takeSlot();
         errdefer s.release();
         {
@@ -1873,6 +2073,7 @@ pub const Model = struct {
         errdefer self.dirty = true;
         try self.cache.apply(self.gpa, plan, want);
         if (plan.fork != null) try s.saveNow(plan.len == want.len);
+        if (marks) |x| s.prefill = .init(want, plan.len, x, MAX_BATCH);
         return s;
     }
 
@@ -2107,6 +2308,16 @@ pub const Model = struct {
         for (self.gpus[0..self.n_gpu], self.ranks[0..self.n_gpu]) |*g, *r| try g.clear(r.work.count);
         self.cache.clear();
         self.dirty = false;
+    }
+
+    /// Forgets all earlier texts. Fails while a stream is open.
+    pub fn forget(self: *Model) !void {
+        self.gate.lockUncancelable(self.io);
+        defer self.gate.unlock(self.io);
+        self.enter();
+        defer self.leave();
+        for (&self.streams) |*s| if (s.phase != .closed) return error.Busy;
+        self.cache.clear();
     }
 
     fn clearState(self: *Model, slot: usize) !void {
@@ -2578,7 +2789,7 @@ const Loader = struct {
         const sp = m.spec;
         for (0..m.ranks[0].blocks.len) |i| {
             l.block = i;
-            try l.blockWeights(.{ &m.ranks[0].blocks[i], &m.ranks[1].blocks[i] }, (i + 1) % sp.full_attention_interval != 0);
+            try l.blockWeights(.{ &m.ranks[0].blocks[i], &m.ranks[1].blocks[i] }, sp.recurrent(i));
         }
         if (m.opts.draft > 0) {
             l.block = sp.trunkBlocks();

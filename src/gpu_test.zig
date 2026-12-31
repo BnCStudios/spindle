@@ -35,7 +35,7 @@ pub fn run(gpa: Allocator, io: std.Io, out: *std.Io.Writer, index: ?usize) !void
         try out.print("PASS (checks={d}, max_abs={d:.8})\n", .{ c.checks, c.largest });
     }
     try out.writeAll("RoPE uses base 2^32 at 65535 to isolate trigonometry from FP32 power rounding. All RoPE checks use atol=rtol=1e-4.\n");
-    try @import("gpu_batch_test.zig").run(gpa, out, index);
+    try @import("gpu_batch_test.zig").run(gpa, io, out, index);
     try @import("gpu_dense_test.zig").run(gpa, io, out, index orelse 0);
     const elapsed = start.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
     try out.print("PASS {d} shaders in {d} ms\n", .{ spindle.shaders.all.len, elapsed });
