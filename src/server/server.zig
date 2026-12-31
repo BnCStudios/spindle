@@ -99,13 +99,13 @@ const READ_TIMEOUT_MS: i64 = 30 * 1000;
 
 /// Buffered socket reader that races `net_read` against a deadline via `Io.Select`
 /// so idle clients return `error.ReadFailed` cleanly on Windows, Linux, and macOS.
-const TimedReader = struct {
+pub const TimedReader = struct {
     io: Io,
     stream: Io.net.Stream,
     interface: Io.Reader,
     timeout: Io.Duration,
 
-    fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_ms: i64) TimedReader {
+    pub fn init(stream: Io.net.Stream, io: Io, buffer: []u8, timeout_ms: i64) TimedReader {
         return .{
             .io = io,
             .stream = stream,
@@ -177,9 +177,9 @@ fn connection(s: *Server, stream: Io.net.Stream) void {
     }
 }
 
-const json_type = [_]std.http.Header{.{ .name = "content-type", .value = "application/json" }};
+pub const json_type = [_]std.http.Header{.{ .name = "content-type", .value = "application/json" }};
 
-fn reply(req: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
+pub fn reply(req: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
     try req.respond(body, .{ .status = status, .extra_headers = &json_type });
 }
 
@@ -215,11 +215,11 @@ fn replyError(arena: Allocator, req: *std.http.Server.Request, status: std.http.
         try errorBody(arena, status, message));
 }
 
-fn pathOf(target: []const u8) []const u8 {
+pub fn pathOf(target: []const u8) []const u8 {
     return target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
 }
 
-fn errorBody(arena: Allocator, status: std.http.Status, message: []const u8) ![]u8 {
+pub fn errorBody(arena: Allocator, status: std.http.Status, message: []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(arena, .{ .@"error" = .{
         .message = message,
         .type = if (status.class() == .client_error) @as([]const u8, "invalid_request_error") else "server_error",
