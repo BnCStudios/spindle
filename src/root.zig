@@ -58,6 +58,7 @@ pub const models = struct {
     pub const expert_placement = @import("models/expert_placement.zig");
     pub const guess_policy = @import("models/guess_policy.zig");
     pub const prefix_cache = @import("models/prefix_cache.zig");
+    pub const vram_budget = @import("models/vram_budget.zig");
 };
 
 test {
@@ -107,4 +108,5 @@ test {
     _ = models.expert_placement;
     _ = models.guess_policy;
     _ = models.prefix_cache;
+    _ = models.vram_budget;
 }

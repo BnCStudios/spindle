@@ -3,11 +3,14 @@ const std = @import("std");
 const spindle = @import("spindle");
 const engine = spindle.models.deltanet_moe;
 const dense = spindle.models.dense_swa;
+const vram_budget = spindle.models.vram_budget;
 const sampler = spindle.text.sampler;
 const Io = std.Io;
 
 pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: []const []const u8) !void {
     var opts = engine.Options{ .checkpoints = 2, .sequences = 1 };
+    var ctx_req: vram_budget.ContextRequest = .{ .fixed = opts.context };
+    var estimate_only = false;
     var path: ?[]const u8 = null;
     var prompt: ?[]const u8 = null;
     var files: std.ArrayList([]const u8) = .empty;
@@ -50,16 +53,21 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
             parity = true;
             continue;
         }
+        if (std.mem.eql(u8, a, "--estimate-memory")) {
+            estimate_only = true;
+            continue;
+        }
         if (i + 1 >= args.len) return error.InvalidArguments;
         i += 1;
         const v = args[i];
         if (std.mem.eql(u8, a, "--gpus") or std.mem.eql(u8, a, "--device")) {
             gpus = try parseGpus(v, &ids);
             if (gpus.?.len != 1 and a[2] == 'd') return error.InvalidArguments;
-        } else if (std.mem.eql(u8, a, "--vram-mb")) {
+        } else if (std.mem.eql(u8, a, "--vram-mb") or std.mem.eql(u8, a, "--vram-budget")) {
             opts.vram_mb = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--ctx")) {
-            opts.context = try std.fmt.parseInt(u32, v, 10);
+            ctx_req = try vram_budget.parseContextArg(v);
+            if (ctx_req == .fixed) opts.context = ctx_req.fixed;
         } else if (std.mem.eql(u8, a, "--blocks")) {
             opts.blocks = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--gen")) {
@@ -85,6 +93,36 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
     }
     if (sizes.items.len == 0 and (!bench or files.items.len == 0)) try sizes.appendSlice(gpa, &.{ 512, 4096 });
     const file = path orelse return error.InvalidArguments;
+    if (gpus) |x| opts.gpus = x;
+    if (estimate_only) {
+        const p = try planFromFile(gpa, io, file, opts, ctx_req);
+        try p.formatReport(out);
+        try out.flush();
+        if (!p.fits) return error.InsufficientDeviceMemory;
+        return;
+    }
+    if (ctx_req == .auto) {
+        const p = try planFromFile(gpa, io, file, opts, .auto);
+        if (!p.fits) {
+            try p.formatReport(out);
+            try out.flush();
+            return error.InsufficientDeviceMemory;
+        }
+        opts.context = p.recommended_ctx;
+        try out.print("auto-context: {d} tokens (usable {d} MiB, reserve {d} MiB)\n", .{
+            p.recommended_ctx,
+            vram_budget.toMiB(p.usable_bytes),
+            vram_budget.toMiB(p.reserve_bytes),
+        });
+        if (p.draft_auto_disabled and opts.draft > 0) {
+            try out.print("auto-disabled speculative draft head: planned context {d} > {d} tokens\n", .{
+                p.recommended_ctx,
+                vram_budget.DRAFT_MAX_CONTEXT,
+            });
+            opts.draft = 0;
+        }
+        try out.flush();
+    }
     if (try archOf(gpa, io, file) == .dense_swa) {
         if (special) |x| {
             try out.print("{s} does not apply to this model\n", .{x});
@@ -95,7 +133,6 @@ pub fn main(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, bench: bool, args: 
         if (bench) return denseBench(gpa, io, m, sizes.items, files.items, n_gen, reps, out);
         return denseRun(gpa, io, m, prompt, files.items, n_gen, out);
     }
-    if (gpus) |x| opts.gpus = x;
     if (parallel) {
         if (!bench or files.items.len == 0 or files.items.len > engine.MAX_STREAMS) return error.InvalidArguments;
         opts.sequences = @intCast(files.items.len);
@@ -383,6 +420,136 @@ pub fn archOf(gpa: std.mem.Allocator, io: Io, path: []const u8) !spindle.models.
     var files = try spindle.format.shards.Shards.open(gpa, io, path);
     defer files.close();
     return spindle.models.spec.detectArch(&files.headers[0]);
+}
+
+/// Computes a dry-run VRAM budget plan from GGUF headers without loading weights
+/// or allocating GPU memory.
+pub fn planFromFile(
+    gpa: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    opts: engine.Options,
+    ctx_req: vram_budget.ContextRequest,
+) !vram_budget.Plan {
+    var files = try spindle.format.shards.Shards.open(gpa, io, path);
+    defer files.close();
+    const header = &files.headers[0];
+    const arch = spindle.models.spec.detectArch(header);
+
+    var budget_bytes: u64 = 0;
+    var budget_source: vram_budget.BudgetSource = .unknown;
+    if (opts.vram_mb) |mb| {
+        budget_bytes = @as(u64, mb) * vram_budget.MiB;
+        budget_source = .flag;
+    } else {
+        var devs: [spindle.vk.loader.MAX_DEVICES]spindle.vk.loader.DeviceInfo = undefined;
+        const n = spindle.vk.loader.probeDevices(&devs) catch return error.NoVulkanDevice;
+        if (n == 0) return error.NoVulkanDevice;
+        const idx = if (opts.gpus.len > 0 and opts.gpus[0] < n) opts.gpus[0] else 0;
+        budget_bytes = devs[idx].vram_mib * vram_budget.MiB;
+        budget_source = .detected_device;
+    }
+
+    switch (arch) {
+        .dense_swa => {
+            const sp = spindle.models.spec.DenseSwaSpec.fromHeader(header) orelse return error.UnsupportedArchitecture;
+            var weights: u64 = 0;
+            for (files.headers) |*h| {
+                for (h.tensors[0..h.tensor_len]) |*t| {
+                    weights +|= (try t.byteSize()) orelse 0;
+                }
+            }
+            const kv_per_tok_layer = 2 * @as(u64, sp.n_head_kv) * @as(u64, sp.head_dim_k) * 2;
+            const kv_per_tok = @as(u64, sp.global_layers) * kv_per_tok_layer;
+            const ring = @as(u64, sp.sliding_window) + dense.MAX_BATCH - 1;
+            const fixed_kv = @as(u64, sp.swa_layers) * kv_per_tok_layer * ring;
+            const workspace = @as(u64, dense.MAX_BATCH) * 4 * (3 * @as(u64, sp.n_embd) + 3 * @as(u64, sp.n_head) * 128 + 2 * @as(u64, sp.n_head_kv) * 128 + 2 * @as(u64, sp.n_ff));
+            return vram_budget.plan(.{
+                .vram_bytes = budget_bytes,
+                .budget_source = budget_source,
+                .weights_bytes = weights,
+                .workspace_bytes = workspace,
+                .fixed_kv_bytes = fixed_kv,
+                .kv_bytes_per_token = kv_per_tok,
+                .sequences = 1,
+                .ctx_request = ctx_req,
+                .min_ctx = 64,
+                .max_ctx = sp.context_length,
+                .block_size = 64,
+            });
+        },
+        .deltanet_moe => {
+            const sp = spindle.models.spec.DeltaNetMoeSpec.fromHeader(header) orelse return error.UnsupportedArchitecture;
+            const trunk = @min(opts.blocks orelse sp.trunkBlocks(), sp.trunkBlocks());
+            var attn_layers: u64 = 0;
+            var rec_layers: u64 = 0;
+            for (0..trunk) |i| {
+                if ((i + 1) % sp.full_attention_interval != 0) rec_layers += 1 else attn_layers += 1;
+            }
+            var weights: u64 = 0;
+            var draft_weights: u64 = 0;
+            for (files.headers) |*h| {
+                for (h.tensors[0..h.tensor_len]) |*t| {
+                    const name = t.name();
+                    // Host-resident tables stay out of GPU budget.
+                    if (std.mem.eql(u8, name, "token_embd.weight") or std.mem.eql(u8, name, "per_layer_token_embd.weight")) continue;
+                    // Routed experts spill to host memory as needed; only non-expert weights are hard-fixed.
+                    if (std.mem.indexOf(u8, name, "_exps.weight") != null) continue;
+                    const sz = (try t.byteSize()) orelse 0;
+                    if (std.mem.startsWith(u8, name, "nextn.") or std.mem.startsWith(u8, name, "blk.")) {
+                        var is_draft = std.mem.startsWith(u8, name, "nextn.");
+                        if (!is_draft and std.mem.startsWith(u8, name, "blk.")) {
+                            const rest = name[4..];
+                            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse rest.len;
+                            if (std.fmt.parseInt(u32, rest[0..dot], 10)) |blk_idx| {
+                                if (blk_idx >= trunk) is_draft = true;
+                            } else |_| {}
+                        }
+                        if (is_draft) {
+                            draft_weights +|= sz;
+                        } else {
+                            weights +|= sz;
+                        }
+                    } else {
+                        weights +|= sz;
+                    }
+                }
+            }
+            const seqs: u32 = @max(1, opts.sequences);
+            const kv_per_tok = 2 * attn_layers * (512 + 512 + 512 / spindle.kernels.sparse_attn.BLOCK);
+            const tail_per_rank = attn_layers * spindle.kernels.sparse_attn.TAIL * 128 * 4;
+            const fixed_kv = 2 * tail_per_rank * seqs;
+            const rope_per_tok: u64 = 64 * 4;
+            // Recurrent state size per version (rank 0 + rank 1).
+            const hk: u64 = 8;
+            const per_rec_bytes = std.mem.alignForward(u64, hk * 2 * 128 * 128 * 4, 256) + std.mem.alignForward(u64, 3 * hk * 512 * 4, 256);
+            const version_bytes = rec_layers * per_rec_bytes + std.mem.alignForward(u64, spindle.kernels.ngram_gate.HISTORY * 4 * 2048 * 4, 256);
+            const slots: u64 = 8 + @as(u64, @min(seqs, engine.MAX_STREAMS)) - 1;
+            const recurrent_state = 2 * slots * version_bytes;
+            const ckpt_bytes = 2 * @as(u64, opts.checkpoints) * (version_bytes + tail_per_rank + 4 * 2048 * 4);
+            // Fixed per-batch workspace scratch estimate for MAX_BATCH = 1024.
+            const workspace: u64 = 160 * vram_budget.MiB;
+            return vram_budget.plan(.{
+                .vram_bytes = budget_bytes,
+                .budget_source = budget_source,
+                .weights_bytes = weights,
+                .draft_bytes = draft_weights,
+                .draft_requested = sp.extra_blocks == 1 and opts.blocks == null and opts.draft > 0,
+                .workspace_bytes = workspace,
+                .checkpoint_bytes = ckpt_bytes,
+                .recurrent_state_bytes = recurrent_state,
+                .fixed_kv_bytes = fixed_kv,
+                .kv_bytes_per_token = kv_per_tok,
+                .rope_bytes_per_token = rope_per_tok,
+                .sequences = seqs,
+                .ctx_request = ctx_req,
+                .min_ctx = engine.MAX_BATCH,
+                .max_ctx = sp.context_length,
+                .block_size = spindle.kernels.sparse_attn.BLOCK,
+            });
+        },
+        else => return error.UnsupportedArchitecture,
+    }
 }
 
 fn denseRun(gpa: std.mem.Allocator, io: Io, m: *dense.Model, prompt: ?[]const u8, files: []const []const u8, n_gen: usize, out: *Io.Writer) !void {
