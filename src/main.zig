@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) {
-        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] | run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N] [--gpus A[,B] | --device N] [--vram-mb N] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
+        try out.print("usage: spindle <devices | gpu-test [--device N] | tp-test [gpu0 gpu1] | dump-spv <dir> | inspect <path.gguf> [--tensors] | tokenize <path.gguf> <text file> |\n  serve <path.gguf> [--host H] [--port P] [--alias NAME] [--ctx N|auto] [--gpus A[,B] | --device N] [--vram-budget N | --vram-mb N] [--estimate-memory] [--reasoning-budget N] [--max-seconds N] [--sequences N] [--checkpoints N] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] |\n  bench <path.gguf> [--pp 512,4096] [--file F]... [-n 128] [--reps 3] [--ctx N|auto] [--gpus A[,B] | --device N] [--vram-budget N | --vram-mb N] [--estimate-memory] [--draft N] [--lookup N] [--matrices 0|1] [--sync submit|event] [--parity] [--profile] |\n  run <path.gguf> (--prompt TEXT | --file F) [-n N] [--ctx N|auto] [--gpus A[,B] | --device N] [--vram-budget N | --vram-mb N] [--estimate-memory] |\n  transcribe <model.bin> <audio.wav> [--device N] | edit <model.gguf> <text> [--device N]>\n", .{});
         return;
     }
 
@@ -254,6 +254,8 @@ pub fn main(init: std.process.Init) !void {
 
 fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const []const u8) !void {
     var model = spindle.models.deltanet_moe.Options{};
+    var ctx_req: spindle.models.vram_budget.ContextRequest = .{ .fixed = model.context };
+    var estimate_only = false;
     var o = spindle.server.http.Options{};
     var path: ?[]const u8 = null;
     var ids: [2]usize = undefined;
@@ -263,6 +265,10 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
         if (!std.mem.startsWith(u8, a, "-")) {
             if (path != null) return error.InvalidArguments;
             path = a;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--estimate-memory")) {
+            estimate_only = true;
             continue;
         }
         i += 1;
@@ -279,7 +285,8 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
         } else if (std.mem.eql(u8, a, "--max-seconds")) {
             o.max_seconds = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--ctx")) {
-            model.context = try std.fmt.parseInt(u32, v, 10);
+            ctx_req = try spindle.models.vram_budget.parseContextArg(v);
+            if (ctx_req == .fixed) model.context = ctx_req.fixed;
         } else if (std.mem.eql(u8, a, "--sequences")) {
             model.sequences = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--checkpoints")) {
@@ -295,11 +302,40 @@ fn serve(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const 
         } else if (std.mem.eql(u8, a, "--gpus") or std.mem.eql(u8, a, "--device")) {
             model.gpus = try bench.parseGpus(v, &ids);
             if (model.gpus.len != 1 and a[2] == 'd') return error.InvalidArguments;
-        } else if (std.mem.eql(u8, a, "--vram-mb")) {
+        } else if (std.mem.eql(u8, a, "--vram-mb") or std.mem.eql(u8, a, "--vram-budget")) {
             model.vram_mb = try std.fmt.parseInt(u32, v, 10);
         } else return error.InvalidArguments;
     }
     const file = path orelse return error.InvalidArguments;
+    if (estimate_only) {
+        const p = try bench.planFromFile(gpa, io, file, model, ctx_req);
+        try p.formatReport(out);
+        try out.flush();
+        if (!p.fits) return error.InsufficientDeviceMemory;
+        return;
+    }
+    if (ctx_req == .auto) {
+        const p = try bench.planFromFile(gpa, io, file, model, .auto);
+        if (!p.fits) {
+            try p.formatReport(out);
+            try out.flush();
+            return error.InsufficientDeviceMemory;
+        }
+        model.context = p.recommended_ctx;
+        try out.print("auto-context: {d} tokens (usable {d} MiB, reserve {d} MiB)\n", .{
+            p.recommended_ctx,
+            spindle.models.vram_budget.toMiB(p.usable_bytes),
+            spindle.models.vram_budget.toMiB(p.reserve_bytes),
+        });
+        if (p.draft_auto_disabled and model.draft > 0) {
+            try out.print("auto-disabled speculative draft head: planned context {d} > {d} tokens\n", .{
+                p.recommended_ctx,
+                spindle.models.vram_budget.DRAFT_MAX_CONTEXT,
+            });
+            model.draft = 0;
+        }
+        try out.flush();
+    }
     const arch = try bench.archOf(gpa, io, file);
     if (arch != .deltanet_moe) {
         // The server batches several texts and saves their states, which only that engine can do.

@@ -37,6 +37,7 @@ const spec = @import("spec.zig");
 const expert_placement = @import("expert_placement.zig");
 const guess_policy = @import("guess_policy.zig");
 const prefix_cache = @import("prefix_cache.zig");
+const vram_budget = @import("vram_budget.zig");
 const tp = @import("../vk/tp.zig");
 const mm = @import("../kernels/packed_matmul.zig");
 const tm = @import("../kernels/tile_matmul.zig");
@@ -82,8 +83,9 @@ pub const Options = struct {
     /// One adapter index, or two different ones: each GPU waits inside its command buffer for the other's results. Only
     /// used while loading.
     gpus: []const usize = &.{ 0, 1 },
-    /// Most device memory in MiB to allocate on a single GPU. Without a limit it is what the driver says is available, less
-    /// `DEVICE_RESERVE`.
+    /// Most device memory in MiB to allocate on a single GPU (also accepted via `--vram-budget`).
+    /// Without a limit it is what the driver says is available. In both cases the driver headroom
+    /// reserve (`max(min_reserve, min(5% of VRAM, 500 MiB))`) is subtracted automatically.
     vram_mb: ?u32 = null,
     /// Positions of each sequence.
     context: u32 = 16384,
@@ -391,6 +393,16 @@ pub const Model = struct {
         const arena = self.arena.allocator();
         // The draft block continues the trunk, so it needs all of it.
         if (sp.extra_blocks != 1 or opts.blocks != null) self.opts.draft = 0;
+        // Neutrino-2-Draft rule: auto-disable speculative draft head above 32,768 tokens.
+        if (self.opts.draft > 0 and vram_budget.shouldDisableDraft(opts.context)) {
+            self.opts.draft = 0;
+            if (log) |w| {
+                try w.print("auto-disabled speculative draft head: context {d} > {d} tokens\n", .{ opts.context, vram_budget.DRAFT_MAX_CONTEXT });
+                try w.flush();
+            } else {
+                std.debug.print("auto-disabled speculative draft head: context {d} > {d} tokens\n", .{ opts.context, vram_budget.DRAFT_MAX_CONTEXT });
+            }
+        }
         self.tok = try .loadFromGgufBytes(gpa, files.meta, spec.DeltaNetMoeSpec.tokenizer);
         errdefer self.tok.deinit();
 
@@ -517,14 +529,12 @@ pub const Model = struct {
         } else true;
     }
 
-    /// Device memory that stays free for the driver, pipelines and command buffers.
-    const DEVICE_RESERVE = 512 << 20;
-
-    /// Device memory that may be allocated on the first GPU.
+    /// Device memory that may be allocated on the first GPU after subtracting the
+    /// driver headroom reserve (`max(min_reserve, min(5% of VRAM, 500 MiB))`).
     fn deviceLimit(self: *Model) u64 {
         const ctx = &self.gpus[0].ctx;
-        if (self.opts.vram_mb) |mb| return @min(@as(u64, mb) << 20, ctx.deviceMemory());
-        return ctx.deviceMemory() -| DEVICE_RESERVE;
+        const cap = if (self.opts.vram_mb) |mb| @min(@as(u64, mb) * vram_budget.MiB, ctx.deviceMemory()) else ctx.deviceMemory();
+        return vram_budget.usableVram(cap, vram_budget.DEFAULT_MIN_RESERVE_BYTES);
     }
 
     /// Scratch of the second share on the same GPU. The buffers of what is not split are those of the first share.
@@ -727,7 +737,8 @@ pub const Model = struct {
         const shares = 2 / self.n_gpu;
         var most: u64 = MAX_TRACK - FEW;
         for (self.gpus[0..self.n_gpu]) |*x| {
-            const limit = if (self.opts.vram_mb != null) self.deviceLimit() else x.ctx.deviceMemory() -| DEVICE_RESERVE;
+            const cap = if (self.opts.vram_mb) |mb| @min(@as(u64, mb) * vram_budget.MiB, x.ctx.deviceMemory()) else x.ctx.deviceMemory();
+            const limit = vram_budget.usableVram(cap, vram_budget.DEFAULT_MIN_RESERVE_BYTES);
             const spare = limit -| (x.vram_used + experts + shares * self.stateMemory(FEW + places - 1));
             most = @min(most, spare / (shares * (self.version_bytes + self.n_vocab / 2 * 4)));
         }
