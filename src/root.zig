@@ -1,6 +1,7 @@
 pub const shaders = @import("shaders.zig");
 pub const compare = @import("numeric.zig").compare;
 pub const format = struct {
+    pub const expert_pack = @import("format/expert_pack.zig");
     pub const gguf = @import("format/gguf.zig");
     pub const ggml_asr = @import("format/ggml_asr.zig");
     pub const quant = @import("format/quant.zig");
@@ -56,6 +57,7 @@ pub const models = struct {
     pub const deltanet_gqa = @import("models/deltanet_gqa.zig");
     pub const deltanet_moe = @import("models/deltanet_moe.zig");
     pub const expert_placement = @import("models/expert_placement.zig");
+    pub const expert_prefetch = @import("models/expert_prefetch.zig");
     pub const guess_policy = @import("models/guess_policy.zig");
     pub const prefix_cache = @import("models/prefix_cache.zig");
 };
@@ -63,6 +65,7 @@ pub const models = struct {
 test {
     _ = shaders;
     _ = @import("numeric.zig");
+    _ = format.expert_pack;
     _ = format.gguf;
     _ = format.ggml_asr;
     _ = format.quant;
@@ -105,6 +108,7 @@ test {
     _ = models.deltanet_gqa;
     _ = models.deltanet_moe;
     _ = models.expert_placement;
+    _ = models.expert_prefetch;
     _ = models.guess_policy;
     _ = models.prefix_cache;
 }
